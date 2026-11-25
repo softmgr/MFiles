@@ -17,6 +17,9 @@ public:
     uint16_t GetListenPort() const { return listenPort_; }
     void SetListenPort(uint16_t port) { listenPort_ = port; }
 
+    bool GetAutoSendClipboard() const { return autoSendClipboard_; }
+    void SetAutoSendClipboard(bool enable) { autoSendClipboard_ = enable; }
+
     std::vector<PeerInfo> GetSavedPeers() const;
     bool FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const;
     void UpsertSavedPeer(const PeerInfo& peer);
@@ -27,5 +30,6 @@ private:
     std::wstring GetExeDir() const;
     std::wstring saveDir_;
     uint16_t listenPort_ = 9527;
+    bool autoSendClipboard_ = false;
     std::vector<PeerInfo> savedPeers_;
 };

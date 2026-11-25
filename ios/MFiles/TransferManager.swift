@@ -298,7 +298,7 @@ final class TransferManager: ObservableObject {
                 let now = Date()
                 var expiredAny = false
                 self.discoveryLock.lock()
-                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 12.0 {
+                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 4.5 {
                     self.discoveryMap.removeValue(forKey: k)
                     expiredAny = true
                 }
@@ -417,6 +417,9 @@ final class TransferManager: ObservableObject {
         sessionsLock.lock()
         let removed = sessions.removeValue(forKey: deviceId)
         sessionsLock.unlock()
+        discoveryLock.lock()
+        discoveryMap.removeValue(forKey: deviceId)
+        discoveryLock.unlock()
         if let s = removed {
             s.alive = false
             try? s.fileHandle?.close()
@@ -434,6 +437,9 @@ final class TransferManager: ObservableObject {
         sessionsLock.lock()
         let removed = sessions.removeValue(forKey: deviceId)
         sessionsLock.unlock()
+        discoveryLock.lock()
+        discoveryMap.removeValue(forKey: deviceId)
+        discoveryLock.unlock()
         if let s = removed {
             s.alive = false
             try? s.fileHandle?.close()
@@ -675,6 +681,9 @@ final class TransferManager: ObservableObject {
             wasActive = true
         }
         sessionsLock.unlock()
+        discoveryLock.lock()
+        discoveryMap.removeValue(forKey: session.info.deviceId)
+        discoveryLock.unlock()
         try? session.fileHandle?.close()
         Darwin.close(fd)
         if wasActive {

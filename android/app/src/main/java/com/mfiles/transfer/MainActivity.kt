@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
 
         // 底部常驻日志框（最新日志显示在第 1 行）
         root.addView(TextView(this).apply {
-            text = "运行与接收日志："
+            text = "运行与接收日志（最新在首行）："
             textSize = 13f
             setTextColor(secondaryTextColor)
             setPadding(0, 10, 0, 4)
@@ -315,7 +315,9 @@ class MainActivity : ComponentActivity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val label = TextView(this).apply {
-                    text = "$statusTag ${p.name} (${p.ip})"
+                    text = "$statusTag ${p.name}\n(${p.ip})"
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 val btnToggle = Button(this).apply {

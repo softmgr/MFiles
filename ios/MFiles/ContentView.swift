@@ -194,9 +194,15 @@ struct ContentView: View {
                                 ForEach(mgr.savedPeers) { p in
                                     let statusTag = p.connected ? "[已连接]" : (p.onlineInLan ? "[在线]" : "[离线]")
                                     HStack(spacing: 8) {
-                                        Text("\(statusTag) \(p.name) (\(p.ip))")
-                                            .font(.footnote)
-                                            .lineLimit(1)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(statusTag) \(p.name)")
+                                                .font(.footnote)
+                                                .lineLimit(1)
+                                            Text("(\(p.ip))")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
                                         Spacer()
                                         Button(p.connected ? "断开" : "连接") {
                                             dismissKeyboard()

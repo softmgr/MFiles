@@ -248,7 +248,7 @@ class TransferService : Service() {
                 var expiredAny = false
                 val it = discovered.entries.iterator()
                 while (it.hasNext()) {
-                    if (now - it.next().value.lastSeenMs >= 12_000L) {
+                    if (now - it.next().value.lastSeenMs >= 4_500L) {
                         it.remove()
                         expiredAny = true
                     }
@@ -301,6 +301,7 @@ class TransferService : Service() {
         if (prefs.getString("last_active_id", "") == deviceId) {
             prefs.edit().remove("last_active_id").apply()
         }
+        discovered.remove(deviceId)
         sessions.remove(deviceId)?.let {
             closeSession(it)
             log("已手动断开设备：${it.info.name}")
@@ -314,6 +315,7 @@ class TransferService : Service() {
         for (sess in sessions.values.toList()) {
             if (now - sess.lastRecvMs > Constants.HEARTBEAT_MS + 2000L) {
                 sessions.remove(sess.info.deviceId)
+                discovered.remove(sess.info.deviceId)
                 closeSession(sess)
                 log("设备 ${sess.info.name} 休眠断线")
                 onPeersUpdated?.invoke()
@@ -509,6 +511,7 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
+        discovered.remove(tempSess.info.deviceId)
         closeSession(tempSess)
         log("设备已断开：${tempSess.info.name}")
         onPeersUpdated?.invoke()
@@ -633,7 +636,7 @@ class TransferService : Service() {
         sessions.values.filter { it.alive }.forEach { pairedOrConnectedIds.add(it.info.deviceId) }
 
         return discovered.values
-            .filter { now - it.lastSeenMs < 12_000L && !pairedOrConnectedIds.contains(it.deviceId) }
+            .filter { now - it.lastSeenMs < 4_500L && !pairedOrConnectedIds.contains(it.deviceId) }
             .sortedBy { it.deviceId }
     }
 
@@ -659,7 +662,7 @@ class TransferService : Service() {
             val o = arr.getJSONObject(i)
             val id = o.getString("id")
             val activeSess = sessions[id]?.takeIf { it.alive }
-            val lanDisc = discovered[id]?.takeIf { now - it.lastSeenMs < 12_000L }
+            val lanDisc = discovered[id]?.takeIf { now - it.lastSeenMs < 4_500L }
             val isConn = activeSess != null
             val isOnline = isConn || (lanDisc != null)
             val ip = activeSess?.info?.ip ?: lanDisc?.ip ?: o.getString("ip")

@@ -50,6 +50,8 @@ void AppConfig::Load() {
     if (port == 0 || port > 65535) port = MFilesConst::DEFAULT_PORT;
     listenPort_ = static_cast<uint16_t>(port);
 
+    autoSendClipboard_ = (GetPrivateProfileIntW(L"General", L"AutoSendClipboard", 0, iniPath.c_str()) != 0);
+
     // 加载已配对设备 peers.dat
     savedPeers_.clear();
     std::wstring peersPath = GetExeDir() + L"\\peers.dat";
@@ -89,6 +91,7 @@ void AppConfig::Save() {
     wchar_t portBuf[16] = { 0 };
     wsprintfW(portBuf, L"%u", listenPort_);
     WritePrivateProfileStringW(L"General", L"Port", portBuf, iniPath.c_str());
+    WritePrivateProfileStringW(L"General", L"AutoSendClipboard", autoSendClipboard_ ? L"1" : L"0", iniPath.c_str());
 
     std::wstring peersPath = GetExeDir() + L"\\peers.dat";
     std::ofstream ofs(peersPath, std::ios::binary | std::ios::trunc);

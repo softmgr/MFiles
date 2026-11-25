@@ -222,6 +222,10 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
             sessions_.erase(it);
         }
     }
+    {
+        std::lock_guard<std::mutex> dlk(discoveryMutex_);
+        discovered_.erase(cleanId);
+    }
     if (target) {
         target->alive = false;
         closesocket(target->sock);
@@ -282,6 +286,9 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         WriteU16BE(req, listenPort_);
         req.push_back(static_cast<uint8_t>(expectedPairCode.size()));
         req.insert(req.end(), expectedPairCode.begin(), expectedPairCode.end());
+        // 附带本机自身配对码，供对端保存
+        req.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
+        req.insert(req.end(), identity_.pairCode.begin(), identity_.pairCode.end());
 
         if (!SendEncryptedFrame(*session, req)) {
             closesocket(s);
@@ -307,9 +314,16 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         uint8_t nameLen = ack[pos++];
         if (pos + nameLen + 2 > ack.size()) { closesocket(s); return; }
         std::string peerName = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), nameLen)); pos += nameLen;
-        uint16_t peerPort = ReadU16BE(&ack[pos]);
+        uint16_t peerPort = ReadU16BE(&ack[pos]); pos += 2;
+        std::string storedCode = expectedPairCode;
+        if (storedCode.empty() && pos < ack.size()) {
+            uint8_t ownLen = ack[pos++];
+            if (pos + ownLen <= ack.size()) {
+                storedCode = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), ownLen));
+            }
+        }
 
-        session->info = { peerId, peerName, remoteIp, peerPort, expectedPairCode, true };
+        session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
     } else {
         // 被动接收方等待 AuthReq
@@ -328,7 +342,15 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         uint16_t peerPort = ReadU16BE(&req[pos]); pos += 2;
         uint8_t codeLen = req[pos++];
         if (pos + codeLen > req.size()) { closesocket(s); return; }
-        std::string recvCode = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), codeLen));
+        std::string recvCode = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), codeLen)); pos += codeLen;
+
+        std::string peerOwnCode;
+        if (pos < req.size()) {
+            uint8_t ownLen = req[pos++];
+            if (pos + ownLen <= req.size()) {
+                peerOwnCode = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), ownLen));
+            }
+        }
 
         PeerInfo saved;
         bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
@@ -342,6 +364,8 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         ack.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
         ack.insert(ack.end(), identity_.deviceName.begin(), identity_.deviceName.end());
         WriteU16BE(ack, listenPort_);
+        ack.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
+        ack.insert(ack.end(), identity_.pairCode.begin(), identity_.pairCode.end());
         SendEncryptedFrame(*session, ack);
 
         if (!codeOk) {
@@ -349,7 +373,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             AppendLog(L"拒绝了来自 " + Utf8ToWide(remoteIp) + L" 的未授权连接（配对码错误）");
             return;
         }
-        std::string storedCode = alreadyPaired ? saved.pairCode : "";
+        std::string storedCode = !peerOwnCode.empty() ? peerOwnCode : (alreadyPaired ? saved.pairCode : "");
         session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
     }
@@ -475,6 +499,11 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             wasActive = true;
         }
     }
+    // 断线瞬间立即清除残留的发现记录，若对端进程被杀不会出现假 [在线] 状态
+    {
+        std::lock_guard<std::mutex> dlk(discoveryMutex_);
+        discovered_.erase(session->info.deviceId);
+    }
     closesocket(s);
     if (wasActive) {
         AppendLog(L"设备连接已断开：" + Utf8ToWide(session->info.name));
@@ -546,7 +575,7 @@ void NetworkEngine::HeartbeatLoop() {
         {
             std::lock_guard<std::mutex> dlk(discoveryMutex_);
             for (auto it = discovered_.begin(); it != discovered_.end(); ) {
-                if (now - it->second.lastSeenTick >= 12000) {
+                if (now - it->second.lastSeenTick >= 4500) {
                     it = discovered_.erase(it);
                     expiredAny = true;
                 } else {
@@ -686,7 +715,7 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
         } else {
             item.info.connected = false;
             auto dit = discovered_.find(p.deviceId);
-            if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 12000)) {
+            if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 4500)) {
                 item.onlineInLan = true;
                 item.info.ip = dit->second.ip;
                 item.info.port = dit->second.port;
@@ -726,7 +755,7 @@ std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
 
     std::lock_guard<std::mutex> dlk(discoveryMutex_);
     for (const auto& kv : discovered_) {
-        if (now - kv.second.lastSeenTick < 12000) {
+        if (now - kv.second.lastSeenTick < 4500) {
             // 已配对或已连接设备只显示在下方“已配对 / 在线设备”列表中，不再重复显示于此
             if (pairedOrConnectedIds.count(TrimStr(kv.first))) continue;
             out.push_back(kv.second);
