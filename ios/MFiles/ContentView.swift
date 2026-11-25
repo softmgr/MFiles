@@ -1,6 +1,7 @@
 // ContentView.swift
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
@@ -13,13 +14,44 @@ struct ContentView: View {
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
 
+    private enum InputField { case ip, port, code }
+    @FocusState private var focusedField: InputField?
+
+    private var activeConnectedPeers: [PeerInfo] {
+        mgr.savedPeers.filter { $0.connected }
+    }
+
+    private var isInputsLocked: Bool {
+        !activeConnectedPeers.isEmpty
+    }
+
+    private var visibleDiscoveredDevices: [DiscoveredDevice] {
+        let connIds = Set(activeConnectedPeers.map { $0.deviceId })
+        return mgr.discoveredDevices.filter { !connIds.contains($0.deviceId) }
+    }
+
+    private func dismissKeyboard() {
+        focusedField = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func syncInputsWithConnectionState() {
+        if let active = activeConnectedPeers.first {
+            ipInput = active.ip
+            portInput = String(active.port)
+            if !active.pairCode.isEmpty {
+                codeInput = active.pairCode
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 10) {
-            // 顶部本机信息
+            // 顶部本机信息（端口使用 String(...) 避免千分位逗号）
             VStack(alignment: .leading, spacing: 4) {
                 Text("本机 IP：\(mgr.getLocalIPAddresses().joined(separator: " / "))")
                     .font(.footnote)
-                Text("本机固定配对码：【 \(mgr.identity.pairCode) 】  端口：\(Constants.DEFAULT_PORT)")
+                Text("本机固定配对码：【 \(mgr.identity.pairCode) 】  端口：\(String(Constants.DEFAULT_PORT))")
                     .font(.headline)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -27,32 +59,50 @@ struct ContentView: View {
             .background(Color(.secondarySystemBackground))
             .cornerRadius(8)
 
-            // 连接输入栏（跨路由输入上层 IP）
+            // 连接输入栏（收窄 IP 框，加宽配对码框；连接后自动填充并锁定）
             HStack(spacing: 6) {
                 TextField("目标 IP", text: $ipInput)
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.decimalPad)
+                    .focused($focusedField, equals: .ip)
+                    .disabled(isInputsLocked)
+                    .frame(minWidth: 105, maxWidth: 132)
                 TextField("端口", text: $portInput)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 64)
                     .keyboardType(.numberPad)
-                TextField("配对码", text: $codeInput)
+                    .focused($focusedField, equals: .port)
+                    .disabled(isInputsLocked)
+                    .frame(width: 58)
+                TextField("6位配对码", text: $codeInput)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 78)
                     .keyboardType(.numberPad)
+                    .focused($focusedField, equals: .code)
+                    .disabled(isInputsLocked)
+                    .frame(width: 96)
                 Button("连接") {
+                    dismissKeyboard()
                     let port = UInt16(portInput) ?? Constants.DEFAULT_PORT
-                    mgr.connectToPeer(ip: ipInput.trimmingCharacters(in: .whitespaces), port: port, pairCode: codeInput.trimmingCharacters(in: .whitespaces))
+                    mgr.connectToPeer(
+                        ip: ipInput.trimmingCharacters(in: .whitespaces),
+                        port: port,
+                        pairCode: codeInput.trimmingCharacters(in: .whitespaces)
+                    )
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(isInputsLocked)
             }
 
             // 操作按钮栏
             HStack(spacing: 10) {
-                Button("传送文件（多选）") { showFilePicker = true }
-                    .buttonStyle(.borderedProminent)
-                    .frame(maxWidth: .infinity)
+                Button("传送文件") {
+                    dismissKeyboard()
+                    showFilePicker = true
+                }
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
+
                 Button("传送剪贴板") {
+                    dismissKeyboard()
                     let txt = UIPasteboard.general.string ?? ""
                     if txt.isEmpty {
                         mgr.log("当前剪贴板无文本内容")
@@ -79,58 +129,86 @@ struct ContentView: View {
 
             // 设备列表（局域网发现 + 已配对/在线设备）
             List {
-                if !mgr.discoveredDevices.isEmpty {
-                    Section("同层局域网设备（点击填入）") {
-                        ForEach(mgr.discoveredDevices) { d in
-                            Button("\(d.name) (\(d.ip):\(d.port))") {
+                Section("同层局域网设备（点击填入）") {
+                    if visibleDiscoveredDevices.isEmpty {
+                        Text("暂无未连接设备（跨路由请直接在上方输入 IP）")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(visibleDiscoveredDevices) { d in
+                            Button("\(d.name) (\(d.ip):\(String(d.port)))") {
+                                dismissKeyboard()
+                                guard !isInputsLocked else { return }
                                 ipInput = d.ip
                                 portInput = String(d.port)
-                                if let saved = mgr.savedPeers.first(where: { $0.deviceId == d.deviceId }) {
+                                if let saved = mgr.savedPeers.first(where: { $0.deviceId == d.deviceId }), !saved.pairCode.isEmpty {
                                     codeInput = saved.pairCode
                                 }
                             }
                         }
                     }
                 }
+
                 Section("已配对 / 在线设备") {
-                    ForEach(mgr.savedPeers) { p in
-                        HStack {
-                            Text("\(p.connected ? "[已连接]" : "[离线]") \(p.name) (\(p.ip))")
-                                .font(.footnote)
-                            Spacer()
-                            Button(p.connected ? "断开" : "连接") {
-                                if p.connected { mgr.disconnectPeer(p.deviceId) }
-                                else { mgr.connectToPeer(ip: p.ip, port: p.port, pairCode: p.pairCode) }
-                            }
-                            .buttonStyle(.bordered)
-                            Button("删除", role: .destructive) { mgr.forgetPeer(p.deviceId) }
+                    if mgr.savedPeers.isEmpty {
+                        Text("暂无已配对设备")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(mgr.savedPeers) { p in
+                            HStack {
+                                Text("\(p.connected ? "[已连接]" : "[离线]") \(p.name) (\(p.ip))")
+                                    .font(.footnote)
+                                Spacer()
+                                Button(p.connected ? "断开" : "连接") {
+                                    dismissKeyboard()
+                                    if p.connected {
+                                        mgr.disconnectPeer(p.deviceId)
+                                    } else {
+                                        mgr.connectToPeer(ip: p.ip, port: p.port, pairCode: p.pairCode)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button("删除", role: .destructive) {
+                                    dismissKeyboard()
+                                    mgr.forgetPeer(p.deviceId)
+                                }
                                 .buttonStyle(.borderless)
+                            }
                         }
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .frame(maxHeight: 230)
+            .frame(minHeight: 190, maxHeight: 270)
 
-            // 常驻日志框
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(mgr.logs.enumerated()), id: \.offset) { idx, line in
-                            Text(line).font(.system(size: 11, design: .monospaced)).id(idx)
-                        }
+            // 常驻日志框（最新日志始终在第 1 行）
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
                 }
-                .background(Color(.systemGray6))
-                .cornerRadius(8)
-                .onChange(of: mgr.logs.count) { _ in
-                    if let last = mgr.logs.indices.last { proxy.scrollTo(last, anchor: .bottom) }
-                }
+                .padding(8)
             }
+            .frame(minHeight: 110)
+            .background(Color(.systemGray6))
+            .cornerRadius(8)
         }
         .padding(12)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissKeyboard()
+        }
+        .onAppear {
+            syncInputsWithConnectionState()
+        }
+        .onChange(of: mgr.savedPeers) { _ in
+            syncInputsWithConnectionState()
+        }
         .sheet(isPresented: $showFilePicker) {
             MultiFilePicker { urls in
                 dispatchSend(urls: urls, clip: nil)

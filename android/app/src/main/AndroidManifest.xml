@@ -14,7 +14,7 @@
         android:label="MFiles"
         android:icon="@mipmap/mfiles"
         android:roundIcon="@mipmap/mfiles"
-        android:theme="@android:style/Theme.DeviceDefault.Light">
+        android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
             android:exported="true">

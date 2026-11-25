@@ -27,6 +27,13 @@ static std::string WideToUtf8(const std::wstring& w) {
     return out;
 }
 
+static std::string TrimStr(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
 static bool SendAllBytes(SOCKET s, const uint8_t* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -175,10 +182,11 @@ void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const st
 }
 
 void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
+    std::string cleanId = TrimStr(deviceId);
     std::shared_ptr<PeerSession> target;
     {
         std::lock_guard<std::mutex> lk(sessionsMutex_);
-        auto it = sessions_.find(deviceId);
+        auto it = sessions_.find(cleanId);
         if (it != sessions_.end()) {
             target = it->second;
             sessions_.erase(it);
@@ -188,8 +196,8 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
         target->alive = false;
         closesocket(target->sock);
         CloseSessionFile(*target, true);
-        if (onPeersChanged) onPeersChanged();
     }
+    if (onPeersChanged) onPeersChanged();
 }
 
 bool NetworkEngine::SendEncryptedFrame(PeerSession& session, const std::vector<uint8_t>& plain) {
@@ -261,10 +269,10 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         size_t pos = 2;
         uint8_t idLen = ack[pos++];
         if (pos + idLen + 1 > ack.size()) { closesocket(s); return; }
-        std::string peerId(reinterpret_cast<char*>(&ack[pos]), idLen); pos += idLen;
+        std::string peerId = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), idLen)); pos += idLen;
         uint8_t nameLen = ack[pos++];
         if (pos + nameLen + 2 > ack.size()) { closesocket(s); return; }
-        std::string peerName(reinterpret_cast<char*>(&ack[pos]), nameLen); pos += nameLen;
+        std::string peerName = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), nameLen)); pos += nameLen;
         uint16_t peerPort = ReadU16BE(&ack[pos]);
 
         session->info = { peerId, peerName, remoteIp, peerPort, expectedPairCode, true };
@@ -279,14 +287,14 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         size_t pos = 1;
         uint8_t idLen = req[pos++];
         if (pos + idLen + 1 > req.size()) { closesocket(s); return; }
-        std::string peerId(reinterpret_cast<char*>(&req[pos]), idLen); pos += idLen;
+        std::string peerId = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), idLen)); pos += idLen;
         uint8_t nameLen = req[pos++];
         if (pos + nameLen + 3 > req.size()) { closesocket(s); return; }
-        std::string peerName(reinterpret_cast<char*>(&req[pos]), nameLen); pos += nameLen;
+        std::string peerName = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), nameLen)); pos += nameLen;
         uint16_t peerPort = ReadU16BE(&req[pos]); pos += 2;
         uint8_t codeLen = req[pos++];
         if (pos + codeLen > req.size()) { closesocket(s); return; }
-        std::string recvCode(reinterpret_cast<char*>(&req[pos]), codeLen);
+        std::string recvCode = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), codeLen));
 
         PeerInfo saved;
         bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
@@ -323,6 +331,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         sessions_[session->info.deviceId] = session;
     }
     if (onPeersChanged) onPeersChanged();
+    if (onDiscoveryChanged) onDiscoveryChanged();
 
     // 主接收循环
     while (running_ && session->alive) {
@@ -426,6 +435,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     }
     closesocket(s);
     if (onPeersChanged) onPeersChanged();
+    if (onDiscoveryChanged) onDiscoveryChanged();
 }
 
 void NetworkEngine::CloseSessionFile(PeerSession& session, bool deletePartial) {
@@ -485,6 +495,21 @@ void NetworkEngine::HeartbeatLoop() {
                 SendEncryptedFrame(*sess, hb);
             }
         }
+
+        // 仅当发现列表中有条目过期被移除时才通知 UI 刷新
+        bool expiredAny = false;
+        {
+            std::lock_guard<std::mutex> dlk(discoveryMutex_);
+            for (auto it = discovered_.begin(); it != discovered_.end(); ) {
+                if (now - it->second.lastSeenTick >= 12000) {
+                    it = discovered_.erase(it);
+                    expiredAny = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (expiredAny && onDiscoveryChanged) onDiscoveryChanged();
     }
 }
 
@@ -523,21 +548,29 @@ void NetworkEngine::DiscoveryRecvLoop() {
         size_t pos = 6;
         uint8_t idLen = buf[pos++];
         if (pos + idLen + 1 > static_cast<size_t>(n)) continue;
-        std::string devId(reinterpret_cast<char*>(buf + pos), idLen); pos += idLen;
+        std::string devId = TrimStr(std::string(reinterpret_cast<char*>(buf + pos), idLen)); pos += idLen;
         uint8_t nameLen = buf[pos++];
         if (pos + nameLen > static_cast<size_t>(n)) continue;
-        std::string devName(reinterpret_cast<char*>(buf + pos), nameLen);
+        std::string devName = TrimStr(std::string(reinterpret_cast<char*>(buf + pos), nameLen));
 
         if (devId == identity_.deviceId) continue;
 
         char ipStr[INET_ADDRSTRLEN] = { 0 };
         inet_ntop(AF_INET, &from.sin_addr, ipStr, sizeof(ipStr));
 
+        bool changed = false;
         {
             std::lock_guard<std::mutex> lk(discoveryMutex_);
+            auto it = discovered_.find(devId);
+            if (it == discovered_.end() ||
+                it->second.ip != ipStr ||
+                it->second.port != port ||
+                it->second.name != devName) {
+                changed = true;
+            }
             discovered_[devId] = { devId, devName, ipStr, port, GetTickCount64() };
         }
-        if (onDiscoveryChanged) onDiscoveryChanged();
+        if (changed && onDiscoveryChanged) onDiscoveryChanged();
     }
 }
 
@@ -551,32 +584,44 @@ std::vector<PeerInfo> NetworkEngine::GetConnectedPeers() const {
 }
 
 std::vector<PeerInfo> NetworkEngine::GetAllPeersMerged() const {
-    auto saved = AppConfig::Instance().GetSavedPeers();
-    std::lock_guard<std::mutex> lk(sessionsMutex_);
-    for (auto& p : saved) {
-        auto it = sessions_.find(p.deviceId);
-        if (it != sessions_.end() && it->second->alive) {
-            p.connected = true;
-            p.ip = it->second->info.ip;
-        }
+    std::map<std::string, PeerInfo> merged;
+    for (auto p : AppConfig::Instance().GetSavedPeers()) {
+        p.deviceId = TrimStr(p.deviceId);
+        p.connected = false;
+        merged[p.deviceId] = p;
     }
+    std::lock_guard<std::mutex> lk(sessionsMutex_);
     for (const auto& kv : sessions_) {
         if (!kv.second->alive) continue;
-        bool exists = false;
-        for (const auto& s : saved) {
-            if (s.deviceId == kv.first) { exists = true; break; }
+        std::string cid = TrimStr(kv.first);
+        auto it = merged.find(cid);
+        if (it != merged.end()) {
+            it->second.connected = true;
+            it->second.ip = kv.second->info.ip;
+            it->second.port = kv.second->info.port;
+            it->second.name = kv.second->info.name;
+        } else {
+            PeerInfo info = kv.second->info;
+            info.deviceId = cid;
+            info.connected = true;
+            merged[cid] = info;
         }
-        if (!exists) saved.push_back(kv.second->info);
     }
-    return saved;
+    std::vector<PeerInfo> out;
+    out.reserve(merged.size());
+    for (auto& kv : merged) out.push_back(std::move(kv.second));
+    return out;
 }
 
 std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
     std::vector<DiscoveredDevice> out;
     uint64_t now = GetTickCount64();
-    std::lock_guard<std::mutex> lk(discoveryMutex_);
+    std::lock_guard<std::mutex> slk(sessionsMutex_);
+    std::lock_guard<std::mutex> dlk(discoveryMutex_);
     for (const auto& kv : discovered_) {
-        if (now - kv.second.lastSeenTick < 10000) {
+        if (now - kv.second.lastSeenTick < 12000) {
+            auto sit = sessions_.find(kv.first);
+            if (sit != sessions_.end() && sit->second->alive) continue; // 已连接设备不重复列入
             out.push_back(kv.second);
         }
     }

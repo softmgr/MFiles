@@ -18,7 +18,6 @@ struct DiscoveredDevice: Identifiable, Hashable {
     let name: String
     let ip: String
     let port: UInt16
-    let lastSeen: Date
 }
 
 final class TransferManager: ObservableObject {
@@ -52,8 +51,15 @@ final class TransferManager: ObservableObject {
         }
     }
 
+    private struct DiscoveryEntry {
+        var device: DiscoveredDevice
+        var lastSeen: Date
+    }
+
     private var sessions: [String: Session] = [:]
     private let sessionsLock = NSLock()
+    private var discoveryMap: [String: DiscoveryEntry] = [:]
+    private let discoveryLock = NSLock()
     private var connectingEndpoints: Set<String> = []
     private var listenFd: Int32 = -1
     private var udpFd: Int32 = -1
@@ -73,8 +79,9 @@ final class TransferManager: ObservableObject {
         df.dateFormat = "HH:mm:ss"
         let line = "[\(df.string(from: Date()))] \(msg)"
         DispatchQueue.main.async {
-            self.logs.append(line)
-            if self.logs.count > 200 { self.logs.removeFirst() }
+            // 新日志始终插入第 1 行
+            self.logs.insert(line, at: 0)
+            if self.logs.count > 200 { self.logs.removeLast() }
         }
     }
 
@@ -92,7 +99,7 @@ final class TransferManager: ObservableObject {
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
-        log("服务已启动，端口：\(Constants.DEFAULT_PORT)，本机固定配对码：\(identity.pairCode)")
+        log("服务已启动，端口：\(String(Constants.DEFAULT_PORT))，本机固定配对码：\(identity.pairCode)")
     }
 
     private func startTcpServer() {
@@ -135,6 +142,46 @@ final class TransferManager: ObservableObject {
                 DispatchQueue.global(qos: .userInitiated).async {
                     self.handleSocket(fd: cfd, remoteIp: ipStr, isOutbound: false, expectedCode: "")
                 }
+            }
+        }
+    }
+
+    private func getBroadcastAddresses() -> [in_addr] {
+        var addrs: [in_addr] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+                let flags = Int32(ptr.pointee.ifa_flags)
+                if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0 && (flags & IFF_BROADCAST) != 0,
+                   ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+                   let dst = ptr.pointee.ifa_dstaddr {
+                    let sin = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    addrs.append(sin.sin_addr)
+                }
+            }
+            freeifaddrs(ifaddr)
+        }
+        var globalBcast = in_addr()
+        globalBcast.s_addr = INADDR_BROADCAST
+        addrs.append(globalBcast)
+        return addrs
+    }
+
+    private func publishDiscoveredIfNeeded() {
+        sessionsLock.lock()
+        let connectedIds = Set(sessions.filter { $0.value.alive }.keys)
+        sessionsLock.unlock()
+
+        discoveryLock.lock()
+        let sorted = discoveryMap.values
+            .map { $0.device }
+            .filter { !connectedIds.contains($0.deviceId) }
+            .sorted { $0.deviceId < $1.deviceId }
+        discoveryLock.unlock()
+
+        DispatchQueue.main.async {
+            if self.discoveredDevices != sorted {
+                self.discoveredDevices = sorted
             }
         }
     }
@@ -184,10 +231,11 @@ final class TransferManager: ObservableObject {
                 inet_ntop(AF_INET, &from.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
                 let ipStr = String(cString: ipBuf)
 
-                DispatchQueue.main.async {
-                    self.discoveredDevices.removeAll { $0.deviceId == devId || Date().timeIntervalSince($0.lastSeen) > 10 }
-                    self.discoveredDevices.append(DiscoveredDevice(deviceId: devId, name: devName, ip: ipStr, port: port, lastSeen: Date()))
-                }
+                let dev = DiscoveredDevice(deviceId: devId, name: devName, ip: ipStr, port: port)
+                self.discoveryLock.lock()
+                self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
+                self.discoveryLock.unlock()
+                self.publishDiscoveredIfNeeded()
             }
         }
     }
@@ -205,24 +253,38 @@ final class TransferManager: ObservableObject {
                     pkt.append(UInt8(idB.count)); pkt.append(idB)
                     pkt.append(UInt8(nmB.count)); pkt.append(nmB)
 
-                    var bcast = sockaddr_in()
-                    bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    bcast.sin_family = sa_family_t(AF_INET)
-                    bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
-                    bcast.sin_addr.s_addr = INADDR_BROADCAST
-                    pkt.withUnsafeBytes { raw in
-                        withUnsafePointer(to: &bcast) {
-                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                                _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    for bAddr in self.getBroadcastAddresses() {
+                        var bcast = sockaddr_in()
+                        bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        bcast.sin_family = sa_family_t(AF_INET)
+                        bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+                        bcast.sin_addr = bAddr
+                        pkt.withUnsafeBytes { raw in
+                            withUnsafePointer(to: &bcast) {
+                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
                             }
                         }
                     }
                 }
 
+                // 清理超时发现设备
+                let now = Date()
+                var expiredAny = false
+                self.discoveryLock.lock()
+                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 12.0 {
+                    self.discoveryMap.removeValue(forKey: k)
+                    expiredAny = true
+                }
+                self.discoveryLock.unlock()
+                if expiredAny {
+                    self.publishDiscoveredIfNeeded()
+                }
+
                 self.sessionsLock.lock()
                 let list = Array(self.sessions.values)
                 self.sessionsLock.unlock()
-                let now = Date()
                 for s in list {
                     if now.timeIntervalSince(s.lastRecv) > Constants.RECV_TIMEOUT_SEC {
                         self.dropDeadSession(s.info.deviceId, reason: "心跳超时")
@@ -310,14 +372,14 @@ final class TransferManager: ObservableObject {
             }
 
             if isAutoReconnect {
-                self.log("正在自动重连上次设备 \(cleanIp):\(port) ...")
+                self.log("正在自动重连上次设备 \(cleanIp):\(String(port)) ...")
             } else {
-                self.log("正在连接 \(cleanIp):\(port) ...")
+                self.log("正在连接 \(cleanIp):\(String(port)) ...")
             }
 
             let fd = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
             guard fd >= 0 else {
-                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp):\(port)")
+                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp):\(String(port))")
                 self.syncPeerListUI()
                 return
             }
@@ -337,6 +399,7 @@ final class TransferManager: ObservableObject {
             log("设备 \(s.info.name) 已断开（\(reason)）")
         }
         syncPeerListUI()
+        publishDiscoveredIfNeeded()
     }
 
     /// 用户主动点击「断开」：断开连接并清除自动重连记录
@@ -354,6 +417,7 @@ final class TransferManager: ObservableObject {
             log("已手动断开设备：\(s.info.name)")
         }
         syncPeerListUI()
+        publishDiscoveredIfNeeded()
     }
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
@@ -470,7 +534,6 @@ final class TransferManager: ObservableObject {
             let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1])
 
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: expectedCode, connected: true)
-            upsertSavedPeer(session.info)
         } else {
             guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
                 Darwin.close(fd); return
@@ -502,7 +565,6 @@ final class TransferManager: ObservableObject {
                 return
             }
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: saved?.pairCode ?? "", connected: true)
-            upsertSavedPeer(session.info)
         }
 
         // 记录最近成功连接的设备 ID，用于后台切回前台时自动重连
@@ -516,8 +578,9 @@ final class TransferManager: ObservableObject {
         sessions[session.info.deviceId] = session
         sessionsLock.unlock()
 
+        upsertSavedPeer(session.info)
+        publishDiscoveredIfNeeded()
         log("已连接设备：\(session.info.name) (\(remoteIp))")
-        syncPeerListUI()
 
         while running && session.alive {
             guard let pkt = recvFrame(fd: fd) else { break }
@@ -596,6 +659,7 @@ final class TransferManager: ObservableObject {
             log("设备已断开：\(session.info.name)")
         }
         syncPeerListUI()
+        publishDiscoveredIfNeeded()
     }
 
     private func uniqueSaveUrl(baseName: String) -> URL {
@@ -757,11 +821,19 @@ final class TransferManager: ObservableObject {
     }
 
     private func upsertSavedPeer(_ peer: PeerInfo) {
+        sessionsLock.lock()
+        let activeIds = Set(sessions.filter { $0.value.alive }.keys)
+        sessionsLock.unlock()
+
         DispatchQueue.main.async {
             self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
-            self.savedPeers.append(peer)
+            var updated = peer
+            updated.connected = activeIds.contains(peer.deviceId)
+            self.savedPeers.append(updated)
+            for i in self.savedPeers.indices {
+                self.savedPeers[i].connected = activeIds.contains(self.savedPeers[i].deviceId)
+            }
             self.persistSavedPeers(self.savedPeers)
-            self.syncPeerListUI()
         }
     }
 

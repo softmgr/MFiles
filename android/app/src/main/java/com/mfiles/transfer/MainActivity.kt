@@ -4,11 +4,15 @@ import android.Manifest
 import android.app.AlertDialog
 import android.content.*
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.net.Uri
 import android.os.*
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +28,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var etIp: EditText
     private lateinit var etPort: EditText
     private lateinit var etCode: EditText
+    private lateinit var btnConnect: Button
     private lateinit var peersContainer: LinearLayout
     private lateinit var discoveredContainer: LinearLayout
     private lateinit var progressLayout: LinearLayout
@@ -31,6 +36,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var tvLogs: TextView
     private lateinit var logScroll: ScrollView
+
+    private val logLines = ArrayDeque<String>()
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
@@ -77,13 +84,42 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    // 点击任意非输入框区域时自动收起键盘
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.action == MotionEvent.ACTION_DOWN) {
+            val v = currentFocus
+            if (v is EditText) {
+                val outRect = Rect()
+                v.getGlobalVisibleRect(outRect)
+                if (!outRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                    v.clearFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(v.windowToken, 0)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isNightMode(): Boolean {
+        return (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+
     private fun buildUI() {
+        val night = isNightMode()
+        val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
+        val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
         }
 
-        tvHeader = TextView(this).apply { textSize = 15f }
+        tvHeader = TextView(this).apply {
+            textSize = 15f
+            setPadding(24, 20, 24, 20)
+            setBackgroundColor(cardBgColor)
+        }
         root.addView(tvHeader)
 
         // 手动连接区（支持跨路由器输入上层 IP）
@@ -93,20 +129,20 @@ class MainActivity : ComponentActivity() {
         }
         etIp = EditText(this).apply {
             hint = "目标 IP"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.45f)
         }
         etPort = EditText(this).apply {
             hint = "端口"
             setText(Constants.DEFAULT_PORT.toString())
             inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
         }
         etCode = EditText(this).apply {
             hint = "6位配对码"
             inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.45f)
         }
-        val btnConnect = Button(this).apply {
+        btnConnect = Button(this).apply {
             text = "连接"
             setOnClickListener {
                 val ip = etIp.text.toString().trim()
@@ -128,7 +164,7 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 8, 0, 12)
         }
         val btnSendFiles = Button(this).apply {
-            text = "传送文件（多选）"
+            text = "传送文件"
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { filePicker.launch(arrayOf("*/*")) }
         }
@@ -164,21 +200,38 @@ class MainActivity : ComponentActivity() {
         root.addView(progressLayout)
 
         // 局域网发现列表
-        root.addView(TextView(this).apply { text = "同层局域网设备（点击填入）："; textSize = 13f })
-        discoveredContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(TextView(this).apply {
+            text = "同层局域网设备（点击填入）："
+            textSize = 13f
+            setTextColor(secondaryTextColor)
+        })
+        discoveredContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 4, 0, 4)
+        }
         root.addView(discoveredContainer)
 
-        // 已配对与已连接设备列表（支持手动断开）
-        root.addView(TextView(this).apply { text = "已配对 / 在线设备："; textSize = 13f; setPadding(0, 12, 0, 4) })
+        // 已配对与已连接设备列表
+        root.addView(TextView(this).apply {
+            text = "已配对 / 在线设备："
+            textSize = 13f
+            setTextColor(secondaryTextColor)
+            setPadding(0, 10, 0, 4)
+        })
         peersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(peersContainer)
 
-        // 底部常驻日志框
-        root.addView(TextView(this).apply { text = "运行与接收日志："; textSize = 13f; setPadding(0, 12, 0, 4) })
+        // 底部常驻日志框（最新日志显示在第 1 行）
+        root.addView(TextView(this).apply {
+            text = "运行与接收日志："
+            textSize = 13f
+            setTextColor(secondaryTextColor)
+            setPadding(0, 10, 0, 4)
+        })
         tvLogs = TextView(this).apply { textSize = 12f }
         logScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            setBackgroundColor(0xFFF2F2F7.toInt())
+            setBackgroundColor(cardBgColor)
             setPadding(16, 16, 16, 16)
             addView(tvLogs)
         }
@@ -202,49 +255,88 @@ class MainActivity : ComponentActivity() {
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        tvLogs.append("[$ts] $msg\n")
-        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        logLines.addFirst("[$ts] $msg")
+        while (logLines.size > 200) logLines.removeLast()
+        tvLogs.text = logLines.joinToString("\n")
+        logScroll.post { logScroll.scrollTo(0, 0) }
     }
 
     private fun refreshAll() {
         val svc = service ?: return
         val ips = svc.getLocalIpAddresses().joinToString(" / ").ifEmpty { "未连接 Wi-Fi" }
         tvHeader.text = "本机 IP：$ips\n本机固定配对码：【 ${svc.identity.pairCode} 】  端口：${Constants.DEFAULT_PORT}"
+
+        val savedPeers = svc.getSavedPeers()
+        val activePeer = savedPeers.firstOrNull { it.connected }
+        val locked = (activePeer != null)
+        if (activePeer != null) {
+            etIp.setText(activePeer.ip)
+            etPort.setText(activePeer.port.toString())
+            if (activePeer.pairCode.isNotEmpty()) {
+                etCode.setText(activePeer.pairCode)
+            }
+        }
+        etIp.isEnabled = !locked
+        etPort.isEnabled = !locked
+        etCode.isEnabled = !locked
+        btnConnect.isEnabled = !locked
+
         refreshDiscovered()
 
         peersContainer.removeAllViews()
-        for (p in svc.getSavedPeers()) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val label = TextView(this).apply {
-                text = "${if (p.connected) "[已连接]" else "[离线]"} ${p.name} (${p.ip})"
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val btnToggle = Button(this).apply {
-                text = if (p.connected) "断开" else "连接"
-                setOnClickListener {
-                    if (p.connected) svc.disconnectPeer(p.deviceId)
-                    else svc.connectToPeer(p.ip, p.port, p.pairCode)
+        if (savedPeers.isEmpty()) {
+            peersContainer.addView(TextView(this).apply {
+                text = "暂无已配对设备"
+                textSize = 12f
+                alpha = 0.65f
+                setPadding(8, 8, 8, 8)
+            })
+        } else {
+            for (p in savedPeers) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                 }
+                val label = TextView(this).apply {
+                    text = "${if (p.connected) "[已连接]" else "[离线]"} ${p.name} (${p.ip})"
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val btnToggle = Button(this).apply {
+                    text = if (p.connected) "断开" else "连接"
+                    setOnClickListener {
+                        if (p.connected) svc.disconnectPeer(p.deviceId)
+                        else svc.connectToPeer(p.ip, p.port, p.pairCode)
+                    }
+                }
+                val btnDel = Button(this).apply {
+                    text = "删除"
+                    setOnClickListener { svc.forgetPeer(p.deviceId) }
+                }
+                row.addView(label); row.addView(btnToggle); row.addView(btnDel)
+                peersContainer.addView(row)
             }
-            val btnDel = Button(this).apply {
-                text = "删除"
-                setOnClickListener { svc.forgetPeer(p.deviceId) }
-            }
-            row.addView(label); row.addView(btnToggle); row.addView(btnDel)
-            peersContainer.addView(row)
         }
     }
 
     private fun refreshDiscovered() {
         val svc = service ?: return
         discoveredContainer.removeAllViews()
-        for (d in svc.getDiscoveredDevices()) {
+        val list = svc.getDiscoveredDevices()
+        if (list.isEmpty()) {
+            discoveredContainer.addView(TextView(this).apply {
+                text = "暂无未连接设备（跨路由请直接在上方输入 IP）"
+                textSize = 12f
+                alpha = 0.65f
+                setPadding(8, 8, 8, 8)
+            })
+            return
+        }
+        val locked = svc.getConnectedPeers().isNotEmpty()
+        for (d in list) {
             val btn = Button(this).apply {
                 text = "${d.name} (${d.ip}:${d.port})"
                 setOnClickListener {
+                    if (locked) return@setOnClickListener
                     etIp.setText(d.ip)
                     etPort.setText(d.port.toString())
                     svc.getSavedPeers().find { it.deviceId == d.deviceId }?.let { etCode.setText(it.pairCode) }

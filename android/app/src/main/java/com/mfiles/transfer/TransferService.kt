@@ -3,6 +3,7 @@ package com.mfiles.transfer
 import android.app.*
 import android.content.*
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -50,6 +51,7 @@ class TransferService : Service() {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     lateinit var identity: LocalIdentity
     private val sessions = ConcurrentHashMap<String, PeerSession>()
@@ -82,6 +84,7 @@ class TransferService : Service() {
     override fun onCreate() {
         super.onCreate()
         identity = DeviceIdentity.get(this)
+        acquireMulticastLock()
         startForegroundNotification()
         startEngine()
     }
@@ -92,10 +95,23 @@ class TransferService : Service() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
         sessions.values.forEach { closeSession(it) }
         sessions.clear()
         ioPool.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("MFilesDiscoveryLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
     }
 
     private fun startForegroundNotification() {
@@ -126,16 +142,31 @@ class TransferService : Service() {
                 @Suppress("DEPRECATION")
                 getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             } ?: return
-
             if (!vibrator.hasVibrator()) return
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
             } else {
+                @Suppress("DEPRECATION")
                 vibrator.vibrate(VibrationEffect.createOneShot(25L, 160))
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
+    }
+
+    private fun getAllBroadcastAddresses(): List<InetAddress> {
+        val set = LinkedHashSet<InetAddress>()
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (nif.isUp && !nif.isLoopback) {
+                    nif.interfaceAddresses.forEach { ia ->
+                        ia.broadcast?.let { set.add(it) }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            set.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {}
+        return set.toList()
     }
 
     private fun startEngine() {
@@ -174,13 +205,18 @@ class TransferService : Service() {
                         val port = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
                         var pos = 6
                         val idLen = buf[pos++].toInt() and 0xFF
+                        if (pos + idLen + 1 > pkt.length) continue
                         val devId = String(buf, pos, idLen, Charsets.UTF_8); pos += idLen
                         val nameLen = buf[pos++].toInt() and 0xFF
+                        if (pos + nameLen > pkt.length) continue
                         val devName = String(buf, pos, nameLen, Charsets.UTF_8)
                         if (devId != identity.deviceId) {
                             val ip = pkt.address.hostAddress ?: ""
+                            val prev = discovered[devId]
                             discovered[devId] = DiscoveredDevice(devId, devName, ip, port, System.currentTimeMillis())
-                            onDiscoveryUpdated?.invoke()
+                            if (prev == null || prev.ip != ip || prev.name != devName || prev.port != port) {
+                                onDiscoveryUpdated?.invoke()
+                            }
                         }
                     }
                 }
@@ -200,10 +236,24 @@ class TransferService : Service() {
                         write(idBytes.size); write(idBytes)
                         write(nameBytes.size); write(nameBytes)
                     }.toByteArray()
-                    udpSocket?.send(DatagramPacket(out, out.size, InetAddress.getByName("255.255.255.255"), Constants.DISCOVERY_UDP_PORT))
+                    for (bAddr in getAllBroadcastAddresses()) {
+                        try {
+                            udpSocket?.send(DatagramPacket(out, out.size, bAddr, Constants.DISCOVERY_UDP_PORT))
+                        } catch (_: Exception) {}
+                    }
                 } catch (_: Exception) {}
 
                 val now = System.currentTimeMillis()
+                var expiredAny = false
+                val it = discovered.entries.iterator()
+                while (it.hasNext()) {
+                    if (now - it.next().value.lastSeenMs >= 12_000L) {
+                        it.remove()
+                        expiredAny = true
+                    }
+                }
+                if (expiredAny) onDiscoveryUpdated?.invoke()
+
                 for (sess in sessions.values) {
                     if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
                         log("设备 ${sess.info.name} 心跳超时，已断开")
@@ -252,6 +302,7 @@ class TransferService : Service() {
             log("已手动断开设备：${it.info.name}")
         }
         onPeersUpdated?.invoke()
+        onDiscoveryUpdated?.invoke()
     }
 
     fun reconnectLastPeerIfNeeded() {
@@ -262,6 +313,7 @@ class TransferService : Service() {
                 closeSession(sess)
                 log("设备 ${sess.info.name} 休眠断线")
                 onPeersUpdated?.invoke()
+                onDiscoveryUpdated?.invoke()
             }
         }
         val lastId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
@@ -386,6 +438,7 @@ class TransferService : Service() {
         sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
         onPeersUpdated?.invoke()
+        onDiscoveryUpdated?.invoke()
 
         while (running.get() && tempSess.alive) {
             val pkt = recvEncryptedFrame(inStream) ?: break
@@ -455,6 +508,7 @@ class TransferService : Service() {
         closeSession(tempSess)
         log("设备已断开：${tempSess.info.name}")
         onPeersUpdated?.invoke()
+        onDiscoveryUpdated?.invoke()
     }
 
     private fun openDownloadOutputStream(fileName: String): OutputStream? {
@@ -570,7 +624,9 @@ class TransferService : Service() {
 
     fun getDiscoveredDevices(): List<DiscoveredDevice> {
         val now = System.currentTimeMillis()
-        return discovered.values.filter { now - it.lastSeenMs < 10_000L }
+        return discovered.values
+            .filter { now - it.lastSeenMs < 12_000L && sessions[it.deviceId]?.alive != true }
+            .sortedBy { it.deviceId }
     }
 
     fun getLocalIpAddresses(): List<String> {
@@ -593,7 +649,7 @@ class TransferService : Service() {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val id = o.getString("id")
-            out.add(PeerInfo(id, o.getString("name"), o.getString("ip"), o.getInt("port"), o.getString("code"), sessions.containsKey(id)))
+            out.add(PeerInfo(id, o.getString("name"), o.getString("ip"), o.getInt("port"), o.getString("code"), sessions[id]?.alive == true))
         }
         return out
     }
@@ -621,5 +677,6 @@ class TransferService : Service() {
         }
         getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE).edit().putString("list", arr.toString()).apply()
         onPeersUpdated?.invoke()
+        onDiscoveryUpdated?.invoke()
     }
 }
