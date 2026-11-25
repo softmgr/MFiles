@@ -540,9 +540,9 @@ final class TransferManager: ObservableObject {
             let taskId = UInt64(Date().timeIntervalSince1970 * 1000)
 
             var beginPkt = Data([0x04])
-            appendU64BE(&beginPkt, taskId)
-            appendU32BE(&beginPkt, UInt32(urls.count))
-            appendU64BE(&beginPkt, totalBytes)
+            self.appendU64BE(&beginPkt, taskId)
+            self.appendU32BE(&beginPkt, UInt32(urls.count))
+            self.appendU64BE(&beginPkt, totalBytes)
             targets.forEach { _ = self.sendFrame(session: $0, plain: beginPkt) }
 
             var sentBytes: UInt64 = 0
@@ -556,13 +556,13 @@ final class TransferManager: ObservableObject {
                 while !self.abortRequested {
                     let chunk = fh.readData(ofLength: Constants.FILE_CHUNK_SIZE)
                     var pkt = Data([0x05])
-                    appendU64BE(&pkt, taskId)
-                    appendU32BE(&pkt, UInt32(idx))
+                    self.appendU64BE(&pkt, taskId)
+                    self.appendU32BE(&pkt, UInt32(idx))
                     pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
                     pkt.append(UInt8(nameBytes.count & 0xFF))
                     pkt.append(nameBytes)
-                    appendU64BE(&pkt, fileSize)
-                    appendU64BE(&pkt, offset)
+                    self.appendU64BE(&pkt, fileSize)
+                    self.appendU64BE(&pkt, offset)
                     pkt.append(chunk)
 
                     targets.forEach { _ = self.sendFrame(session: $0, plain: pkt) }
@@ -581,7 +581,7 @@ final class TransferManager: ObservableObject {
             }
 
             var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
-            appendU64BE(&endPkt, taskId)
+            self.appendU64BE(&endPkt, taskId)
             targets.forEach { _ = self.sendFrame(session: $0, plain: endPkt) }
             DispatchQueue.main.async { self.isTransferring = false }
             self.log(self.abortRequested ? "已中止发送" : "文件发送完成（共 \(urls.count) 个）")
