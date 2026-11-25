@@ -143,6 +143,23 @@ namespace {
         return MessageBoxW(hOwner, text.c_str(), caption.c_str(), type | MB_TOPMOST | MB_SETFOREGROUND);
     }
 
+    bool HasSilentArg() {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (!argv) return false;
+        bool silent = false;
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--silent") == 0 ||
+                _wcsicmp(argv[i], L"-silent") == 0 ||
+                _wcsicmp(argv[i], L"/silent") == 0) {
+                silent = true;
+                break;
+            }
+        }
+        LocalFree(argv);
+        return silent;
+    }
+
     // 生成去色灰度托盘图标（未连接设备时使用）
     HICON CreateGrayscaleIcon(HICON hSrc) {
         if (!hSrc) return nullptr;
@@ -688,11 +705,12 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 4. 极简设置窗口（新增“自动传送剪贴板文本”复选框） ====================
-    constexpr int IDC_SET_DIR      = 601;
-    constexpr int IDC_SET_BROWSE   = 602;
-    constexpr int IDC_SET_PORT     = 603;
-    constexpr int IDC_SET_AUTOCLIP = 604;
+    // ==================== 4. 极简设置窗口（新增“开机自动启动”与“自动传送剪贴板文本”复选框） ====================
+    constexpr int IDC_SET_DIR       = 601;
+    constexpr int IDC_SET_BROWSE    = 602;
+    constexpr int IDC_SET_PORT      = 603;
+    constexpr int IDC_SET_AUTOCLIP  = 604;
+    constexpr int IDC_SET_AUTOSTART = 605;
     HFONT g_hSetFont = nullptr;
 
     LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -723,14 +741,20 @@ namespace {
                 DpiScale(118, dpi), DpiScale(53, dpi), DpiScale(95, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_SET_PORT), g_hInst, nullptr);
 
-            HWND hChk = CreateWindowExW(0, L"BUTTON", L"自动传送剪贴板文本",
+            HWND hChkClip = CreateWindowExW(0, L"BUTTON", L"自动传送剪贴板文本",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                DpiScale(14, dpi), DpiScale(92, dpi), DpiScale(220, dpi), DpiScale(24, dpi),
+                DpiScale(14, dpi), DpiScale(92, dpi), DpiScale(240, dpi), DpiScale(24, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_SET_AUTOCLIP), g_hInst, nullptr);
-            SendMessageW(hChk, BM_SETCHECK, AppConfig::Instance().GetAutoSendClipboard() ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(hChkClip, BM_SETCHECK, AppConfig::Instance().GetAutoSendClipboard() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+            HWND hChkStart = CreateWindowExW(0, L"BUTTON", L"开机自动启动（静默后台启动）",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                DpiScale(14, dpi), DpiScale(124, dpi), DpiScale(260, dpi), DpiScale(24, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_SET_AUTOSTART), g_hInst, nullptr);
+            SendMessageW(hChkStart, BM_SETCHECK, AppConfig::Instance().IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 
             CreateWindowExW(0, L"BUTTON", L"保存设置", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                DpiScale(354, dpi), DpiScale(124, dpi), DpiScale(96, dpi), DpiScale(30, dpi),
+                DpiScale(354, dpi), DpiScale(158, dpi), DpiScale(96, dpi), DpiScale(30, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDOK), g_hInst, nullptr);
             ApplyFontToChildren(hwnd, g_hSetFont);
             SetFocus(GetDlgItem(hwnd, IDC_SET_DIR));
@@ -751,6 +775,9 @@ namespace {
                     }
                     CoTaskMemFree(pidl);
                 }
+            } else if (id == IDC_SET_AUTOSTART) {
+                bool enableStart = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED);
+                AppConfig::Instance().SetAutoStartEnabled(enableStart);
             } else if (id == IDOK) {
                 wchar_t dir[MAX_PATH] = { 0 }, portW[16] = { 0 };
                 GetWindowTextW(GetDlgItem(hwnd, IDC_SET_DIR), dir, MAX_PATH);
@@ -761,10 +788,12 @@ namespace {
                     return 0;
                 }
                 bool autoClip = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOCLIP), BM_GETCHECK, 0, 0) == BST_CHECKED);
+                bool autoStart = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED);
                 CreateDirectoryW(dir, nullptr);
                 AppConfig::Instance().SetSaveDir(dir);
                 AppConfig::Instance().SetListenPort(static_cast<uint16_t>(port));
                 AppConfig::Instance().SetAutoSendClipboard(autoClip);
+                AppConfig::Instance().SetAutoStartEnabled(autoStart);
                 AppConfig::Instance().Save();
                 if (!NetworkEngine::Instance().RestartListener(static_cast<uint16_t>(port))) {
                     ShowForegroundMessageBox(hwnd, L"新端口绑定失败，可能已被占用。", L"MFiles", MB_ICONWARNING);
@@ -931,7 +960,7 @@ namespace {
                 if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-                    RECT wrc = CalcWindowRectForClient(464, 170, style, 0, dpi);
+                    RECT wrc = CalcWindowRectForClient(464, 204, style, 0, dpi);
                     int w = wrc.right - wrc.left;
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
@@ -1067,7 +1096,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"MFiles", MB_ICONERROR);
     } else {
         UpdateTrayAppearance();
-        ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
+        if (!HasSilentArg()) {
+            ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
+        }
     }
 
     MSG msg{};

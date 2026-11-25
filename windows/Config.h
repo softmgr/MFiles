@@ -20,6 +20,9 @@ public:
     bool GetAutoSendClipboard() const { return autoSendClipboard_; }
     void SetAutoSendClipboard(bool enable) { autoSendClipboard_ = enable; }
 
+    bool IsAutoStartEnabled() const;
+    bool SetAutoStartEnabled(bool enable);
+
     std::vector<PeerInfo> GetSavedPeers() const;
     bool FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const;
     void UpsertSavedPeer(const PeerInfo& peer);

@@ -9,6 +9,8 @@
 #include "Config.h"
 #include "Constants.h"
 
+#pragma comment(lib, "advapi32.lib")
+
 static std::mutex g_cfgMutex;
 
 static std::string TrimCfgStr(const std::string& s) {
@@ -98,6 +100,43 @@ void AppConfig::Save() {
     std::ofstream ofs(peersPath, std::ios::binary | std::ios::trunc);
     for (const auto& p : savedPeers_) {
         ofs << p.deviceId << '\t' << p.name << '\t' << p.ip << '\t' << p.port << '\t' << p.pairCode << "\r\n";
+    }
+}
+
+bool AppConfig::IsAutoStartEnabled() const {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    LONG res = RegQueryValueExW(hKey, L"MFiles-Windows", nullptr, &type, nullptr, &size);
+    RegCloseKey(hKey);
+    return (res == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t));
+}
+
+bool AppConfig::SetAutoStartEnabled(bool enable) {
+    HKEY hKey = nullptr;
+    if (enable) {
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        wchar_t exePath[MAX_PATH] = { 0 };
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring cmd = std::wstring(L"\"") + exePath + L"\" --silent";
+        DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        LONG res = RegSetValueExW(hKey, L"MFiles-Windows", 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+        RegCloseKey(hKey);
+        return (res == ERROR_SUCCESS);
+    } else {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+            return true;
+        }
+        LONG res = RegDeleteValueW(hKey, L"MFiles-Windows");
+        RegCloseKey(hKey);
+        return (res == ERROR_SUCCESS || res == ERROR_FILE_NOT_FOUND);
     }
 }
 

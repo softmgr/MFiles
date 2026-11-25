@@ -402,6 +402,7 @@ class TransferService : Service() {
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
             val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
             val cdB = expectedCode.toByteArray(Charsets.UTF_8)
+            val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
             val req = ByteArrayOutputStream().apply {
                 write(0x01)
                 write(idB.size); write(idB)
@@ -409,6 +410,7 @@ class TransferService : Service() {
                 write((Constants.DEFAULT_PORT shr 8) and 0xFF)
                 write(Constants.DEFAULT_PORT and 0xFF)
                 write(cdB.size); write(cdB)
+                write(ownB.size); write(ownB)
             }.toByteArray()
 
             if (!sendEncryptedFrame(tempSess, req)) { closeSession(tempSess); return }
@@ -426,9 +428,16 @@ class TransferService : Service() {
             val pId = String(ack, pos, pIdLen, Charsets.UTF_8); pos += pIdLen
             val pNmLen = ack[pos++].toInt() and 0xFF
             val pNm = String(ack, pos, pNmLen, Charsets.UTF_8); pos += pNmLen
-            val pPort = ((ack[pos].toInt() and 0xFF) shl 8) or (ack[pos + 1].toInt() and 0xFF)
+            val pPort = ((ack[pos].toInt() and 0xFF) shl 8) or (ack[pos + 1].toInt() and 0xFF); pos += 2
+            var storedCode = expectedCode
+            if (storedCode.isEmpty() && pos < ack.size) {
+                val ownLen = ack[pos++].toInt() and 0xFF
+                if (pos + ownLen <= ack.size) {
+                    storedCode = String(ack, pos, ownLen, Charsets.UTF_8)
+                }
+            }
 
-            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, expectedCode, true)
+            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, storedCode, true)
             savePeer(tempSess.info)
         } else {
             val req = recvEncryptedFrame(inStream)
@@ -440,13 +449,21 @@ class TransferService : Service() {
             val pNm = String(req, pos, pNmLen, Charsets.UTF_8); pos += pNmLen
             val pPort = ((req[pos].toInt() and 0xFF) shl 8) or (req[pos + 1].toInt() and 0xFF); pos += 2
             val cdLen = req[pos++].toInt() and 0xFF
-            val recvCode = String(req, pos, cdLen, Charsets.UTF_8)
+            val recvCode = String(req, pos, cdLen, Charsets.UTF_8); pos += cdLen
+            var peerOwnCode = ""
+            if (pos < req.size) {
+                val ownLen = req[pos++].toInt() and 0xFF
+                if (pos + ownLen <= req.size) {
+                    peerOwnCode = String(req, pos, ownLen, Charsets.UTF_8)
+                }
+            }
 
             val saved = getSavedPeers().find { it.deviceId == pId }
             val ok = (recvCode == identity.pairCode) || (saved != null)
 
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
             val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+            val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
             val ack = ByteArrayOutputStream().apply {
                 write(0x02)
                 write(if (ok) 0x00 else 0x01)
@@ -454,13 +471,15 @@ class TransferService : Service() {
                 write(nmB.size); write(nmB)
                 write((Constants.DEFAULT_PORT shr 8) and 0xFF)
                 write(Constants.DEFAULT_PORT and 0xFF)
+                write(ownB.size); write(ownB)
             }.toByteArray()
             sendEncryptedFrame(tempSess, ack)
             if (!ok) {
                 log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
                 closeSession(tempSess); return
             }
-            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, saved?.pairCode ?: "", true)
+            val storedCode = peerOwnCode.ifEmpty { saved?.pairCode.orEmpty() }
+            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, storedCode, true)
             savePeer(tempSess.info)
         }
 
@@ -471,6 +490,8 @@ class TransferService : Service() {
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
+
+        var peerGracefulDisconnect = false
 
         while (running.get() && tempSess.alive) {
             val pkt = recvEncryptedFrame(inStream) ?: break
