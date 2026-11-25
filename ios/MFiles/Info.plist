@@ -1,4 +1,3 @@
-<!-- ios/MFiles/Info.plist -->
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -7,6 +6,12 @@
     <string>MFiles</string>
     <key>CFBundleDisplayName</key>
     <string>MFiles</string>
+    <key>CFBundleExecutable</key>
+    <string>MFiles</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleIdentifier</key>
     <string>com.mfiles.transfer</string>
     <key>CFBundleShortVersionString</key>
@@ -20,8 +25,12 @@
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用于局域网设备互传文件和剪贴板</string>
+    <string>用于局域网与跨路由器设备互传文件和剪贴板</string>
     <key>UILaunchScreen</key>
     <dict/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+    </array>
 </dict>
 </plist>
