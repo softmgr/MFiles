@@ -74,6 +74,14 @@ final class TransferManager: ObservableObject {
         }
     }
 
+    private func triggerHaptic() {
+        DispatchQueue.main.async {
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.prepare()
+            generator.impactOccurred()
+        }
+    }
+
     func start() {
         guard !running else { return }
         running = true
@@ -411,6 +419,7 @@ final class TransferManager: ObservableObject {
                         self.lastClipboardText = text
                         UIPasteboard.general.string = text
                     }
+                    self.triggerHaptic()
                     log("收到来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
                 }
             } else if cmd == 0x04, pkt.count >= 21 {
@@ -449,7 +458,8 @@ final class TransferManager: ObservableObject {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
                 DispatchQueue.main.async { self.isTransferring = false }
-                log("文件已保存至“文件”App（MFiles 目录）：\(session.savedFileName)")
+                self.triggerHaptic()
+                log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(session.savedFileName)")
             } else if cmd == 0x07 {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
@@ -471,16 +481,15 @@ final class TransferManager: ObservableObject {
 
     private func uniqueSaveUrl(baseName: String) -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("MFiles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
         let clean = baseName.isEmpty ? "received.bin" : baseName
-        var url = dir.appendingPathComponent(clean)
+        var url = docs.appendingPathComponent(clean)
         var idx = 1
         while FileManager.default.fileExists(atPath: url.path) {
             let stem = (clean as NSString).deletingPathExtension
             let ext = (clean as NSString).pathExtension
             let next = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
-            url = dir.appendingPathComponent(next)
+            url = docs.appendingPathComponent(next)
             idx += 1
         }
         return url
@@ -505,10 +514,15 @@ final class TransferManager: ObservableObject {
             self.sessionsLock.lock()
             let targets = targetIds.compactMap { self.sessions[$0] }
             self.sessionsLock.unlock()
+            var anySent = false
             for t in targets {
                 if self.sendFrame(session: t, plain: pkt) {
+                    anySent = true
                     self.log("已发送剪贴板至 \(t.info.name)")
                 }
+            }
+            if anySent {
+                self.triggerHaptic()
             }
         }
     }
@@ -584,6 +598,9 @@ final class TransferManager: ObservableObject {
             self.appendU64BE(&endPkt, taskId)
             targets.forEach { _ = self.sendFrame(session: $0, plain: endPkt) }
             DispatchQueue.main.async { self.isTransferring = false }
+            if !self.abortRequested {
+                self.triggerHaptic()
+            }
             self.log(self.abortRequested ? "已中止发送" : "文件发送完成（共 \(urls.count) 个）")
         }
     }
