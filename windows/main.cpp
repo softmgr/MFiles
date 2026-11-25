@@ -775,9 +775,6 @@ namespace {
                     }
                     CoTaskMemFree(pidl);
                 }
-            } else if (id == IDC_SET_AUTOSTART) {
-                bool enableStart = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED);
-                AppConfig::Instance().SetAutoStartEnabled(enableStart);
             } else if (id == IDOK) {
                 wchar_t dir[MAX_PATH] = { 0 }, portW[16] = { 0 };
                 GetWindowTextW(GetDlgItem(hwnd, IDC_SET_DIR), dir, MAX_PATH);
