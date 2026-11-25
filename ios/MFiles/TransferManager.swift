@@ -1,0 +1,667 @@
+import Foundation
+import Darwin
+import UIKit
+
+struct PeerInfo: Identifiable, Codable, Hashable {
+    var id: String { deviceId }
+    let deviceId: String
+    let name: String
+    let ip: String
+    let port: UInt16
+    let pairCode: String
+    var connected: Bool = false
+}
+
+struct DiscoveredDevice: Identifiable, Hashable {
+    var id: String { deviceId }
+    let deviceId: String
+    let name: String
+    let ip: String
+    let port: UInt16
+    let lastSeen: Date
+}
+
+final class TransferManager: ObservableObject {
+    static let shared = TransferManager()
+
+    let identity = DeviceIdentity.get()
+    @Published var savedPeers: [PeerInfo] = []
+    @Published var discoveredDevices: [DiscoveredDevice] = []
+    @Published var logs: [String] = []
+    @Published var isTransferring = false
+    @Published var progressLabel = ""
+    @Published var progressValue: Double = 0.0
+
+    private final class Session {
+        let fd: Int32
+        var info: PeerInfo
+        let sendLock = NSLock()
+        var alive = true
+        var lastSend = Date()
+        var lastRecv = Date()
+        var recvTaskId: UInt64 = 0
+        var recvFileIdx: UInt32 = UInt32.max
+        var fileHandle: FileHandle?
+        var savedFileName = ""
+        var recvTotal: UInt64 = 0
+        var recvDone: UInt64 = 0
+
+        init(fd: Int32, info: PeerInfo) {
+            self.fd = fd
+            self.info = info
+        }
+    }
+
+    private var sessions: [String: Session] = [:]
+    private let sessionsLock = NSLock()
+    private var listenFd: Int32 = -1
+    private var udpFd: Int32 = -1
+    private var running = false
+    private var abortRequested = false
+    private var lastClipboardText = ""
+
+    private init() {
+        loadSavedPeers()
+    }
+
+    func log(_ msg: String) {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        let line = "[\(df.string(from: Date()))] \(msg)"
+        DispatchQueue.main.async {
+            self.logs.append(line)
+            if self.logs.count > 200 { self.logs.removeFirst() }
+        }
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        startTcpServer()
+        startUdpDiscovery()
+        startHeartbeatTimer()
+        log("服务已启动，端口：\(Constants.DEFAULT_PORT)，本机固定配对码：\(identity.pairCode)")
+    }
+
+    private func startTcpServer() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { return }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = Constants.DEFAULT_PORT.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0, Darwin.listen(fd, 16) == 0 else {
+                Darwin.close(fd)
+                self.log("TCP 端口绑定失败")
+                return
+            }
+            self.listenFd = fd
+
+            while self.running {
+                var cAddr = sockaddr_in()
+                var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &cAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(fd, $0, &cLen)
+                    }
+                }
+                if cfd < 0 { break }
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &cAddr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let ipStr = String(cString: ipBuf)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.handleSocket(fd: cfd, remoteIp: ipStr, isOutbound: false, expectedCode: "")
+                }
+            }
+        }
+    }
+
+    private func startUdpDiscovery() {
+        DispatchQueue.global(qos: .utility).async {
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+            _ = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            self.udpFd = fd
+
+            var buf = [UInt8](repeating: 0, count: 512)
+            while self.running {
+                var from = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(fd, &buf, buf.count, 0, $0, &fromLen)
+                    }
+                }
+                guard n >= 8, buf[0] == 0x4D, buf[1] == 0x46, buf[2] == 0x44, buf[3] == 0x50 else { continue }
+                let port = (UInt16(buf[4]) << 8) | UInt16(buf[5])
+                var pos = 6
+                let idLen = Int(buf[pos]); pos += 1
+                guard pos + idLen + 1 <= n else { continue }
+                let devId = String(bytes: buf[pos..<(pos + idLen)], encoding: .utf8) ?? ""; pos += idLen
+                let nmLen = Int(buf[pos]); pos += 1
+                guard pos + nmLen <= n else { continue }
+                let devName = String(bytes: buf[pos..<(pos + nmLen)], encoding: .utf8) ?? ""
+                guard devId != self.identity.deviceId else { continue }
+
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &from.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let ipStr = String(cString: ipBuf)
+
+                DispatchQueue.main.async {
+                    self.discoveredDevices.removeAll { $0.deviceId == devId || Date().timeIntervalSince($0.lastSeen) > 10 }
+                    self.discoveredDevices.append(DiscoveredDevice(deviceId: devId, name: devName, ip: ipStr, port: port, lastSeen: Date()))
+                }
+            }
+        }
+    }
+
+    private func startHeartbeatTimer() {
+        DispatchQueue.global(qos: .background).async {
+            while self.running {
+                Thread.sleep(forTimeInterval: 1.0)
+                if self.udpFd >= 0 {
+                    var pkt = Data("MFDP".utf8)
+                    pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+                    pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                    let idB = Data(self.identity.deviceId.utf8)
+                    let nmB = Data(self.identity.deviceName.utf8)
+                    pkt.append(UInt8(idB.count)); pkt.append(idB)
+                    pkt.append(UInt8(nmB.count)); pkt.append(nmB)
+
+                    var bcast = sockaddr_in()
+                    bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    bcast.sin_family = sa_family_t(AF_INET)
+                    bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+                    bcast.sin_addr.s_addr = INADDR_BROADCAST
+                    pkt.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &bcast) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+
+                self.sessionsLock.lock()
+                let list = Array(self.sessions.values)
+                self.sessionsLock.unlock()
+                let now = Date()
+                for s in list {
+                    if now.timeIntervalSince(s.lastRecv) > Constants.RECV_TIMEOUT_SEC {
+                        self.disconnectPeer(s.info.deviceId)
+                    } else if now.timeIntervalSince(s.lastSend) >= Constants.HEARTBEAT_SEC {
+                        _ = self.sendFrame(session: s, plain: Data([0x08]))
+                    }
+                }
+            }
+        }
+    }
+
+    func connectToPeer(ip: String, port: UInt16, pairCode: String) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.log("正在连接 \(ip):\(port) ...")
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { return }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+                Darwin.close(fd)
+                self.log("IP 地址格式无效")
+                return
+            }
+            let res = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard res == 0 else {
+                Darwin.close(fd)
+                self.log("无法连接 \(ip):\(port)")
+                return
+            }
+            self.handleSocket(fd: fd, remoteIp: ip, isOutbound: true, expectedCode: pairCode)
+        }
+    }
+
+    func disconnectPeer(_ deviceId: String) {
+        sessionsLock.lock()
+        let removed = sessions.removeValue(forKey: deviceId)
+        sessionsLock.unlock()
+        if let s = removed {
+            s.alive = false
+            try? s.fileHandle?.close()
+            Darwin.close(s.fd)
+            log("已手动断开设备：\(s.info.name)")
+            syncPeerListUI()
+        }
+    }
+
+    private func sendAll(fd: Int32, data: Data) -> Bool {
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func recvAll(fd: Int32, count: Int) -> Data? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = Darwin.recv(fd, &buf[got], count - got, 0)
+            if n <= 0 { return nil }
+            got += n
+        }
+        return Data(buf)
+    }
+
+    private func sendFrame(session: Session, plain: Data) -> Bool {
+        guard let blob = CryptoManager.encrypt(plain) else { return false }
+        var hdr = Data()
+        hdr.append(UInt8((Constants.FRAME_MAGIC >> 8) & 0xFF))
+        hdr.append(UInt8(Constants.FRAME_MAGIC & 0xFF))
+        let len = UInt32(blob.count)
+        hdr.append(UInt8((len >> 24) & 0xFF))
+        hdr.append(UInt8((len >> 16) & 0xFF))
+        hdr.append(UInt8((len >> 8) & 0xFF))
+        hdr.append(UInt8(len & 0xFF))
+
+        session.sendLock.lock()
+        defer { session.sendLock.unlock() }
+        guard session.alive else { return false }
+        let ok = sendAll(fd: session.fd, data: hdr) && sendAll(fd: session.fd, data: blob)
+        if ok { session.lastSend = Date() }
+        return ok
+    }
+
+    private func recvFrame(fd: Int32) -> Data? {
+        guard let hdr = recvAll(fd: fd, count: 6) else { return nil }
+        let magic = (UInt16(hdr[0]) << 8) | UInt16(hdr[1])
+        let len = (UInt32(hdr[2]) << 24) | (UInt32(hdr[3]) << 16) | (UInt32(hdr[4]) << 8) | UInt32(hdr[5])
+        guard magic == Constants.FRAME_MAGIC, len > 0, len <= Constants.MAX_FRAME_SIZE,
+              let blob = recvAll(fd: fd, count: Int(len)) else { return nil }
+        return CryptoManager.decrypt(blob)
+    }
+
+    private func handleSocket(fd: Int32, remoteIp: String, isOutbound: Bool, expectedCode: String) {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        let session = Session(fd: fd, info: PeerInfo(deviceId: "", name: "", ip: remoteIp, port: 0, pairCode: ""))
+
+        if isOutbound {
+            let idB = Data(identity.deviceId.utf8)
+            let nmB = Data(identity.deviceName.utf8)
+            let cdB = Data(expectedCode.utf8)
+            var req = Data([0x01, UInt8(idB.count)])
+            req.append(idB)
+            req.append(UInt8(nmB.count)); req.append(nmB)
+            req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+            req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+            req.append(UInt8(cdB.count)); req.append(cdB)
+
+            guard sendFrame(session: session, plain: req),
+                  let ack = recvFrame(fd: fd), ack.count >= 6, ack[0] == 0x02 else {
+                Darwin.close(fd)
+                log("握手失败：密钥不匹配")
+                return
+            }
+            guard ack[1] == 0x00 else {
+                Darwin.close(fd)
+                log("配对失败：6位配对码错误")
+                return
+            }
+            var pos = 2
+            let idLen = Int(ack[pos]); pos += 1
+            let pId = String(data: ack.subdata(in: pos..<(pos + idLen)), encoding: .utf8) ?? ""; pos += idLen
+            let nmLen = Int(ack[pos]); pos += 1
+            let pNm = String(data: ack.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
+            let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1])
+
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: expectedCode, connected: true)
+            upsertSavedPeer(session.info)
+        } else {
+            guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
+                Darwin.close(fd); return
+            }
+            var pos = 1
+            let idLen = Int(req[pos]); pos += 1
+            let pId = String(data: req.subdata(in: pos..<(pos + idLen)), encoding: .utf8) ?? ""; pos += idLen
+            let nmLen = Int(req[pos]); pos += 1
+            let pNm = String(data: req.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
+            let pPort = (UInt16(req[pos]) << 8) | UInt16(req[pos + 1]); pos += 2
+            let cdLen = Int(req[pos]); pos += 1
+            let recvCode = String(data: req.subdata(in: pos..<(pos + cdLen)), encoding: .utf8) ?? ""
+
+            let saved = savedPeers.first { $0.deviceId == pId }
+            let ok = (recvCode == identity.pairCode) || (saved != nil)
+
+            let idB = Data(identity.deviceId.utf8)
+            let nmB = Data(identity.deviceName.utf8)
+            var ack = Data([0x02, ok ? 0x00 : 0x01, UInt8(idB.count)])
+            ack.append(idB)
+            ack.append(UInt8(nmB.count)); ack.append(nmB)
+            ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+            ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+            _ = sendFrame(session: session, plain: ack)
+
+            guard ok else {
+                Darwin.close(fd)
+                log("拒绝来自 \(remoteIp) 的未授权连接")
+                return
+            }
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: saved?.pairCode ?? "", connected: true)
+            upsertSavedPeer(session.info)
+        }
+
+        sessionsLock.lock()
+        if let old = sessions[session.info.deviceId] {
+            old.alive = false
+            Darwin.close(old.fd)
+        }
+        sessions[session.info.deviceId] = session
+        sessionsLock.unlock()
+
+        log("已连接设备：\(session.info.name) (\(remoteIp))")
+        syncPeerListUI()
+
+        while running && session.alive {
+            guard let pkt = recvFrame(fd: fd) else { break }
+            session.lastRecv = Date()
+            guard !pkt.isEmpty else { continue }
+            let cmd = pkt[0]
+
+            if cmd == 0x08 {
+                continue
+            } else if cmd == 0x03, pkt.count >= 5 {
+                let len = Int((UInt32(pkt[1]) << 24) | (UInt32(pkt[2]) << 16) | (UInt32(pkt[3]) << 8) | UInt32(pkt[4]))
+                if 5 + len <= pkt.count, let text = String(data: pkt.subdata(in: 5..<(5 + len)), encoding: .utf8) {
+                    DispatchQueue.main.async {
+                        self.lastClipboardText = text
+                        UIPasteboard.general.string = text
+                    }
+                    log("收到来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
+                }
+            } else if cmd == 0x04, pkt.count >= 21 {
+                session.recvTaskId = readU64BE(pkt, 1)
+                session.recvTotal = readU64BE(pkt, 13)
+                session.recvDone = 0
+                session.recvFileIdx = UInt32.max
+            } else if cmd == 0x05, pkt.count >= 31 {
+                let taskId = readU64BE(pkt, 1)
+                let fileIdx = UInt32(readU32BE(pkt, 9))
+                let nameLen = Int((UInt16(pkt[13]) << 8) | UInt16(pkt[14]))
+                guard 15 + nameLen + 16 <= pkt.count, taskId == session.recvTaskId else { continue }
+                let rawName = String(data: pkt.subdata(in: 15..<(15 + nameLen)), encoding: .utf8) ?? "received.bin"
+                let baseName = (rawName as NSString).lastPathComponent
+                let chunk = pkt.subdata(in: (15 + nameLen + 16)..<pkt.count)
+
+                if fileIdx != session.recvFileIdx || session.fileHandle == nil {
+                    try? session.fileHandle?.close()
+                    session.recvFileIdx = fileIdx
+                    let dstUrl = uniqueSaveUrl(baseName: baseName)
+                    session.savedFileName = dstUrl.lastPathComponent
+                    FileManager.default.createFile(atPath: dstUrl.path, contents: nil)
+                    session.fileHandle = try? FileHandle(forWritingTo: dstUrl)
+                }
+                if !chunk.isEmpty {
+                    session.fileHandle?.write(chunk)
+                }
+                session.recvDone += UInt64(chunk.count)
+                let pct = session.recvTotal > 0 ? Double(session.recvDone) / Double(session.recvTotal) : 1.0
+                DispatchQueue.main.async {
+                    self.isTransferring = true
+                    self.progressLabel = "正在接收：\(session.savedFileName)"
+                    self.progressValue = pct
+                }
+            } else if cmd == 0x06 {
+                try? session.fileHandle?.close()
+                session.fileHandle = nil
+                DispatchQueue.main.async { self.isTransferring = false }
+                log("文件已保存至“文件”App（MFiles 目录）：\(session.savedFileName)")
+            } else if cmd == 0x07 {
+                try? session.fileHandle?.close()
+                session.fileHandle = nil
+                DispatchQueue.main.async { self.isTransferring = false }
+                log("对方中止了文件传输")
+            }
+        }
+
+        sessionsLock.lock()
+        if sessions[session.info.deviceId]?.fd == fd {
+            sessions.removeValue(forKey: session.info.deviceId)
+        }
+        sessionsLock.unlock()
+        try? session.fileHandle?.close()
+        Darwin.close(fd)
+        log("设备已断开：\(session.info.name)")
+        syncPeerListUI()
+    }
+
+    private func uniqueSaveUrl(baseName: String) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("MFiles", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let clean = baseName.isEmpty ? "received.bin" : baseName
+        var url = dir.appendingPathComponent(clean)
+        var idx = 1
+        while FileManager.default.fileExists(atPath: url.path) {
+            let stem = (clean as NSString).deletingPathExtension
+            let ext = (clean as NSString).pathExtension
+            let next = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            url = dir.appendingPathComponent(next)
+            idx += 1
+        }
+        return url
+    }
+
+    func connectedPeers() -> [PeerInfo] {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        return sessions.values.filter { $0.alive }.map { $0.info }
+    }
+
+    func sendClipboard(text: String, targetIds: [String]) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let bytes = Data(text.utf8)
+            var pkt = Data([0x03])
+            let len = UInt32(bytes.count)
+            pkt.append(UInt8((len >> 24) & 0xFF)); pkt.append(UInt8((len >> 16) & 0xFF))
+            pkt.append(UInt8((len >> 8) & 0xFF)); pkt.append(UInt8(len & 0xFF))
+            pkt.append(bytes)
+
+            self.sessionsLock.lock()
+            let targets = targetIds.compactMap { self.sessions[$0] }
+            self.sessionsLock.unlock()
+            for t in targets {
+                if self.sendFrame(session: t, plain: pkt) {
+                    self.log("已发送剪贴板至 \(t.info.name)")
+                }
+            }
+        }
+    }
+
+    func onAppBecameActive() {
+        guard let current = UIPasteboard.general.string,
+              !current.isEmpty, current != lastClipboardText else { return }
+        lastClipboardText = current
+        let peers = connectedPeers()
+        if peers.count == 1 {
+            sendClipboard(text: current, targetIds: [peers[0].deviceId])
+        }
+    }
+
+    func sendFiles(urls: [URL], targetIds: [String]) {
+        guard !urls.isEmpty, !targetIds.isEmpty else { return }
+        abortRequested = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.sessionsLock.lock()
+            let targets = targetIds.compactMap { self.sessions[$0] }.filter { $0.alive }
+            self.sessionsLock.unlock()
+            guard !targets.isEmpty else { return }
+
+            var totalBytes: UInt64 = 0
+            for u in urls {
+                let sz = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? UInt64) ?? 0
+                totalBytes += sz
+            }
+            let taskId = UInt64(Date().timeIntervalSince1970 * 1000)
+
+            var beginPkt = Data([0x04])
+            appendU64BE(&beginPkt, taskId)
+            appendU32BE(&beginPkt, UInt32(urls.count))
+            appendU64BE(&beginPkt, totalBytes)
+            targets.forEach { _ = self.sendFrame(session: $0, plain: beginPkt) }
+
+            var sentBytes: UInt64 = 0
+            for (idx, u) in urls.enumerated() {
+                if self.abortRequested { break }
+                guard let fh = try? FileHandle(forReadingFrom: u) else { continue }
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? UInt64) ?? 0
+                let nameBytes = Data(u.lastPathComponent.utf8)
+                var offset: UInt64 = 0
+
+                while !self.abortRequested {
+                    let chunk = fh.readData(ofLength: Constants.FILE_CHUNK_SIZE)
+                    var pkt = Data([0x05])
+                    appendU64BE(&pkt, taskId)
+                    appendU32BE(&pkt, UInt32(idx))
+                    pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
+                    pkt.append(UInt8(nameBytes.count & 0xFF))
+                    pkt.append(nameBytes)
+                    appendU64BE(&pkt, fileSize)
+                    appendU64BE(&pkt, offset)
+                    pkt.append(chunk)
+
+                    targets.forEach { _ = self.sendFrame(session: $0, plain: pkt) }
+                    offset += UInt64(chunk.count)
+                    sentBytes += UInt64(chunk.count)
+
+                    let pct = totalBytes > 0 ? Double(sentBytes) / Double(totalBytes) : 1.0
+                    DispatchQueue.main.async {
+                        self.isTransferring = true
+                        self.progressLabel = "正在发送：\(u.lastPathComponent)"
+                        self.progressValue = pct
+                    }
+                    if chunk.isEmpty { break }
+                }
+                try? fh.close()
+            }
+
+            var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
+            appendU64BE(&endPkt, taskId)
+            targets.forEach { _ = self.sendFrame(session: $0, plain: endPkt) }
+            DispatchQueue.main.async { self.isTransferring = false }
+            self.log(self.abortRequested ? "已中止发送" : "文件发送完成（共 \(urls.count) 个）")
+        }
+    }
+
+    func abortTransfer() { abortRequested = true }
+
+    func getLocalIPAddresses() -> [String] {
+        var ips: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+                let flags = Int32(ptr.pointee.ifa_flags)
+                if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
+                   ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    getnameinfo(ptr.pointee.ifa_addr, socklen_t(ptr.pointee.ifa_addr.pointee.sa_len),
+                                &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+                    ips.append(String(cString: host))
+                }
+            }
+            freeifaddrs(ifaddr)
+        }
+        return ips
+    }
+
+    private func loadSavedPeers() {
+        if let data = UserDefaults.standard.data(forKey: "mfiles_saved_peers"),
+           let list = try? JSONDecoder().decode([PeerInfo].self, from: data) {
+            savedPeers = list
+        }
+    }
+
+    private func upsertSavedPeer(_ peer: PeerInfo) {
+        DispatchQueue.main.async {
+            self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
+            self.savedPeers.append(peer)
+            if let data = try? JSONEncoder().encode(self.savedPeers) {
+                UserDefaults.standard.set(data, forKey: "mfiles_saved_peers")
+            }
+            self.syncPeerListUI()
+        }
+    }
+
+    func forgetPeer(_ deviceId: String) {
+        disconnectPeer(deviceId)
+        DispatchQueue.main.async {
+            self.savedPeers.removeAll { $0.deviceId == deviceId }
+            if let data = try? JSONEncoder().encode(self.savedPeers) {
+                UserDefaults.standard.set(data, forKey: "mfiles_saved_peers")
+            }
+        }
+    }
+
+    private func syncPeerListUI() {
+        sessionsLock.lock()
+        let activeIds = Set(sessions.keys)
+        sessionsLock.unlock()
+        DispatchQueue.main.async {
+            for i in self.savedPeers.indices {
+                self.savedPeers[i].connected = activeIds.contains(self.savedPeers[i].deviceId)
+            }
+        }
+    }
+
+    private func appendU64BE(_ d: inout Data, _ v: UInt64) {
+        for i in stride(from: 56, through: 0, by: -8) { d.append(UInt8((v >> i) & 0xFF)) }
+    }
+    private func appendU32BE(_ d: inout Data, _ v: UInt32) {
+        for i in stride(from: 24, through: 0, by: -8) { d.append(UInt8((v >> i) & 0xFF)) }
+    }
+    private func readU64BE(_ d: Data, _ off: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v = (v << 8) | UInt64(d[off + i]) }
+        return v
+    }
+    private func readU32BE(_ d: Data, _ off: Int) -> UInt32 {
+        var v: UInt32 = 0
+        for i in 0..<4 { v = (v << 8) | UInt32(d[off + i]) }
+        return v
+    }
+}

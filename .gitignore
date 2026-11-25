@@ -1,0 +1,10 @@
+.vs/
+windows/x64/
+windows/Release/
+windows/Debug/
+windows/*.user
+android/.gradle/
+android/build/
+android/app/build/
+ios/*.xcodeproj/
+ios/build/

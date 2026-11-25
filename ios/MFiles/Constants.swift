@@ -1,0 +1,15 @@
+import Foundation
+
+enum Constants {
+    // ================= 维护修改区（修改后重新编译即可） =================
+    static let DEFAULT_PORT: UInt16       = 9527
+    static let DISCOVERY_UDP_PORT: UInt16 = 9528
+    static let PSK_SECRET: String         = "HVrfQdreyxHPPZEEA8xOiIilGr29q35L3pbW"
+    // ===================================================================
+
+    static let FRAME_MAGIC: UInt16        = 0x4D46
+    static let MAX_FRAME_SIZE: UInt32     = 64 * 1024 * 1024
+    static let FILE_CHUNK_SIZE: Int       = 1024 * 1024
+    static let HEARTBEAT_SEC: TimeInterval = 3.0
+    static let RECV_TIMEOUT_SEC: TimeInterval = 18.0
+}

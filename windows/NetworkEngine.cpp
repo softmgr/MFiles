@@ -1,0 +1,747 @@
+// NetworkEngine.cpp
+#include "NetworkEngine.h"
+#include "Constants.h"
+#include "Crypto.h"
+#include "Config.h"
+#include <iphlpapi.h>
+#include <thread>
+#include <algorithm>
+#include <cstdio>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+static bool SendAllBytes(SOCKET s, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, reinterpret_cast<const char*>(data + sent), static_cast<int>(len - sent), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool RecvAllBytes(SOCKET s, uint8_t* buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(s, reinterpret_cast<char*>(buf + got), static_cast<int>(len - got), 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+NetworkEngine& NetworkEngine::Instance() {
+    static NetworkEngine inst;
+    return inst;
+}
+
+bool NetworkEngine::Start(uint16_t port) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    identity_ = GetLocalDeviceIdentity();
+    listenPort_ = port;
+    running_ = true;
+
+    listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock_ == INVALID_SOCKET) return false;
+
+    BOOL opt = TRUE;
+    setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(listenPort_);
+    if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(listenSock_, SOMAXCONN) == SOCKET_ERROR) {
+        closesocket(listenSock_);
+        listenSock_ = INVALID_SOCKET;
+        return false;
+    }
+
+    udpSock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (udpSock_ != INVALID_SOCKET) {
+        setsockopt(udpSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+        setsockopt(udpSock_, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&opt), sizeof(opt));
+        sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_addr.s_addr = INADDR_ANY;
+        uaddr.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
+        bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
+    }
+
+    std::thread(&NetworkEngine::AcceptLoop, this).detach();
+    std::thread(&NetworkEngine::DiscoveryRecvLoop, this).detach();
+    std::thread(&NetworkEngine::DiscoverySendLoop, this).detach();
+    std::thread(&NetworkEngine::HeartbeatLoop, this).detach();
+    return true;
+}
+
+void NetworkEngine::Stop() {
+    running_ = false;
+    if (listenSock_ != INVALID_SOCKET) {
+        closesocket(listenSock_);
+        listenSock_ = INVALID_SOCKET;
+    }
+    if (udpSock_ != INVALID_SOCKET) {
+        closesocket(udpSock_);
+        udpSock_ = INVALID_SOCKET;
+    }
+    std::lock_guard<std::mutex> lk(sessionsMutex_);
+    for (auto& kv : sessions_) {
+        kv.second->alive = false;
+        closesocket(kv.second->sock);
+        CloseSessionFile(*kv.second, true);
+    }
+    sessions_.clear();
+}
+
+bool NetworkEngine::RestartListener(uint16_t newPort) {
+    if (newPort == listenPort_ && listenSock_ != INVALID_SOCKET) return true;
+    if (listenSock_ != INVALID_SOCKET) {
+        closesocket(listenSock_);
+        listenSock_ = INVALID_SOCKET;
+    }
+    listenPort_ = newPort;
+    listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock_ == INVALID_SOCKET) return false;
+    BOOL opt = TRUE;
+    setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(listenPort_);
+    if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(listenSock_, SOMAXCONN) == SOCKET_ERROR) {
+        closesocket(listenSock_);
+        listenSock_ = INVALID_SOCKET;
+        return false;
+    }
+    std::thread(&NetworkEngine::AcceptLoop, this).detach();
+    return true;
+}
+
+void NetworkEngine::AcceptLoop() {
+    while (running_ && listenSock_ != INVALID_SOCKET) {
+        sockaddr_in clientAddr{};
+        int addrLen = sizeof(clientAddr);
+        SOCKET cs = accept(listenSock_, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+        if (cs == INVALID_SOCKET) break;
+        char ipStr[INET_ADDRSTRLEN] = { 0 };
+        inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
+        std::thread(&NetworkEngine::HandleClientSocket, this, cs, std::string(ipStr), false, std::string()).detach();
+    }
+}
+
+void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode) {
+    std::thread([this, ip, port, targetPairCode]() {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) {
+            if (onAlert) onAlert(L"创建网络套接字失败。");
+            return;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+            closesocket(s);
+            if (onAlert) onAlert(L"IP 地址格式无效。");
+            return;
+        }
+        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            closesocket(s);
+            if (onAlert) onAlert(L"无法连接到目标设备，请检查 IP、端口或防火墙设置。");
+            return;
+        }
+        HandleClientSocket(s, ip, true, targetPairCode);
+    }).detach();
+}
+
+void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
+    std::shared_ptr<PeerSession> target;
+    {
+        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        auto it = sessions_.find(deviceId);
+        if (it != sessions_.end()) {
+            target = it->second;
+            sessions_.erase(it);
+        }
+    }
+    if (target) {
+        target->alive = false;
+        closesocket(target->sock);
+        CloseSessionFile(*target, true);
+        if (onPeersChanged) onPeersChanged();
+    }
+}
+
+bool NetworkEngine::SendEncryptedFrame(PeerSession& session, const std::vector<uint8_t>& plain) {
+    std::vector<uint8_t> cipherBlob;
+    if (!CryptoEngine::Instance().Encrypt(plain, cipherBlob)) return false;
+
+    std::vector<uint8_t> header;
+    header.reserve(6);
+    WriteU16BE(header, MFilesConst::FRAME_MAGIC);
+    WriteU32BE(header, static_cast<uint32_t>(cipherBlob.size()));
+
+    std::lock_guard<std::mutex> lk(session.sendMutex);
+    if (!session.alive || session.sock == INVALID_SOCKET) return false;
+    if (!SendAllBytes(session.sock, header.data(), header.size())) return false;
+    if (!SendAllBytes(session.sock, cipherBlob.data(), cipherBlob.size())) return false;
+    session.lastSendMs = GetTickCount64();
+    return true;
+}
+
+bool NetworkEngine::RecvEncryptedFrame(SOCKET s, std::vector<uint8_t>& outPlain) {
+    uint8_t hdr[6] = { 0 };
+    if (!RecvAllBytes(s, hdr, 6)) return false;
+    uint16_t magic = ReadU16BE(hdr);
+    uint32_t len   = ReadU32BE(hdr + 2);
+    if (magic != MFilesConst::FRAME_MAGIC || len == 0 || len > MFilesConst::MAX_FRAME_SIZE) {
+        return false;
+    }
+    std::vector<uint8_t> cipherBlob(len);
+    if (!RecvAllBytes(s, cipherBlob.data(), len)) return false;
+    return CryptoEngine::Instance().Decrypt(cipherBlob.data(), cipherBlob.size(), outPlain);
+}
+
+void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOutbound, std::string expectedPairCode) {
+    BOOL nodelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+    auto session = std::make_shared<PeerSession>();
+    session->sock = s;
+    session->lastSendMs = GetTickCount64();
+    session->lastRecvMs = GetTickCount64();
+
+    if (isOutbound) {
+        // 主动发起方发送 AuthReq
+        std::vector<uint8_t> req;
+        req.push_back(static_cast<uint8_t>(PacketCmd::AuthReq));
+        req.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+        req.insert(req.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+        req.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+        req.insert(req.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+        WriteU16BE(req, listenPort_);
+        req.push_back(static_cast<uint8_t>(expectedPairCode.size()));
+        req.insert(req.end(), expectedPairCode.begin(), expectedPairCode.end());
+
+        if (!SendEncryptedFrame(*session, req)) {
+            closesocket(s);
+            return;
+        }
+        std::vector<uint8_t> ack;
+        if (!RecvEncryptedFrame(s, ack) || ack.size() < 6 || ack[0] != static_cast<uint8_t>(PacketCmd::AuthAck)) {
+            closesocket(s);
+            if (onAlert) onAlert(L"握手失败或加密密钥不匹配。");
+            return;
+        }
+        if (ack[1] != 0) {
+            closesocket(s);
+            if (onAlert) onAlert(L"配对码校验失败，请核对对方设备的6位配对码。");
+            return;
+        }
+        size_t pos = 2;
+        uint8_t idLen = ack[pos++];
+        if (pos + idLen + 1 > ack.size()) { closesocket(s); return; }
+        std::string peerId(reinterpret_cast<char*>(&ack[pos]), idLen); pos += idLen;
+        uint8_t nameLen = ack[pos++];
+        if (pos + nameLen + 2 > ack.size()) { closesocket(s); return; }
+        std::string peerName(reinterpret_cast<char*>(&ack[pos]), nameLen); pos += nameLen;
+        uint16_t peerPort = ReadU16BE(&ack[pos]);
+
+        session->info = { peerId, peerName, remoteIp, peerPort, expectedPairCode, true };
+        AppConfig::Instance().UpsertSavedPeer(session->info);
+    } else {
+        // 被动接收方等待 AuthReq
+        std::vector<uint8_t> req;
+        if (!RecvEncryptedFrame(s, req) || req.size() < 6 || req[0] != static_cast<uint8_t>(PacketCmd::AuthReq)) {
+            closesocket(s);
+            return;
+        }
+        size_t pos = 1;
+        uint8_t idLen = req[pos++];
+        if (pos + idLen + 1 > req.size()) { closesocket(s); return; }
+        std::string peerId(reinterpret_cast<char*>(&req[pos]), idLen); pos += idLen;
+        uint8_t nameLen = req[pos++];
+        if (pos + nameLen + 3 > req.size()) { closesocket(s); return; }
+        std::string peerName(reinterpret_cast<char*>(&req[pos]), nameLen); pos += nameLen;
+        uint16_t peerPort = ReadU16BE(&req[pos]); pos += 2;
+        uint8_t codeLen = req[pos++];
+        if (pos + codeLen > req.size()) { closesocket(s); return; }
+        std::string recvCode(reinterpret_cast<char*>(&req[pos]), codeLen);
+
+        PeerInfo saved;
+        bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
+        bool codeOk = (recvCode == identity_.pairCode) || alreadyPaired;
+
+        std::vector<uint8_t> ack;
+        ack.push_back(static_cast<uint8_t>(PacketCmd::AuthAck));
+        ack.push_back(codeOk ? 0x00 : 0x01);
+        ack.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+        ack.insert(ack.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+        ack.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+        ack.insert(ack.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+        WriteU16BE(ack, listenPort_);
+        SendEncryptedFrame(*session, ack);
+
+        if (!codeOk) {
+            closesocket(s);
+            return;
+        }
+        std::string storedCode = alreadyPaired ? saved.pairCode : "";
+        session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
+        AppConfig::Instance().UpsertSavedPeer(session->info);
+    }
+
+    // 注册活跃会话（若同一设备已有旧连接则替换）
+    {
+        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        auto it = sessions_.find(session->info.deviceId);
+        if (it != sessions_.end()) {
+            it->second->alive = false;
+            closesocket(it->second->sock);
+            CloseSessionFile(*it->second, true);
+        }
+        sessions_[session->info.deviceId] = session;
+    }
+    if (onPeersChanged) onPeersChanged();
+
+    // 主接收循环
+    while (running_ && session->alive) {
+        std::vector<uint8_t> pkt;
+        if (!RecvEncryptedFrame(s, pkt)) break;
+        session->lastRecvMs = GetTickCount64();
+        if (pkt.empty()) continue;
+
+        auto cmd = static_cast<PacketCmd>(pkt[0]);
+        if (cmd == PacketCmd::Heartbeat) {
+            continue;
+        } else if (cmd == PacketCmd::Clipboard) {
+            if (pkt.size() >= 5) {
+                uint32_t textLen = ReadU32BE(&pkt[1]);
+                if (5 + textLen <= pkt.size()) {
+                    std::string text(reinterpret_cast<char*>(&pkt[5]), textLen);
+                    if (onClipboardReceived) onClipboardReceived(text);
+                }
+            }
+        } else if (cmd == PacketCmd::TaskBegin) {
+            if (pkt.size() >= 21) {
+                CloseSessionFile(*session, true);
+                session->recvTaskId     = ReadU64BE(&pkt[1]);
+                session->recvTotalBytes = ReadU64BE(&pkt[13]);
+                session->recvDoneBytes  = 0;
+                session->recvFileIndex  = UINT32_MAX;
+                session->recvStartTick  = GetTickCount64();
+
+                std::lock_guard<std::mutex> plk(progressMutex_);
+                progress_ = { true, false, session->info.name, "", 0, session->recvTotalBytes, 0.0 };
+                if (onProgressChanged) onProgressChanged();
+            }
+        } else if (cmd == PacketCmd::FileChunk) {
+            if (pkt.size() >= 31) {
+                uint64_t taskId    = ReadU64BE(&pkt[1]);
+                uint32_t fileIndex = ReadU32BE(&pkt[9]);
+                uint16_t nameLen   = ReadU16BE(&pkt[13]);
+                if (15 + nameLen + 16 <= pkt.size() && taskId == session->recvTaskId) {
+                    std::string utf8Name(reinterpret_cast<char*>(&pkt[15]), nameLen);
+                    size_t metaEnd = 15 + nameLen;
+                    uint64_t offset = ReadU64BE(&pkt[metaEnd + 8]);
+                    const uint8_t* chunkPtr = &pkt[metaEnd + 16];
+                    size_t chunkLen = pkt.size() - (metaEnd + 16);
+
+                    if (fileIndex != session->recvFileIndex || session->hWriteFile == INVALID_HANDLE_VALUE) {
+                        CloseSessionFile(*session, false);
+                        session->recvFileIndex = fileIndex;
+                        std::wstring wName = Utf8ToWide(utf8Name);
+                        session->currentWritePath = BuildUniqueSavePath(wName);
+                        session->hWriteFile = CreateFileW(
+                            session->currentWritePath.c_str(),
+                            GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    }
+                    if (session->hWriteFile != INVALID_HANDLE_VALUE && chunkLen > 0) {
+                        LARGE_INTEGER li{};
+                        li.QuadPart = static_cast<LONGLONG>(offset);
+                        SetFilePointerEx(session->hWriteFile, li, nullptr, FILE_BEGIN);
+                        DWORD written = 0;
+                        WriteFile(session->hWriteFile, chunkPtr, static_cast<DWORD>(chunkLen), &written, nullptr);
+                    }
+                    session->recvDoneBytes += chunkLen;
+                    double elapsed = (GetTickCount64() - session->recvStartTick) / 1000.0;
+                    double speed = (elapsed > 0.05) ? (session->recvDoneBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
+
+                    std::lock_guard<std::mutex> plk(progressMutex_);
+                    progress_.active = true;
+                    progress_.isSending = false;
+                    progress_.peerName = session->info.name;
+                    progress_.currentFile = utf8Name;
+                    progress_.transferredBytes = session->recvDoneBytes;
+                    progress_.totalBytes = session->recvTotalBytes;
+                    progress_.speedMBps = speed;
+                    if (onProgressChanged) onProgressChanged();
+                }
+            }
+        } else if (cmd == PacketCmd::TaskEnd) {
+            CloseSessionFile(*session, false);
+            {
+                std::lock_guard<std::mutex> plk(progressMutex_);
+                progress_.active = false;
+            }
+            if (onProgressChanged) onProgressChanged();
+        } else if (cmd == PacketCmd::TaskAbort) {
+            CloseSessionFile(*session, true);
+            {
+                std::lock_guard<std::mutex> plk(progressMutex_);
+                progress_.active = false;
+            }
+            if (onProgressChanged) onProgressChanged();
+        }
+    }
+
+    CloseSessionFile(*session, true);
+    {
+        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        auto it = sessions_.find(session->info.deviceId);
+        if (it != sessions_.end() && it->second == session) {
+            sessions_.erase(it);
+        }
+    }
+    closesocket(s);
+    if (onPeersChanged) onPeersChanged();
+}
+
+void NetworkEngine::CloseSessionFile(PeerSession& session, bool deletePartial) {
+    if (session.hWriteFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(session.hWriteFile);
+        session.hWriteFile = INVALID_HANDLE_VALUE;
+    }
+    if (deletePartial && !session.currentWritePath.empty()) {
+        DeleteFileW(session.currentWritePath.c_str());
+    }
+    session.currentWritePath.clear();
+    session.recvFileIndex = UINT32_MAX;
+}
+
+std::wstring NetworkEngine::BuildUniqueSavePath(const std::wstring& rawUtf16Name) {
+    // 严格剔除目录穿越字符，仅保留纯文件名
+    size_t slash = rawUtf16Name.find_last_of(L"\\/");
+    std::wstring baseName = (slash != std::wstring::npos) ? rawUtf16Name.substr(slash + 1) : rawUtf16Name;
+    if (baseName.empty() || baseName == L"." || baseName == L"..") {
+        baseName = L"received_file.bin";
+    }
+    std::wstring saveDir = AppConfig::Instance().GetSaveDir();
+    CreateDirectoryW(saveDir.c_str(), nullptr);
+
+    std::wstring candidate = saveDir + L"\\" + baseName;
+    if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return candidate;
+    }
+    size_t dot = baseName.find_last_of(L'.');
+    std::wstring stem = (dot != std::wstring::npos) ? baseName.substr(0, dot) : baseName;
+    std::wstring ext  = (dot != std::wstring::npos) ? baseName.substr(dot) : L"";
+    for (int idx = 1; idx < 10000; ++idx) {
+        candidate = saveDir + L"\\" + stem + L" (" + std::to_wstring(idx) + L")" + ext;
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return candidate;
+        }
+    }
+    return candidate;
+}
+
+void NetworkEngine::HeartbeatLoop() {
+    while (running_) {
+        Sleep(1000);
+        uint64_t now = GetTickCount64();
+        std::vector<std::shared_ptr<PeerSession>> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(sessionsMutex_);
+            for (auto& kv : sessions_) snapshot.push_back(kv.second);
+        }
+        for (auto& sess : snapshot) {
+            if (now - sess->lastRecvMs > static_cast<uint64_t>(MFilesConst::RECV_TIMEOUT_SEC) * 1000ULL) {
+                DisconnectPeer(sess->info.deviceId);
+                continue;
+            }
+            if (now - sess->lastSendMs >= static_cast<uint64_t>(MFilesConst::HEARTBEAT_SEC) * 1000ULL) {
+                std::vector<uint8_t> hb = { static_cast<uint8_t>(PacketCmd::Heartbeat) };
+                SendEncryptedFrame(*sess, hb);
+            }
+        }
+    }
+}
+
+void NetworkEngine::DiscoverySendLoop() {
+    while (running_) {
+        if (udpSock_ != INVALID_SOCKET) {
+            std::vector<uint8_t> pkt = { 'M', 'F', 'D', 'P' };
+            WriteU16BE(pkt, listenPort_);
+            pkt.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+            pkt.insert(pkt.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+            pkt.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+            pkt.insert(pkt.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+
+            sockaddr_in bcast{};
+            bcast.sin_family = AF_INET;
+            bcast.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
+            bcast.sin_addr.s_addr = INADDR_BROADCAST;
+            sendto(udpSock_, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+        }
+        Sleep(2000);
+    }
+}
+
+void NetworkEngine::DiscoveryRecvLoop() {
+    uint8_t buf[512];
+    while (running_ && udpSock_ != INVALID_SOCKET) {
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        int n = recvfrom(udpSock_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+            reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n < 8) continue;
+        if (buf[0] != 'M' || buf[1] != 'F' || buf[2] != 'D' || buf[3] != 'P') continue;
+
+        uint16_t port = ReadU16BE(buf + 4);
+        size_t pos = 6;
+        uint8_t idLen = buf[pos++];
+        if (pos + idLen + 1 > static_cast<size_t>(n)) continue;
+        std::string devId(reinterpret_cast<char*>(buf + pos), idLen); pos += idLen;
+        uint8_t nameLen = buf[pos++];
+        if (pos + nameLen > static_cast<size_t>(n)) continue;
+        std::string devName(reinterpret_cast<char*>(buf + pos), nameLen);
+
+        if (devId == identity_.deviceId) continue;
+
+        char ipStr[INET_ADDRSTRLEN] = { 0 };
+        inet_ntop(AF_INET, &from.sin_addr, ipStr, sizeof(ipStr));
+
+        {
+            std::lock_guard<std::mutex> lk(discoveryMutex_);
+            discovered_[devId] = { devId, devName, ipStr, port, GetTickCount64() };
+        }
+        if (onDiscoveryChanged) onDiscoveryChanged();
+    }
+}
+
+std::vector<PeerInfo> NetworkEngine::GetConnectedPeers() const {
+    std::vector<PeerInfo> out;
+    std::lock_guard<std::mutex> lk(sessionsMutex_);
+    for (const auto& kv : sessions_) {
+        if (kv.second->alive) out.push_back(kv.second->info);
+    }
+    return out;
+}
+
+std::vector<PeerInfo> NetworkEngine::GetAllPeersMerged() const {
+    auto saved = AppConfig::Instance().GetSavedPeers();
+    std::lock_guard<std::mutex> lk(sessionsMutex_);
+    for (auto& p : saved) {
+        auto it = sessions_.find(p.deviceId);
+        if (it != sessions_.end() && it->second->alive) {
+            p.connected = true;
+            p.ip = it->second->info.ip;
+        }
+    }
+    for (const auto& kv : sessions_) {
+        if (!kv.second->alive) continue;
+        bool exists = false;
+        for (const auto& s : saved) {
+            if (s.deviceId == kv.first) { exists = true; break; }
+        }
+        if (!exists) saved.push_back(kv.second->info);
+    }
+    return saved;
+}
+
+std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
+    std::vector<DiscoveredDevice> out;
+    uint64_t now = GetTickCount64();
+    std::lock_guard<std::mutex> lk(discoveryMutex_);
+    for (const auto& kv : discovered_) {
+        if (now - kv.second.lastSeenTick < 10000) {
+            out.push_back(kv.second);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> NetworkEngine::GetLocalIPv4s() const {
+    std::vector<std::string> ips;
+    ULONG outBufLen = 15000;
+    std::vector<uint8_t> buffer(outBufLen);
+    auto* pAddresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, pAddresses, &outBufLen) == NO_ERROR) {
+        for (auto* curr = pAddresses; curr; curr = curr->Next) {
+            if (curr->OperStatus != IfOperStatusUp || curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            for (auto* ua = curr->FirstUnicastAddress; ua; ua = ua->Next) {
+                auto* sa = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+                char ipStr[INET_ADDRSTRLEN] = { 0 };
+                inet_ntop(AF_INET, &sa->sin_addr, ipStr, sizeof(ipStr));
+                ips.emplace_back(ipStr);
+            }
+        }
+    }
+    return ips;
+}
+
+void NetworkEngine::SendClipboardToTargets(const std::string& text, const std::vector<std::string>& targetDeviceIds) {
+    if (text.empty()) return;
+    std::thread([this, text, targetDeviceIds]() {
+        std::vector<uint8_t> pkt;
+        pkt.reserve(5 + text.size());
+        pkt.push_back(static_cast<uint8_t>(PacketCmd::Clipboard));
+        WriteU32BE(pkt, static_cast<uint32_t>(text.size()));
+        pkt.insert(pkt.end(), text.begin(), text.end());
+
+        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        for (const auto& id : targetDeviceIds) {
+            auto it = sessions_.find(id);
+            if (it != sessions_.end() && it->second->alive) {
+                SendEncryptedFrame(*it->second, pkt);
+            }
+        }
+    }).detach();
+}
+
+void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePaths, const std::vector<std::string>& targetDeviceIds) {
+    if (filePaths.empty() || targetDeviceIds.empty()) return;
+    abortRequested_ = false;
+    std::thread([this, filePaths, targetDeviceIds]() {
+        std::vector<std::shared_ptr<PeerSession>> targets;
+        {
+            std::lock_guard<std::mutex> lk(sessionsMutex_);
+            for (const auto& id : targetDeviceIds) {
+                auto it = sessions_.find(id);
+                if (it != sessions_.end() && it->second->alive) {
+                    targets.push_back(it->second);
+                }
+            }
+        }
+        if (targets.empty()) return;
+
+        uint64_t totalBytes = 0;
+        for (const auto& path : filePaths) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+                LARGE_INTEGER li{};
+                li.HighPart = fad.nFileSizeHigh;
+                li.LowPart  = fad.nFileSizeLow;
+                totalBytes += static_cast<uint64_t>(li.QuadPart);
+            }
+        }
+
+        uint64_t taskId = GetTickCount64();
+        activeTaskId_ = taskId;
+        std::string targetLabel = (targets.size() == 1) ? targets[0]->info.name : (std::to_string(targets.size()) + " 台设备");
+
+        {
+            std::lock_guard<std::mutex> plk(progressMutex_);
+            progress_ = { true, true, targetLabel, "", 0, totalBytes, 0.0 };
+        }
+        if (onProgressChanged) onProgressChanged();
+
+        std::vector<uint8_t> beginPkt;
+        beginPkt.push_back(static_cast<uint8_t>(PacketCmd::TaskBegin));
+        WriteU64BE(beginPkt, taskId);
+        WriteU32BE(beginPkt, static_cast<uint32_t>(filePaths.size()));
+        WriteU64BE(beginPkt, totalBytes);
+        for (auto& t : targets) SendEncryptedFrame(*t, beginPkt);
+
+        uint64_t sentBytes = 0;
+        uint64_t startTick = GetTickCount64();
+        std::vector<uint8_t> readBuf(MFilesConst::FILE_CHUNK_SIZE);
+
+        for (uint32_t idx = 0; idx < static_cast<uint32_t>(filePaths.size()); ++idx) {
+            if (abortRequested_) break;
+            const auto& fullPath = filePaths[idx];
+            size_t slash = fullPath.find_last_of(L"\\/");
+            std::wstring wBaseName = (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
+            std::string utf8Name = WideToUtf8(wBaseName);
+
+            HANDLE hFile = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) continue;
+
+            LARGE_INTEGER fSize{};
+            GetFileSizeEx(hFile, &fSize);
+            uint64_t fileSize = static_cast<uint64_t>(fSize.QuadPart);
+            uint64_t offset = 0;
+
+            do {
+                if (abortRequested_) break;
+                DWORD bytesRead = 0;
+                if (!ReadFile(hFile, readBuf.data(), static_cast<DWORD>(readBuf.size()), &bytesRead, nullptr)) {
+                    break;
+                }
+                std::vector<uint8_t> chunkPkt;
+                chunkPkt.reserve(32 + utf8Name.size() + bytesRead);
+                chunkPkt.push_back(static_cast<uint8_t>(PacketCmd::FileChunk));
+                WriteU64BE(chunkPkt, taskId);
+                WriteU32BE(chunkPkt, idx);
+                WriteU16BE(chunkPkt, static_cast<uint16_t>(utf8Name.size()));
+                chunkPkt.insert(chunkPkt.end(), utf8Name.begin(), utf8Name.end());
+                WriteU64BE(chunkPkt, fileSize);
+                WriteU64BE(chunkPkt, offset);
+                if (bytesRead > 0) {
+                    chunkPkt.insert(chunkPkt.end(), readBuf.begin(), readBuf.begin() + bytesRead);
+                }
+
+                for (auto& t : targets) SendEncryptedFrame(*t, chunkPkt);
+                offset += bytesRead;
+                sentBytes += bytesRead;
+
+                double elapsed = (GetTickCount64() - startTick) / 1000.0;
+                double speed = (elapsed > 0.05) ? (sentBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
+                {
+                    std::lock_guard<std::mutex> plk(progressMutex_);
+                    progress_.currentFile = utf8Name;
+                    progress_.transferredBytes = sentBytes;
+                    progress_.speedMBps = speed;
+                }
+                if (onProgressChanged) onProgressChanged();
+
+                if (bytesRead == 0) break;
+            } while (offset < fileSize);
+
+            CloseHandle(hFile);
+        }
+
+        std::vector<uint8_t> endPkt;
+        endPkt.push_back(static_cast<uint8_t>(abortRequested_ ? PacketCmd::TaskAbort : PacketCmd::TaskEnd));
+        WriteU64BE(endPkt, taskId);
+        for (auto& t : targets) SendEncryptedFrame(*t, endPkt);
+
+        {
+            std::lock_guard<std::mutex> plk(progressMutex_);
+            progress_.active = false;
+        }
+        if (onProgressChanged) onProgressChanged();
+    }).detach();
+}
+
+void NetworkEngine::AbortCurrentTransfer() {
+    abortRequested_ = true;
+}
+
+ProgressSnapshot NetworkEngine::GetProgress() const {
+    std::lock_guard<std::mutex> lk(progressMutex_);
+    return progress_;
+}

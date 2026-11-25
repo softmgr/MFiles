@@ -1,0 +1,31 @@
+// Config.h
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "Protocol.h"
+
+class AppConfig {
+public:
+    static AppConfig& Instance();
+    void Load();
+    void Save();
+
+    std::wstring GetSaveDir() const { return saveDir_; }
+    void SetSaveDir(const std::wstring& dir) { saveDir_ = dir; }
+
+    uint16_t GetListenPort() const { return listenPort_; }
+    void SetListenPort(uint16_t port) { listenPort_ = port; }
+
+    std::vector<PeerInfo> GetSavedPeers() const;
+    bool FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const;
+    void UpsertSavedPeer(const PeerInfo& peer);
+    void RemoveSavedPeer(const std::string& deviceId);
+
+private:
+    AppConfig() = default;
+    std::wstring GetExeDir() const;
+    std::wstring saveDir_;
+    uint16_t listenPort_ = 9527;
+    std::vector<PeerInfo> savedPeers_;
+};

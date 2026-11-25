@@ -1,0 +1,16 @@
+#pragma once
+#include <cstdint>
+
+namespace MFilesConst {
+    // ================= 维护修改区（修改后重新编译即可） =================
+    constexpr uint16_t DEFAULT_PORT       = 9527;   // 默认 TCP 监听与连接端口
+    constexpr uint16_t DISCOVERY_UDP_PORT = 9528;   // 同层局域网 UDP 发现广播端口
+    constexpr const char* PSK_SECRET      = "HVrfQdreyxHPPZEEA8xOiIilGr29q35L3pbW"; // 加密共享密钥
+    // ===================================================================
+
+    constexpr uint16_t FRAME_MAGIC        = 0x4D46; // "MF"
+    constexpr uint32_t MAX_FRAME_SIZE     = 64 * 1024 * 1024; // 单帧上限 64MB
+    constexpr size_t   FILE_CHUNK_SIZE    = 1024 * 1024;     // 文件分片大小 1MB
+    constexpr int      HEARTBEAT_SEC      = 3;      // NAT 映射保活心跳间隔（秒）
+    constexpr int      RECV_TIMEOUT_SEC   = 18;     // 心跳超时断线判定（秒）
+}

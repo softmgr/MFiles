@@ -1,0 +1,21 @@
+# ios/project.yml
+name: MFiles
+options:
+  bundleIdPrefix: com.mfiles
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  MFiles:
+    type: application
+    platform: iOS
+    sources:
+      - MFiles
+    settings:
+      base:
+        INFOPLIST_FILE: MFiles/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.mfiles.transfer
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

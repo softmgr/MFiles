@@ -1,0 +1,558 @@
+package com.mfiles.transfer
+
+import android.app.*
+import android.content.*
+import android.net.Uri
+import android.os.*
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.*
+import java.net.*
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class PeerInfo(
+    val deviceId: String,
+    val name: String,
+    val ip: String,
+    val port: Int,
+    val pairCode: String,
+    val connected: Boolean = false
+)
+
+data class DiscoveredDevice(
+    val deviceId: String,
+    val name: String,
+    val ip: String,
+    val port: Int,
+    val lastSeenMs: Long
+)
+
+data class ProgressState(
+    val active: Boolean = false,
+    val isSending: Boolean = true,
+    val label: String = "",
+    val percent: Int = 0
+)
+
+class TransferService : Service() {
+
+    inner class LocalBinder : Binder() {
+        fun getService(): TransferService = this@TransferService
+    }
+
+    private val binder = LocalBinder()
+    private val ioPool = Executors.newCachedThreadPool()
+    private val running = AtomicBoolean(false)
+    private var serverSocket: ServerSocket? = null
+    private var udpSocket: DatagramSocket? = null
+
+    lateinit var identity: LocalIdentity
+    private val sessions = ConcurrentHashMap<String, PeerSession>()
+    private val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
+    private val abortRequested = AtomicBoolean(false)
+
+    var onPeersUpdated: (() -> Unit)? = null
+    var onDiscoveryUpdated: (() -> Unit)? = null
+    var onProgressUpdated: ((ProgressState) -> Unit)? = null
+    var onLog: ((String) -> Unit)? = null
+
+    class PeerSession(
+        val socket: Socket,
+        var info: PeerInfo,
+        val outStream: DataOutputStream = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+    ) {
+        val sendLock = Any()
+        @Volatile var alive = true
+        @Volatile var lastSendMs = System.currentTimeMillis()
+        @Volatile var lastRecvMs = System.currentTimeMillis()
+        var recvTaskId = 0L
+        var recvFileIndex = -1
+        var currentOutStream: OutputStream? = null
+        var currentSavedName = ""
+        var recvTotalBytes = 0L
+        var recvDoneBytes = 0L
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        identity = DeviceIdentity.get(this)
+        startForegroundNotification()
+        startEngine()
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        running.set(false)
+        try { serverSocket?.close() } catch (_: Exception) {}
+        try { udpSocket?.close() } catch (_: Exception) {}
+        sessions.values.forEach { closeSession(it) }
+        sessions.clear()
+        ioPool.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun startForegroundNotification() {
+        val channelId = "mfiles_transfer_channel"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel(channelId, "MFiles 传输服务", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val notif = Notification.Builder(this, channelId)
+            .setContentTitle("MFiles 跨路由传输运行中")
+            .setContentText("本机固定配对码：${identity.pairCode} | 端口：${Constants.DEFAULT_PORT}")
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .build()
+        startForeground(101, notif)
+    }
+
+    private fun log(msg: String) {
+        onLog?.invoke(msg)
+    }
+
+    private fun startEngine() {
+        if (!running.compareAndSet(false, true)) return
+
+        ioPool.execute {
+            try {
+                serverSocket = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(Constants.DEFAULT_PORT))
+                }
+                log("服务已监听端口 ${Constants.DEFAULT_PORT}，固定配对码：${identity.pairCode}")
+                while (running.get()) {
+                    val cs = serverSocket?.accept() ?: break
+                    val remoteIp = (cs.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
+                    ioPool.execute { handleSocket(cs, remoteIp, false, "") }
+                }
+            } catch (e: Exception) {
+                if (running.get()) log("监听异常：${e.message}")
+            }
+        }
+
+        ioPool.execute {
+            try {
+                udpSocket = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(Constants.DISCOVERY_UDP_PORT))
+                }
+                val buf = ByteArray(512)
+                while (running.get()) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    udpSocket?.receive(pkt) ?: break
+                    if (pkt.length >= 8 && buf[0] == 'M'.code.toByte() && buf[1] == 'F'.code.toByte() &&
+                        buf[2] == 'D'.code.toByte() && buf[3] == 'P'.code.toByte()) {
+                        val port = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
+                        var pos = 6
+                        val idLen = buf[pos++].toInt() and 0xFF
+                        val devId = String(buf, pos, idLen, Charsets.UTF_8); pos += idLen
+                        val nameLen = buf[pos++].toInt() and 0xFF
+                        val devName = String(buf, pos, nameLen, Charsets.UTF_8)
+                        if (devId != identity.deviceId) {
+                            val ip = pkt.address.hostAddress ?: ""
+                            discovered[devId] = DiscoveredDevice(devId, devName, ip, port, System.currentTimeMillis())
+                            onDiscoveryUpdated?.invoke()
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // UDP 广播与 NAT 3秒心跳循环
+        ioPool.execute {
+            while (running.get()) {
+                try {
+                    val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
+                    val nameBytes = identity.deviceName.toByteArray(Charsets.UTF_8)
+                    val out = ByteArrayOutputStream().apply {
+                        write("MFDP".toByteArray(Charsets.UTF_8))
+                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                        write(Constants.DEFAULT_PORT and 0xFF)
+                        write(idBytes.size); write(idBytes)
+                        write(nameBytes.size); write(nameBytes)
+                    }.toByteArray()
+                    udpSocket?.send(DatagramPacket(out, out.size, InetAddress.getByName("255.255.255.255"), Constants.DISCOVERY_UDP_PORT))
+                } catch (_: Exception) {}
+
+                val now = System.currentTimeMillis()
+                for (sess in sessions.values) {
+                    if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
+                        log("设备 ${sess.info.name} 心跳超时，已断开")
+                        disconnectPeer(sess.info.deviceId)
+                    } else if (now - sess.lastSendMs >= Constants.HEARTBEAT_MS) {
+                        sendEncryptedFrame(sess, byteArrayOf(0x08))
+                    }
+                }
+                Thread.sleep(1000)
+            }
+        }
+    }
+
+    fun connectToPeer(ip: String, port: Int, pairCode: String) {
+        ioPool.execute {
+            try {
+                log("正在连接 $ip:$port ...")
+                val s = Socket()
+                s.connect(InetSocketAddress(ip, port), 5000)
+                handleSocket(s, ip, true, pairCode)
+            } catch (e: Exception) {
+                log("连接 $ip:$port 失败：${e.message}")
+            }
+        }
+    }
+
+    fun disconnectPeer(deviceId: String) {
+        sessions.remove(deviceId)?.let {
+            closeSession(it)
+            log("已手动断开设备：${it.info.name}")
+            onPeersUpdated?.invoke()
+        }
+    }
+
+    private fun closeSession(sess: PeerSession) {
+        sess.alive = false
+        try { sess.currentOutStream?.close() } catch (_: Exception) {}
+        try { sess.socket.close() } catch (_: Exception) {}
+    }
+
+    private fun sendEncryptedFrame(sess: PeerSession, plain: ByteArray): Boolean {
+        return try {
+            val cipherBlob = CryptoManager.encrypt(plain)
+            synchronized(sess.sendLock) {
+                if (!sess.alive) return false
+                sess.outStream.writeShort(Constants.FRAME_MAGIC)
+                sess.outStream.writeInt(cipherBlob.size)
+                sess.outStream.write(cipherBlob)
+                sess.outStream.flush()
+                sess.lastSendMs = System.currentTimeMillis()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun recvEncryptedFrame(inStream: DataInputStream): ByteArray? {
+        return try {
+            val magic = inStream.readUnsignedShort()
+            val len = inStream.readInt()
+            if (magic != Constants.FRAME_MAGIC || len <= 0 || len > Constants.MAX_FRAME_SIZE) return null
+            val blob = ByteArray(len)
+            inStream.readFully(blob)
+            CryptoManager.decrypt(blob)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String) {
+        s.tcpNoDelay = true
+        val inStream = DataInputStream(BufferedInputStream(s.getInputStream()))
+        val tempSess = PeerSession(s, PeerInfo("", "", remoteIp, 0, ""))
+
+        if (isOutbound) {
+            val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+            val cdB = expectedCode.toByteArray(Charsets.UTF_8)
+            val req = ByteArrayOutputStream().apply {
+                write(0x01)
+                write(idB.size); write(idB)
+                write(nmB.size); write(nmB)
+                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                write(Constants.DEFAULT_PORT and 0xFF)
+                write(cdB.size); write(cdB)
+            }.toByteArray()
+
+            if (!sendEncryptedFrame(tempSess, req)) { closeSession(tempSess); return }
+            val ack = recvEncryptedFrame(inStream)
+            if (ack == null || ack.size < 6 || ack[0] != 0x02.toByte()) {
+                log("握手失败：密钥不匹配或协议异常")
+                closeSession(tempSess); return
+            }
+            if (ack[1] != 0x00.toByte()) {
+                log("配对失败：6位配对码错误")
+                closeSession(tempSess); return
+            }
+            var pos = 2
+            val pIdLen = ack[pos++].toInt() and 0xFF
+            val pId = String(ack, pos, pIdLen, Charsets.UTF_8); pos += pIdLen
+            val pNmLen = ack[pos++].toInt() and 0xFF
+            val pNm = String(ack, pos, pNmLen, Charsets.UTF_8); pos += pNmLen
+            val pPort = ((ack[pos].toInt() and 0xFF) shl 8) or (ack[pos + 1].toInt() and 0xFF)
+
+            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, expectedCode, true)
+            savePeer(tempSess.info)
+        } else {
+            val req = recvEncryptedFrame(inStream)
+            if (req == null || req.size < 6 || req[0] != 0x01.toByte()) { closeSession(tempSess); return }
+            var pos = 1
+            val pIdLen = req[pos++].toInt() and 0xFF
+            val pId = String(req, pos, pIdLen, Charsets.UTF_8); pos += pIdLen
+            val pNmLen = req[pos++].toInt() and 0xFF
+            val pNm = String(req, pos, pNmLen, Charsets.UTF_8); pos += pNmLen
+            val pPort = ((req[pos].toInt() and 0xFF) shl 8) or (req[pos + 1].toInt() and 0xFF); pos += 2
+            val cdLen = req[pos++].toInt() and 0xFF
+            val recvCode = String(req, pos, cdLen, Charsets.UTF_8)
+
+            val saved = getSavedPeers().find { it.deviceId == pId }
+            val ok = (recvCode == identity.pairCode) || (saved != null)
+
+            val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+            val ack = ByteArrayOutputStream().apply {
+                write(0x02)
+                write(if (ok) 0x00 else 0x01)
+                write(idB.size); write(idB)
+                write(nmB.size); write(nmB)
+                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                write(Constants.DEFAULT_PORT and 0xFF)
+            }.toByteArray()
+            sendEncryptedFrame(tempSess, ack)
+            if (!ok) {
+                log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
+                closeSession(tempSess); return
+            }
+            tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, saved?.pairCode ?: "", true)
+            savePeer(tempSess.info)
+        }
+
+        sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
+        log("已连接设备：${tempSess.info.name} ($remoteIp)")
+        onPeersUpdated?.invoke()
+
+        while (running.get() && tempSess.alive) {
+            val pkt = recvEncryptedFrame(inStream) ?: break
+            tempSess.lastRecvMs = System.currentTimeMillis()
+            if (pkt.isEmpty()) continue
+            val bb = ByteBuffer.wrap(pkt)
+            when (bb.get().toInt() and 0xFF) {
+                0x08 -> {} // Heartbeat
+                0x03 -> {
+                    val len = bb.int
+                    val bytes = ByteArray(len).also { bb.get(it) }
+                    val text = String(bytes, Charsets.UTF_8)
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("MFiles", text))
+                    log("已接收来自 ${tempSess.info.name} 的剪贴板（${text.length} 字符）")
+                }
+                0x04 -> {
+                    tempSess.recvTaskId = bb.long
+                    bb.int // fileCount
+                    tempSess.recvTotalBytes = bb.long
+                    tempSess.recvDoneBytes = 0L
+                    tempSess.recvFileIndex = -1
+                }
+                0x05 -> {
+                    val taskId = bb.long
+                    val fileIdx = bb.int
+                    val nameLen = bb.short.toInt() and 0xFFFF
+                    val nameBytes = ByteArray(nameLen).also { bb.get(it) }
+                    val rawName = String(nameBytes, Charsets.UTF_8).substringAfterLast('/').substringAfterLast('\\')
+                    bb.long // fileSize
+                    bb.long // offset
+                    val chunk = ByteArray(bb.remaining()).also { bb.get(it) }
+
+                    if (taskId == tempSess.recvTaskId) {
+                        if (fileIdx != tempSess.recvFileIndex || tempSess.currentOutStream == null) {
+                            try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
+                            tempSess.recvFileIndex = fileIdx
+                            tempSess.currentSavedName = rawName.ifEmpty { "received_file.bin" }
+                            tempSess.currentOutStream = openDownloadOutputStream(tempSess.currentSavedName)
+                        }
+                        if (chunk.isNotEmpty()) {
+                            tempSess.currentOutStream?.write(chunk)
+                        }
+                        tempSess.recvDoneBytes += chunk.size
+                        val pct = if (tempSess.recvTotalBytes > 0) ((tempSess.recvDoneBytes * 100) / tempSess.recvTotalBytes).toInt() else 100
+                        onProgressUpdated?.invoke(ProgressState(true, false, "接收：${tempSess.currentSavedName}", pct))
+                    }
+                }
+                0x06 -> {
+                    try { tempSess.currentOutStream?.flush(); tempSess.currentOutStream?.close() } catch (_: Exception) {}
+                    tempSess.currentOutStream = null
+                    onProgressUpdated?.invoke(ProgressState(false))
+                    log("文件已保存至系统下载目录 Download/MFiles：${tempSess.currentSavedName}")
+                }
+                0x07 -> {
+                    try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
+                    tempSess.currentOutStream = null
+                    onProgressUpdated?.invoke(ProgressState(false))
+                    log("对方中止了文件传输")
+                }
+            }
+        }
+
+        sessions.remove(tempSess.info.deviceId, tempSess)
+        closeSession(tempSess)
+        log("设备已断开：${tempSess.info.name}")
+        onPeersUpdated?.invoke()
+    }
+
+    private fun openDownloadOutputStream(fileName: String): OutputStream? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            contentResolver.openOutputStream(uri)
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
+            dir.mkdirs()
+            FileOutputStream(File(dir, fileName))
+        }
+    }
+
+    fun sendClipboardToTargets(text: String, targetIds: List<String>) {
+        if (text.isEmpty()) return
+        ioPool.execute {
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val pkt = ByteBuffer.allocate(5 + bytes.size).apply {
+                put(0x03)
+                putInt(bytes.size)
+                put(bytes)
+            }.array()
+            for (id in targetIds) {
+                sessions[id]?.let {
+                    if (sendEncryptedFrame(it, pkt)) log("已发送剪贴板至 ${it.info.name}")
+                }
+            }
+        }
+    }
+
+    fun sendFilesToTargets(uris: List<Uri>, targetIds: List<String>) {
+        if (uris.isEmpty() || targetIds.isEmpty()) return
+        abortRequested.set(false)
+        ioPool.execute {
+            val targets = targetIds.mapNotNull { sessions[it] }.filter { it.alive }
+            if (targets.isEmpty()) return@execute
+
+            data class FileEntry(val uri: Uri, val name: String, val size: Long)
+            val entries = uris.map { uri ->
+                var name = "file.bin"
+                var size = 0L
+                contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val si = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (ni >= 0) name = c.getString(ni) ?: name
+                        if (si >= 0) size = c.getLong(si)
+                    }
+                }
+                FileEntry(uri, name, size)
+            }
+            val totalBytes = entries.sumOf { it.size }
+            val taskId = System.currentTimeMillis()
+
+            val beginPkt = ByteBuffer.allocate(21).apply {
+                put(0x04); putLong(taskId); putInt(entries.size); putLong(totalBytes)
+            }.array()
+            targets.forEach { sendEncryptedFrame(it, beginPkt) }
+
+            var sentBytes = 0L
+            val buf = ByteArray(Constants.FILE_CHUNK_SIZE)
+            for ((idx, entry) in entries.withIndex()) {
+                if (abortRequested.get()) break
+                val nameBytes = entry.name.toByteArray(Charsets.UTF_8)
+                var offset = 0L
+                contentResolver.openInputStream(entry.uri)?.use { ins ->
+                    while (!abortRequested.get()) {
+                        val n = ins.read(buf)
+                        val readLen = if (n < 0) 0 else n
+                        val pkt = ByteBuffer.allocate(31 + nameBytes.size + readLen).apply {
+                            put(0x05)
+                            putLong(taskId)
+                            putInt(idx)
+                            putShort(nameBytes.size.toShort())
+                            put(nameBytes)
+                            putLong(entry.size)
+                            putLong(offset)
+                            if (readLen > 0) put(buf, 0, readLen)
+                        }.array()
+                        targets.forEach { sendEncryptedFrame(it, pkt) }
+                        offset += readLen
+                        sentBytes += readLen
+                        val pct = if (totalBytes > 0) ((sentBytes * 100) / totalBytes).toInt() else 100
+                        onProgressUpdated?.invoke(ProgressState(true, true, "发送：${entry.name}", pct))
+                        if (n <= 0) break
+                    }
+                }
+            }
+
+            val endCmd: Byte = if (abortRequested.get()) 0x07 else 0x06
+            val endPkt = ByteBuffer.allocate(9).apply { put(endCmd); putLong(taskId) }.array()
+            targets.forEach { sendEncryptedFrame(it, endPkt) }
+            onProgressUpdated?.invoke(ProgressState(false))
+            log(if (abortRequested.get()) "已中止发送" else "文件发送完成（共 ${entries.size} 个）")
+        }
+    }
+
+    fun abortTransfer() {
+        abortRequested.set(true)
+    }
+
+    fun getConnectedPeers(): List<PeerInfo> = sessions.values.filter { it.alive }.map { it.info }
+
+    fun getDiscoveredDevices(): List<DiscoveredDevice> {
+        val now = System.currentTimeMillis()
+        return discovered.values.filter { now - it.lastSeenMs < 10_000L }
+    }
+
+    fun getLocalIpAddresses(): List<String> {
+        val list = mutableListOf<String>()
+        NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+            if (!nif.isLoopback && nif.isUp) {
+                nif.inetAddresses.toList().filterIsInstance<Inet4Address>().forEach {
+                    it.hostAddress?.let { ip -> list.add(ip) }
+                }
+            }
+        }
+        return list
+    }
+
+    fun getSavedPeers(): List<PeerInfo> {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        val raw = prefs.getString("list", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        val out = mutableListOf<PeerInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val id = o.getString("id")
+            out.add(PeerInfo(id, o.getString("name"), o.getString("ip"), o.getInt("port"), o.getString("code"), sessions.containsKey(id)))
+        }
+        return out
+    }
+
+    private fun savePeer(peer: PeerInfo) {
+        val list = getSavedPeers().filter { it.deviceId != peer.deviceId }.toMutableList()
+        list.add(peer)
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().apply {
+                put("id", it.deviceId); put("name", it.name); put("ip", it.ip); put("port", it.port); put("code", it.pairCode)
+            })
+        }
+        getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE).edit().putString("list", arr.toString()).apply()
+    }
+
+    fun forgetPeer(deviceId: String) {
+        disconnectPeer(deviceId)
+        val list = getSavedPeers().filter { it.deviceId != deviceId }
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().apply {
+                put("id", it.deviceId); put("name", it.name); put("ip", it.ip); put("port", it.port); put("code", it.pairCode)
+            })
+        }
+        getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE).edit().putString("list", arr.toString()).apply()
+        onPeersUpdated?.invoke()
+    }
+}
