@@ -55,6 +55,7 @@ class TransferService : Service() {
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
     private val abortRequested = AtomicBoolean(false)
+    private val connectingEndpoints = ConcurrentHashMap.newKeySet<String>()
 
     var onPeersUpdated: (() -> Unit)? = null
     var onDiscoveryUpdated: (() -> Unit)? = null
@@ -216,24 +217,59 @@ class TransferService : Service() {
         }
     }
 
-    fun connectToPeer(ip: String, port: Int, pairCode: String) {
+    fun connectToPeer(ip: String, port: Int, pairCode: String, isAutoReconnect: Boolean = false) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty()) return
+        val endpointKey = "$cleanIp:$port"
+        if (!connectingEndpoints.add(endpointKey)) return
+
         ioPool.execute {
             try {
-                log("正在连接 $ip:$port ...")
+                if (isAutoReconnect) {
+                    log("正在自动重连上次设备 $cleanIp:$port ...")
+                } else {
+                    log("正在连接 $cleanIp:$port ...")
+                }
                 val s = Socket()
-                s.connect(InetSocketAddress(ip, port), 5000)
-                handleSocket(s, ip, true, pairCode)
+                s.connect(InetSocketAddress(cleanIp, port), 3000)
+                handleSocket(s, cleanIp, true, pairCode)
             } catch (e: Exception) {
-                log("连接 $ip:$port 失败：${e.message}")
+                log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$port 失败：${e.message}")
+                onPeersUpdated?.invoke()
+            } finally {
+                connectingEndpoints.remove(endpointKey)
             }
         }
     }
 
     fun disconnectPeer(deviceId: String) {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        if (prefs.getString("last_active_id", "") == deviceId) {
+            prefs.edit().remove("last_active_id").apply()
+        }
         sessions.remove(deviceId)?.let {
             closeSession(it)
             log("已手动断开设备：${it.info.name}")
-            onPeersUpdated?.invoke()
+        }
+        onPeersUpdated?.invoke()
+    }
+
+    fun reconnectLastPeerIfNeeded() {
+        val now = System.currentTimeMillis()
+        for (sess in sessions.values.toList()) {
+            if (now - sess.lastRecvMs > Constants.HEARTBEAT_MS + 2000L) {
+                sessions.remove(sess.info.deviceId)
+                closeSession(sess)
+                log("设备 ${sess.info.name} 休眠断线")
+                onPeersUpdated?.invoke()
+            }
+        }
+        val lastId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+            .getString("last_active_id", "").orEmpty()
+        if (lastId.isNotEmpty() && sessions[lastId]?.alive != true) {
+            getSavedPeers().find { it.deviceId == lastId }?.let { target ->
+                connectToPeer(target.ip, target.port, target.pairCode, isAutoReconnect = true)
+            }
         }
     }
 
@@ -343,6 +379,9 @@ class TransferService : Service() {
             tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, saved?.pairCode ?: "", true)
             savePeer(tempSess.info)
         }
+
+        getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+            .edit().putString("last_active_id", tempSess.info.deviceId).apply()
 
         sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
         log("已连接设备：${tempSess.info.name} ($remoteIp)")

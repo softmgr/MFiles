@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
             bound = true
             bindCallbacks()
             refreshAll()
+            service?.reconnectLastPeerIfNeeded()
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             bound = false
@@ -64,6 +65,11 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, TransferService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
         bindService(intent, conn, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        service?.reconnectLastPeerIfNeeded()
     }
 
     override fun onDestroy() {

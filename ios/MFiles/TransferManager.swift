@@ -54,11 +54,15 @@ final class TransferManager: ObservableObject {
 
     private var sessions: [String: Session] = [:]
     private let sessionsLock = NSLock()
+    private var connectingEndpoints: Set<String> = []
     private var listenFd: Int32 = -1
     private var udpFd: Int32 = -1
     private var running = false
     private var abortRequested = false
     private var lastClipboardText = ""
+
+    private let savedPeersKey = "mfiles_saved_peers"
+    private let lastActivePeerIdKey = "mfiles_last_active_peer_id"
 
     private init() {
         loadSavedPeers()
@@ -92,7 +96,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func startTcpServer() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
             guard fd >= 0 else { return }
             var yes: Int32 = 1
@@ -136,7 +140,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func startUdpDiscovery() {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { return }
             var yes: Int32 = 1
@@ -189,7 +193,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func startHeartbeatTimer() {
-        DispatchQueue.global(qos: .background).async {
+        DispatchQueue.global(qos: .background).async { [self] in
             while self.running {
                 Thread.sleep(forTimeInterval: 1.0)
                 if self.udpFd >= 0 {
@@ -221,7 +225,7 @@ final class TransferManager: ObservableObject {
                 let now = Date()
                 for s in list {
                     if now.timeIntervalSince(s.lastRecv) > Constants.RECV_TIMEOUT_SEC {
-                        self.disconnectPeer(s.info.deviceId)
+                        self.dropDeadSession(s.info.deviceId, reason: "心跳超时")
                     } else if now.timeIntervalSince(s.lastSend) >= Constants.HEARTBEAT_SEC {
                         _ = self.sendFrame(session: s, plain: Data([0x08]))
                     }
@@ -230,35 +234,116 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    func connectToPeer(ip: String, port: UInt16, pairCode: String) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.log("正在连接 \(ip):\(port) ...")
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-            guard fd >= 0 else { return }
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
-                Darwin.close(fd)
-                self.log("IP 地址格式无效")
-                return
+    /// 带 3 秒超时的 TCP 连接，避免目标离线时卡死 75 秒
+    private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 3) -> Int32 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return -1 }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+            Darwin.close(fd)
+            return -1
+        }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            let res = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+
+        if res != 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(fd)
+                return -1
+            }
+            var writeSet = fd_set()
+            let bitOffset = Int(fd)
+            if bitOffset >= 0 && bitOffset < 1024 {
+                withUnsafeMutablePointer(to: &writeSet.fds_bits) { ptr in
+                    let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: Int32.self)
+                    raw[bitOffset / 32] |= (1 << (bitOffset % 32))
                 }
             }
-            guard res == 0 else {
+            var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+            let sel = select(fd + 1, nil, &writeSet, nil, &tv)
+            if sel <= 0 {
                 Darwin.close(fd)
-                self.log("无法连接 \(ip):\(port)")
+                return -1
+            }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
+            if soError != 0 {
+                Darwin.close(fd)
+                return -1
+            }
+        }
+
+        _ = fcntl(fd, F_SETFL, flags)
+        return fd
+    }
+
+    func connectToPeer(ip: String, port: UInt16, pairCode: String, isAutoReconnect: Bool = false) {
+        let cleanIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanIp.isEmpty else { return }
+        let endpointKey = "\(cleanIp):\(port)"
+
+        sessionsLock.lock()
+        if connectingEndpoints.contains(endpointKey) {
+            sessionsLock.unlock()
+            return
+        }
+        connectingEndpoints.insert(endpointKey)
+        sessionsLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            defer {
+                self.sessionsLock.lock()
+                self.connectingEndpoints.remove(endpointKey)
+                self.sessionsLock.unlock()
+            }
+
+            if isAutoReconnect {
+                self.log("正在自动重连上次设备 \(cleanIp):\(port) ...")
+            } else {
+                self.log("正在连接 \(cleanIp):\(port) ...")
+            }
+
+            let fd = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
+            guard fd >= 0 else {
+                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp):\(port)")
+                self.syncPeerListUI()
                 return
             }
-            self.handleSocket(fd: fd, remoteIp: ip, isOutbound: true, expectedCode: pairCode)
+            self.handleSocket(fd: fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode)
         }
     }
 
+    /// 内部被动断线清理（保留 lastActivePeerId，以便切回前台时自动重连）
+    private func dropDeadSession(_ deviceId: String, reason: String) {
+        sessionsLock.lock()
+        let removed = sessions.removeValue(forKey: deviceId)
+        sessionsLock.unlock()
+        if let s = removed {
+            s.alive = false
+            try? s.fileHandle?.close()
+            Darwin.close(s.fd)
+            log("设备 \(s.info.name) 已断开（\(reason)）")
+        }
+        syncPeerListUI()
+    }
+
+    /// 用户主动点击「断开」：断开连接并清除自动重连记录
     func disconnectPeer(_ deviceId: String) {
+        if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
+            UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+        }
         sessionsLock.lock()
         let removed = sessions.removeValue(forKey: deviceId)
         sessionsLock.unlock()
@@ -267,7 +352,34 @@ final class TransferManager: ObservableObject {
             try? s.fileHandle?.close()
             Darwin.close(s.fd)
             log("已手动断开设备：\(s.info.name)")
-            syncPeerListUI()
+        }
+        syncPeerListUI()
+    }
+
+    /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
+    func onAppBecameActive() {
+        let now = Date()
+        sessionsLock.lock()
+        let currentSessions = Array(sessions.values)
+        sessionsLock.unlock()
+
+        // 1. 清理后台休眠期间已超过心跳时间的僵尸连接
+        for s in currentSessions {
+            if now.timeIntervalSince(s.lastRecv) > Constants.HEARTBEAT_SEC + 1.5 {
+                dropDeadSession(s.info.deviceId, reason: "后台休眠断线")
+            }
+        }
+
+        // 2. 若上次有未手动断开的设备且当前不在线，立即自动重连
+        if let lastId = UserDefaults.standard.string(forKey: lastActivePeerIdKey),
+           !lastId.isEmpty {
+            sessionsLock.lock()
+            let alreadyAlive = sessions[lastId]?.alive ?? false
+            sessionsLock.unlock()
+
+            if !alreadyAlive, let target = savedPeers.first(where: { $0.deviceId == lastId }) {
+                connectToPeer(ip: target.ip, port: target.port, pairCode: target.pairCode, isAutoReconnect: true)
+            }
         }
     }
 
@@ -393,6 +505,9 @@ final class TransferManager: ObservableObject {
             upsertSavedPeer(session.info)
         }
 
+        // 记录最近成功连接的设备 ID，用于后台切回前台时自动重连
+        UserDefaults.standard.set(session.info.deviceId, forKey: lastActivePeerIdKey)
+
         sessionsLock.lock()
         if let old = sessions[session.info.deviceId] {
             old.alive = false
@@ -419,7 +534,7 @@ final class TransferManager: ObservableObject {
                         self.lastClipboardText = text
                         UIPasteboard.general.string = text
                     }
-                    self.triggerHaptic()
+                    triggerHaptic()
                     log("收到来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
                 }
             } else if cmd == 0x04, pkt.count >= 21 {
@@ -458,7 +573,7 @@ final class TransferManager: ObservableObject {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
                 DispatchQueue.main.async { self.isTransferring = false }
-                self.triggerHaptic()
+                triggerHaptic()
                 log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(session.savedFileName)")
             } else if cmd == 0x07 {
                 try? session.fileHandle?.close()
@@ -468,14 +583,18 @@ final class TransferManager: ObservableObject {
             }
         }
 
+        var wasActive = false
         sessionsLock.lock()
         if sessions[session.info.deviceId]?.fd == fd {
             sessions.removeValue(forKey: session.info.deviceId)
+            wasActive = true
         }
         sessionsLock.unlock()
         try? session.fileHandle?.close()
         Darwin.close(fd)
-        log("设备已断开：\(session.info.name)")
+        if wasActive {
+            log("设备已断开：\(session.info.name)")
+        }
         syncPeerListUI()
     }
 
@@ -503,7 +622,7 @@ final class TransferManager: ObservableObject {
 
     func sendClipboard(text: String, targetIds: [String]) {
         guard !text.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
             let bytes = Data(text.utf8)
             var pkt = Data([0x03])
             let len = UInt32(bytes.count)
@@ -527,20 +646,10 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    func onAppBecameActive() {
-        guard let current = UIPasteboard.general.string,
-              !current.isEmpty, current != lastClipboardText else { return }
-        lastClipboardText = current
-        let peers = connectedPeers()
-        if peers.count == 1 {
-            sendClipboard(text: current, targetIds: [peers[0].deviceId])
-        }
-    }
-
     func sendFiles(urls: [URL], targetIds: [String]) {
         guard !urls.isEmpty, !targetIds.isEmpty else { return }
         abortRequested = false
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
             self.sessionsLock.lock()
             let targets = targetIds.compactMap { self.sessions[$0] }.filter { $0.alive }
             self.sessionsLock.unlock()
@@ -627,9 +736,23 @@ final class TransferManager: ObservableObject {
     }
 
     private func loadSavedPeers() {
-        if let data = UserDefaults.standard.data(forKey: "mfiles_saved_peers"),
-           let list = try? JSONDecoder().decode([PeerInfo].self, from: data) {
+        if let data = UserDefaults.standard.data(forKey: savedPeersKey),
+           var list = try? JSONDecoder().decode([PeerInfo].self, from: data) {
+            // 冷启动时所有设备初始连接状态必须强制置为 false
+            for i in list.indices {
+                list[i].connected = false
+            }
             savedPeers = list
+        }
+    }
+
+    private func persistSavedPeers(_ list: [PeerInfo]) {
+        // 写入磁盘时始终把 connected 存为 false，避免下次冷启动读出假连接状态
+        let sanitized = list.map {
+            PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false)
+        }
+        if let data = try? JSONEncoder().encode(sanitized) {
+            UserDefaults.standard.set(data, forKey: savedPeersKey)
         }
     }
 
@@ -637,9 +760,7 @@ final class TransferManager: ObservableObject {
         DispatchQueue.main.async {
             self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
             self.savedPeers.append(peer)
-            if let data = try? JSONEncoder().encode(self.savedPeers) {
-                UserDefaults.standard.set(data, forKey: "mfiles_saved_peers")
-            }
+            self.persistSavedPeers(self.savedPeers)
             self.syncPeerListUI()
         }
     }
@@ -648,15 +769,13 @@ final class TransferManager: ObservableObject {
         disconnectPeer(deviceId)
         DispatchQueue.main.async {
             self.savedPeers.removeAll { $0.deviceId == deviceId }
-            if let data = try? JSONEncoder().encode(self.savedPeers) {
-                UserDefaults.standard.set(data, forKey: "mfiles_saved_peers")
-            }
+            self.persistSavedPeers(self.savedPeers)
         }
     }
 
     private func syncPeerListUI() {
         sessionsLock.lock()
-        let activeIds = Set(sessions.keys)
+        let activeIds = Set(sessions.filter { $0.value.alive }.keys)
         sessionsLock.unlock()
         DispatchQueue.main.async {
             for i in self.savedPeers.indices {
