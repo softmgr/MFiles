@@ -17,21 +17,18 @@ android {
     }
 
     signingConfigs {
-        create("fixedSign") {
-            storeFile = rootProject.file("fixed_signing.p12")
+        getByName("debug") {
+            storeFile = file("debug.keystore")
             storeType = "PKCS12"
-            storePassword = "mfiles_fixed_keystore_pass"
-            keyAlias = "mfiles_key"
-            keyPassword = "mfiles_fixed_keystore_pass"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
         }
     }
 
     buildTypes {
         getByName("debug") {
-            signingConfig = signingConfigs.getByName("fixedSign")
-        }
-        getByName("release") {
-            signingConfig = signingConfigs.getByName("fixedSign")
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
