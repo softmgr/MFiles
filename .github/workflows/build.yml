@@ -67,7 +67,7 @@ jobs:
         working-directory: ios/build
         run: |
           mkdir -p Payload
-          cp -r MFiles.app Payload/
+          cp -rp MFiles.app Payload/
           zip -r MFiles-iOS.ipa Payload
       - name: Upload iOS IPA Artifact
         uses: actions/upload-artifact@v4
