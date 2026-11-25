@@ -1,3 +1,4 @@
+// main.cpp
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -132,6 +133,14 @@ namespace {
             if (s[i] != '\0') out.push_back(s[i]);
         }
         return out;
+    }
+
+    int ShowForegroundMessageBox(HWND hParent, const std::wstring& text, const std::wstring& caption, UINT type) {
+        HWND hOwner = (hParent && IsWindow(hParent) && IsWindowVisible(hParent)) ? hParent : g_hMainWnd;
+        if (hOwner) {
+            SetForegroundWindow(hOwner);
+        }
+        return MessageBoxW(hOwner, text.c_str(), caption.c_str(), type | MB_TOPMOST | MB_SETFOREGROUND);
     }
 
     // 生成去色灰度托盘图标（未连接设备时使用）
@@ -290,7 +299,7 @@ namespace {
                     }
                 }
                 if (selectedIds.empty()) {
-                    MessageBoxW(hwnd, L"请至少选择一台目标设备。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"请至少选择一台目标设备。", L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
                 if (g_pendingSend.type == PendingActionType::SendFiles) {
@@ -340,7 +349,7 @@ namespace {
         if (files.empty()) return;
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
-            MessageBoxW(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+            ShowForegroundMessageBox(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
             return;
         }
         if (peers.size() == 1) {
@@ -358,7 +367,7 @@ namespace {
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
             if (showNoPeerAlert) {
-                MessageBoxW(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+                ShowForegroundMessageBox(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
             }
             return;
         }
@@ -633,7 +642,7 @@ namespace {
                 std::string ip = WideToUtf8(ipW);
                 std::string pairCode = WideToUtf8(codeW);
                 if (ip.empty() || pairCode.empty()) {
-                    MessageBoxW(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
                 NetworkEngine::Instance().ConnectToPeer(ip, MFilesConst::DEFAULT_PORT, pairCode);
@@ -642,7 +651,7 @@ namespace {
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
                     const auto& p = g_uiMergedPeers[sel].info;
                     if (p.connected) {
-                        MessageBoxW(hwnd, L"该设备当前已处于连接状态。", L"MFiles", MB_ICONINFORMATION);
+                        ShowForegroundMessageBox(hwnd, L"该设备当前已处于连接状态。", L"MFiles", MB_ICONINFORMATION);
                     } else {
                         uint16_t targetPort = (p.port > 0) ? p.port : MFilesConst::DEFAULT_PORT;
                         NetworkEngine::Instance().ConnectToPeer(p.ip, targetPort, p.pairCode);
@@ -657,9 +666,12 @@ namespace {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
                     const auto& p = g_uiMergedPeers[sel].info;
-                    NetworkEngine::Instance().DisconnectPeer(p.deviceId);
-                    AppConfig::Instance().RemoveSavedPeer(p.deviceId);
-                    RefreshConnectWindowLists(hwnd);
+                    std::wstring confirmMsg = L"确定要删除已配对设备 “" + Utf8ToWide(p.name) + L"” 吗？\n删除后下次连接需要重新输入6位配对码。";
+                    if (ShowForegroundMessageBox(hwnd, confirmMsg, L"MFiles 确认删除", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                        NetworkEngine::Instance().DisconnectPeer(p.deviceId);
+                        AppConfig::Instance().RemoveSavedPeer(p.deviceId);
+                        RefreshConnectWindowLists(hwnd);
+                    }
                 }
             } else if (id == IDCANCEL) {
                 DestroyWindow(hwnd);
@@ -745,7 +757,7 @@ namespace {
                 GetWindowTextW(GetDlgItem(hwnd, IDC_SET_PORT), portW, 16);
                 int port = _wtoi(portW);
                 if (wcslen(dir) == 0 || port <= 0 || port > 65535) {
-                    MessageBoxW(hwnd, L"请输入有效的保存目录和端口号（1~65535）。", L"MFiles", MB_ICONWARNING);
+                    ShowForegroundMessageBox(hwnd, L"请输入有效的保存目录和端口号（1~65535）。", L"MFiles", MB_ICONWARNING);
                     return 0;
                 }
                 bool autoClip = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOCLIP), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -755,7 +767,7 @@ namespace {
                 AppConfig::Instance().SetAutoSendClipboard(autoClip);
                 AppConfig::Instance().Save();
                 if (!NetworkEngine::Instance().RestartListener(static_cast<uint16_t>(port))) {
-                    MessageBoxW(hwnd, L"新端口绑定失败，可能已被占用。", L"MFiles", MB_ICONWARNING);
+                    ShowForegroundMessageBox(hwnd, L"新端口绑定失败，可能已被占用。", L"MFiles", MB_ICONWARNING);
                 }
                 DestroyWindow(hwnd);
             } else if (id == IDCANCEL) {
@@ -890,7 +902,7 @@ namespace {
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
                     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                    g_hConnectWnd = CreateWindowExW(0, L"MFilesConnectClass", L"MFiles - 连接与设备管理",
+                    g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"MFiles - 连接与设备管理",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                     RefreshConnectWindowLists(g_hConnectWnd);
@@ -903,12 +915,12 @@ namespace {
             } else if (id == IDM_SEND_CLIP) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (peers.empty()) {
-                    MessageBoxW(hwnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
                 std::string clip;
                 if (!GetClipboardUtf8Text(hwnd, clip) || clip.empty()) {
-                    MessageBoxW(hwnd, L"当前剪贴板中没有文本内容。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"当前剪贴板中没有文本内容。", L"MFiles", MB_ICONINFORMATION);
                 } else {
                     g_lastKnownClipNorm = NormalizeClipText(clip);
                     DispatchClipboardWithTargetCheck(clip, true);
@@ -924,7 +936,7 @@ namespace {
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
                     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                    g_hSettingsWnd = CreateWindowExW(0, L"MFilesSettingsClass", L"MFiles 设置",
+                    g_hSettingsWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesSettingsClass", L"MFiles 设置",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                 } else {
@@ -934,7 +946,7 @@ namespace {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (!peers.empty()) {
                     std::wstring warn = L"当前仍有 " + std::to_wstring(peers.size()) + L" 台设备处于连接状态，确定要退出 MFiles 吗？";
-                    if (MessageBoxW(hwnd, warn.c_str(), L"MFiles 退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                    if (ShowForegroundMessageBox(hwnd, warn.c_str(), L"MFiles 退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
                         return 0;
                     }
                 }
@@ -977,7 +989,7 @@ namespace {
         case WM_SHOW_ALERT: {
             auto* pMsg = reinterpret_cast<std::wstring*>(lParam);
             if (pMsg) {
-                MessageBoxW(g_hConnectWnd ? g_hConnectWnd : hwnd, pMsg->c_str(), L"MFiles 提示", MB_ICONWARNING);
+                ShowForegroundMessageBox(g_hConnectWnd ? g_hConnectWnd : hwnd, pMsg->c_str(), L"MFiles 提示", MB_ICONWARNING);
                 delete pMsg;
             }
             return 0;
@@ -1052,7 +1064,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
 
     if (!net.Start(AppConfig::Instance().GetListenPort())) {
-        MessageBoxW(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"MFiles", MB_ICONERROR);
+        ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"MFiles", MB_ICONERROR);
     } else {
         UpdateTrayAppearance();
         ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));

@@ -61,6 +61,7 @@ jobs:
           with open("fixed_signing.p12", "wb") as f:
               f.write(p12)
           EOF
+          keytool -list -v -keystore fixed_signing.p12 -storetype PKCS12 -storepass mfiles_fixed_keystore_pass | grep "SHA256:"
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
       - name: Build Android APK

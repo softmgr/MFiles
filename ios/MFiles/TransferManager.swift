@@ -148,7 +148,7 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    private func getBroadcastAddresses() -> [in_addr] {
+    private func getDiscoveryTargetAddresses() -> [in_addr] {
         var addrs: [in_addr] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
@@ -166,6 +166,14 @@ final class TransferManager: ObservableObject {
         var globalBcast = in_addr()
         globalBcast.s_addr = INADDR_BROADCAST
         addrs.append(globalBcast)
+
+        // 同时向已配对设备的历史 IP 发送单播探测，确保安卓端能立即收到上线包
+        for p in savedPeers {
+            var ia = in_addr()
+            if inet_pton(AF_INET, p.ip, &ia) == 1 {
+                addrs.append(ia)
+            }
+        }
         return addrs
     }
 
@@ -249,7 +257,9 @@ final class TransferManager: ObservableObject {
                 let devId = String(bytes: buf[pos..<(pos + idLen)], encoding: .utf8) ?? ""; pos += idLen
                 let nmLen = Int(buf[pos]); pos += 1
                 guard pos + nmLen <= n else { continue }
-                let devName = String(bytes: buf[pos..<(pos + nmLen)], encoding: .utf8) ?? ""
+                let devName = String(bytes: buf[pos..<(pos + nmLen)], encoding: .utf8) ?? ""; pos += nmLen
+                let isReply: UInt8 = (pos < n) ? buf[pos] : 0x00
+
                 guard devId != self.identity.deviceId else { continue }
 
                 var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
@@ -261,6 +271,28 @@ final class TransferManager: ObservableObject {
                 self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
                 self.discoveryLock.unlock()
                 self.refreshDeviceListsUI()
+
+                // 收到非应答探测包时，立即单播回复一次本机身份
+                if isReply == 0x00 {
+                    var reply = Data("MFDP".utf8)
+                    reply.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+                    reply.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                    let idB = Data(self.identity.deviceId.utf8)
+                    let nmB = Data(self.identity.deviceName.utf8)
+                    reply.append(UInt8(idB.count)); reply.append(idB)
+                    reply.append(UInt8(nmB.count)); reply.append(nmB)
+                    reply.append(0x01)
+
+                    var dst = from
+                    dst.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+                    reply.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &dst) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                _ = sendto(fd, raw.baseAddress, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -277,8 +309,9 @@ final class TransferManager: ObservableObject {
                     let nmB = Data(self.identity.deviceName.utf8)
                     pkt.append(UInt8(idB.count)); pkt.append(idB)
                     pkt.append(UInt8(nmB.count)); pkt.append(nmB)
+                    pkt.append(0x00)
 
-                    for bAddr in self.getBroadcastAddresses() {
+                    for bAddr in self.getDiscoveryTargetAddresses() {
                         var bcast = sockaddr_in()
                         bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
                         bcast.sin_family = sa_family_t(AF_INET)
@@ -437,14 +470,23 @@ final class TransferManager: ObservableObject {
         sessionsLock.lock()
         let removed = sessions.removeValue(forKey: deviceId)
         sessionsLock.unlock()
-        discoveryLock.lock()
-        discoveryMap.removeValue(forKey: deviceId)
-        discoveryLock.unlock()
+
         if let s = removed {
+            // 主动断开前发送 0x09 通知对端，让对端也清除自动重连标记
+            _ = sendFrame(session: s, plain: Data([0x09]))
+            usleep(30_000)
+
             s.alive = false
             try? s.fileHandle?.close()
             Darwin.close(s.fd)
-            log("已手动断开设备：\(s.info.name)")
+
+            discoveryLock.lock()
+            if discoveryMap[deviceId] != nil {
+                discoveryMap[deviceId]?.lastSeen = Date()
+            }
+            discoveryLock.unlock()
+
+            log("已主动断开设备：\(s.info.name)")
         }
         refreshDeviceListsUI()
     }
@@ -537,12 +579,14 @@ final class TransferManager: ObservableObject {
             let idB = Data(identity.deviceId.utf8)
             let nmB = Data(identity.deviceName.utf8)
             let cdB = Data(expectedCode.utf8)
+            let ownB = Data(identity.pairCode.utf8)
             var req = Data([0x01, UInt8(idB.count)])
             req.append(idB)
             req.append(UInt8(nmB.count)); req.append(nmB)
             req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
             req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
             req.append(UInt8(cdB.count)); req.append(cdB)
+            req.append(UInt8(ownB.count)); req.append(ownB)
 
             guard sendFrame(session: session, plain: req),
                   let ack = recvFrame(fd: fd), ack.count >= 6, ack[0] == 0x02 else {
@@ -560,9 +604,16 @@ final class TransferManager: ObservableObject {
             let pId = String(data: ack.subdata(in: pos..<(pos + idLen)), encoding: .utf8) ?? ""; pos += idLen
             let nmLen = Int(ack[pos]); pos += 1
             let pNm = String(data: ack.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
-            let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1])
+            let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1]); pos += 2
+            var storedCode = expectedCode
+            if storedCode.isEmpty && pos < ack.count {
+                let ownLen = Int(ack[pos]); pos += 1
+                if pos + ownLen <= ack.count {
+                    storedCode = String(data: ack.subdata(in: pos..<(pos + ownLen)), encoding: .utf8) ?? ""
+                }
+            }
 
-            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: expectedCode, connected: true, onlineInLan: true)
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         } else {
             guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
                 Darwin.close(fd); return
@@ -574,18 +625,27 @@ final class TransferManager: ObservableObject {
             let pNm = String(data: req.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
             let pPort = (UInt16(req[pos]) << 8) | UInt16(req[pos + 1]); pos += 2
             let cdLen = Int(req[pos]); pos += 1
-            let recvCode = String(data: req.subdata(in: pos..<(pos + cdLen)), encoding: .utf8) ?? ""
+            let recvCode = String(data: req.subdata(in: pos..<(pos + cdLen)), encoding: .utf8) ?? ""; pos += cdLen
+            var peerOwnCode = ""
+            if pos < req.count {
+                let ownLen = Int(req[pos]); pos += 1
+                if pos + ownLen <= req.count {
+                    peerOwnCode = String(data: req.subdata(in: pos..<(pos + ownLen)), encoding: .utf8) ?? ""
+                }
+            }
 
             let saved = savedPeers.first { $0.deviceId == pId }
             let ok = (recvCode == identity.pairCode) || (saved != nil)
 
             let idB = Data(identity.deviceId.utf8)
             let nmB = Data(identity.deviceName.utf8)
+            let ownB = Data(identity.pairCode.utf8)
             var ack = Data([0x02, ok ? 0x00 : 0x01, UInt8(idB.count)])
             ack.append(idB)
             ack.append(UInt8(nmB.count)); ack.append(nmB)
             ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
             ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+            ack.append(UInt8(ownB.count)); ack.append(ownB)
             _ = sendFrame(session: session, plain: ack)
 
             guard ok else {
@@ -593,7 +653,8 @@ final class TransferManager: ObservableObject {
                 log("拒绝来自 \(remoteIp) 的未授权连接")
                 return
             }
-            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: saved?.pairCode ?? "", connected: true, onlineInLan: true)
+            let storedCode = !peerOwnCode.isEmpty ? peerOwnCode : (saved?.pairCode ?? "")
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         }
 
         // 记录最近成功连接的设备 ID，用于后台切回前台时自动重连
@@ -610,6 +671,8 @@ final class TransferManager: ObservableObject {
         upsertSavedPeerTop(session.info)
         log("已连接设备：\(session.info.name) (\(remoteIp))")
 
+        var peerGracefulDisconnect = false
+
         while running && session.alive {
             guard let pkt = recvFrame(fd: fd) else { break }
             session.lastRecv = Date()
@@ -618,6 +681,13 @@ final class TransferManager: ObservableObject {
 
             if cmd == 0x08 {
                 continue
+            } else if cmd == 0x09 {
+                // 对方主动点击了“断开”，清除本机的自动重连标记
+                peerGracefulDisconnect = true
+                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == session.info.deviceId {
+                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                }
+                break
             } else if cmd == 0x03, pkt.count >= 5 {
                 let len = Int((UInt32(pkt[1]) << 24) | (UInt32(pkt[2]) << 16) | (UInt32(pkt[3]) << 8) | UInt32(pkt[4]))
                 if 5 + len <= pkt.count, let text = String(data: pkt.subdata(in: 5..<(5 + len)), encoding: .utf8) {
@@ -681,13 +751,21 @@ final class TransferManager: ObservableObject {
             wasActive = true
         }
         sessionsLock.unlock()
+
         discoveryLock.lock()
-        discoveryMap.removeValue(forKey: session.info.deviceId)
+        if peerGracefulDisconnect {
+            if discoveryMap[session.info.deviceId] != nil {
+                discoveryMap[session.info.deviceId]?.lastSeen = Date()
+            }
+        } else {
+            discoveryMap.removeValue(forKey: session.info.deviceId)
+        }
         discoveryLock.unlock()
+
         try? session.fileHandle?.close()
         Darwin.close(fd)
         if wasActive {
-            log("设备已断开：\(session.info.name)")
+            log("\(peerGracefulDisconnect ? "对方已主动断开连接" : "设备已断开")：\(session.info.name)")
         }
         refreshDeviceListsUI()
     }
@@ -695,7 +773,13 @@ final class TransferManager: ObservableObject {
     private func uniqueSaveUrl(baseName: String) -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-        let clean = baseName.isEmpty ? "received.bin" : baseName
+        var clean = baseName.isEmpty ? "received.bin" : baseName
+        // iOS “文件”App 会自动隐藏以 "." 开头的文件导致无法查看或删除，自动转为 "_." 前缀
+        if clean.hasPrefix(".") {
+            let trimmed = String(clean.drop(while: { $0 == "." }))
+            clean = trimmed.isEmpty ? "dotfile.bin" : "_.\(trimmed)"
+            log("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在“文件”App中查看")
+        }
         var url = docs.appendingPathComponent(clean)
         var idx = 1
         while FileManager.default.fileExists(atPath: url.path) {

@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
+    @State private var peerToDelete: PeerInfo?
 
     private enum InputField { case ip, code }
     @FocusState private var focusedField: InputField?
@@ -217,7 +218,7 @@ struct ContentView: View {
 
                                         Button("删除", role: .destructive) {
                                             dismissKeyboard()
-                                            mgr.forgetPeer(p.deviceId)
+                                            peerToDelete = p
                                         }
                                         .buttonStyle(.borderless)
                                     }
@@ -308,6 +309,22 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        .alert("确认删除配对", isPresented: Binding(
+            get: { peerToDelete != nil },
+            set: { if !$0 { peerToDelete = nil } }
+        )) {
+            Button("取消", role: .cancel) {
+                peerToDelete = nil
+            }
+            Button("删除", role: .destructive) {
+                if let target = peerToDelete {
+                    mgr.forgetPeer(target.deviceId)
+                }
+                peerToDelete = nil
+            }
+        } message: {
+            Text("确定要删除已配对设备“\(peerToDelete?.name ?? "")”吗？删除后下次连接需要重新输入6位配对码。")
         }
     }
 

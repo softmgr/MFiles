@@ -256,7 +256,7 @@ class MainActivity : ComponentActivity() {
     private fun bindCallbacks() {
         val svc = service ?: return
         svc.onPeersUpdated = { runOnUiThread { refreshAll() } }
-        svc.onDiscoveryUpdated = { runOnUiThread { refreshDiscovered() } }
+        svc.onDiscoveryUpdated = { runOnUiThread { refreshAll() } }
         svc.onProgressUpdated = { state ->
             runOnUiThread {
                 progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
@@ -329,7 +329,14 @@ class MainActivity : ComponentActivity() {
                 }
                 val btnDel = Button(this).apply {
                     text = "删除"
-                    setOnClickListener { svc.forgetPeer(p.deviceId) }
+                    setOnClickListener {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("确认删除配对")
+                            .setMessage("确定要删除已配对设备“${p.name}”吗？删除后下次连接需要重新输入6位配对码。")
+                            .setPositiveButton("删除") { _, _ -> svc.forgetPeer(p.deviceId) }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
                 }
                 row.addView(label); row.addView(btnToggle); row.addView(btnDel)
                 peersContainer.addView(row)

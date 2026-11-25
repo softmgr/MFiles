@@ -1,17 +1,19 @@
+// Protocol.h
 #pragma once
 #include <cstdint>
 #include <string>
 #include <vector>
 
 enum class PacketCmd : uint8_t {
-    AuthReq    = 0x01,
-    AuthAck    = 0x02,
-    Clipboard  = 0x03,
-    TaskBegin  = 0x04,
-    FileChunk  = 0x05,
-    TaskEnd    = 0x06,
-    TaskAbort  = 0x07,
-    Heartbeat  = 0x08
+    AuthReq        = 0x01,
+    AuthAck        = 0x02,
+    Clipboard      = 0x03,
+    TaskBegin      = 0x04,
+    FileChunk      = 0x05,
+    TaskEnd        = 0x06,
+    TaskAbort      = 0x07,
+    Heartbeat      = 0x08,
+    PeerDisconnect = 0x09
 };
 
 struct PeerInfo {

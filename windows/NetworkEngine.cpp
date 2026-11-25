@@ -222,15 +222,25 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
             sessions_.erase(it);
         }
     }
-    {
-        std::lock_guard<std::mutex> dlk(discoveryMutex_);
-        discovered_.erase(cleanId);
-    }
     if (target) {
+        // 主动断开前发送 0x09 通知对端（对端收到后同样取消自动重连）
+        std::vector<uint8_t> discPkt = { static_cast<uint8_t>(PacketCmd::PeerDisconnect) };
+        SendEncryptedFrame(*target, discPkt);
+        Sleep(30);
+
         target->alive = false;
         closesocket(target->sock);
         CloseSessionFile(*target, true);
-        AppendLog(L"已断开设备：" + Utf8ToWide(target->info.name));
+
+        // 若该设备此前在局域网在线表中，刷新其时间戳使其直接显示为 [在线]
+        {
+            std::lock_guard<std::mutex> dlk(discoveryMutex_);
+            auto dit = discovered_.find(cleanId);
+            if (dit != discovered_.end()) {
+                dit->second.lastSeenTick = GetTickCount64();
+            }
+        }
+        AppendLog(L"已主动断开设备：" + Utf8ToWide(target->info.name));
     }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
@@ -393,6 +403,8 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
 
+    bool peerGracefulDisconnect = false;
+
     // 主接收循环
     while (running_ && session->alive) {
         std::vector<uint8_t> pkt;
@@ -403,6 +415,9 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         auto cmd = static_cast<PacketCmd>(pkt[0]);
         if (cmd == PacketCmd::Heartbeat) {
             continue;
+        } else if (cmd == PacketCmd::PeerDisconnect) {
+            peerGracefulDisconnect = true;
+            break;
         } else if (cmd == PacketCmd::Clipboard) {
             if (pkt.size() >= 5) {
                 uint32_t textLen = ReadU32BE(&pkt[1]);
@@ -499,14 +514,22 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             wasActive = true;
         }
     }
-    // 断线瞬间立即清除残留的发现记录，若对端进程被杀不会出现假 [在线] 状态
     {
         std::lock_guard<std::mutex> dlk(discoveryMutex_);
-        discovered_.erase(session->info.deviceId);
+        if (peerGracefulDisconnect) {
+            // 对端主动点按“断开”且仍在局域网内：保留并刷新时间戳，立即平滑显示为 [在线]
+            auto dit = discovered_.find(session->info.deviceId);
+            if (dit != discovered_.end()) {
+                dit->second.lastSeenTick = GetTickCount64();
+            }
+        } else {
+            // 对端进程被强杀或网络异常中断：立即清除发现缓存，直接显示为 [离线]
+            discovered_.erase(session->info.deviceId);
+        }
     }
     closesocket(s);
     if (wasActive) {
-        AppendLog(L"设备连接已断开：" + Utf8ToWide(session->info.name));
+        AppendLog((peerGracefulDisconnect ? L"对方已主动断开连接：" : L"设备连接已断开：") + Utf8ToWide(session->info.name));
     }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
@@ -623,14 +646,27 @@ void NetworkEngine::DiscoverySendLoop() {
             pkt.insert(pkt.end(), identity_.deviceId.begin(), identity_.deviceId.end());
             pkt.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
             pkt.insert(pkt.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+            pkt.push_back(0x00); // 主动广播探测标记
 
+            std::set<uint32_t> targets;
             for (uint32_t bcastNet : GetAllBroadcastAddrs()) {
-                sockaddr_in bcast{};
-                bcast.sin_family = AF_INET;
-                bcast.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
-                bcast.sin_addr.s_addr = bcastNet;
+                targets.insert(bcastNet);
+            }
+            // 同时向已配对设备的历史 IP 发送单播探测
+            for (const auto& p : AppConfig::Instance().GetSavedPeers()) {
+                in_addr ia{};
+                if (inet_pton(AF_INET, p.ip.c_str(), &ia) == 1) {
+                    targets.insert(ia.s_addr);
+                }
+            }
+
+            for (uint32_t ipNet : targets) {
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
+                dst.sin_addr.s_addr = ipNet;
                 sendto(udpSock_, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
-                    reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+                    reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
             }
         }
         Sleep(1500);
@@ -654,7 +690,8 @@ void NetworkEngine::DiscoveryRecvLoop() {
         std::string devId = TrimStr(std::string(reinterpret_cast<char*>(buf + pos), idLen)); pos += idLen;
         uint8_t nameLen = buf[pos++];
         if (pos + nameLen > static_cast<size_t>(n)) continue;
-        std::string devName = TrimStr(std::string(reinterpret_cast<char*>(buf + pos), nameLen));
+        std::string devName = TrimStr(std::string(reinterpret_cast<char*>(buf + pos), nameLen)); pos += nameLen;
+        uint8_t isReply = (pos < static_cast<size_t>(n)) ? buf[pos] : 0x00;
 
         if (devId == identity_.deviceId) continue;
 
@@ -676,6 +713,22 @@ void NetworkEngine::DiscoveryRecvLoop() {
         if (changed) {
             if (onDiscoveryChanged) onDiscoveryChanged();
             if (onPeersChanged) onPeersChanged();
+        }
+
+        // 收到非应答探测包时，立即单播回复一次本机身份，加速手机端上线感知
+        if (isReply == 0x00 && udpSock_ != INVALID_SOCKET) {
+            std::vector<uint8_t> reply = { 'M', 'F', 'D', 'P' };
+            WriteU16BE(reply, listenPort_);
+            reply.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+            reply.insert(reply.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+            reply.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+            reply.insert(reply.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+            reply.push_back(0x01);
+
+            sockaddr_in dst = from;
+            dst.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
+            sendto(udpSock_, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
         }
     }
 }

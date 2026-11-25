@@ -18,23 +18,20 @@ android {
 
     signingConfigs {
         create("fixedSign") {
-            val ksFile = rootProject.file("fixed_signing.p12")
-            if (ksFile.exists()) {
-                storeFile = ksFile
-                storeType = "PKCS12"
-                storePassword = "mfiles_fixed_keystore_pass"
-                keyAlias = "mfiles_key"
-                keyPassword = "mfiles_fixed_keystore_pass"
-            }
+            storeFile = rootProject.file("fixed_signing.p12")
+            storeType = "PKCS12"
+            storePassword = "mfiles_fixed_keystore_pass"
+            keyAlias = "mfiles_key"
+            keyPassword = "mfiles_fixed_keystore_pass"
         }
     }
 
     buildTypes {
         getByName("debug") {
-            val ksFile = rootProject.file("fixed_signing.p12")
-            if (ksFile.exists()) {
-                signingConfig = signingConfigs.getByName("fixedSign")
-            }
+            signingConfig = signingConfigs.getByName("fixedSign")
+        }
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("fixedSign")
         }
     }
 

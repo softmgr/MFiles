@@ -1,3 +1,4 @@
+// CryptoManager.swift
 import Foundation
 import CryptoKit
 

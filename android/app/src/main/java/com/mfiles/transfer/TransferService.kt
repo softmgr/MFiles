@@ -167,6 +167,11 @@ class TransferService : Service() {
         try {
             set.add(InetAddress.getByName("255.255.255.255"))
         } catch (_: Exception) {}
+        for (p in getSavedPeers()) {
+            try {
+                if (p.ip.isNotEmpty()) set.add(InetAddress.getByName(p.ip))
+            } catch (_: Exception) {}
+        }
         return set.toList()
     }
 
@@ -210,13 +215,29 @@ class TransferService : Service() {
                         val devId = String(buf, pos, idLen, Charsets.UTF_8); pos += idLen
                         val nameLen = buf[pos++].toInt() and 0xFF
                         if (pos + nameLen > pkt.length) continue
-                        val devName = String(buf, pos, nameLen, Charsets.UTF_8)
+                        val devName = String(buf, pos, nameLen, Charsets.UTF_8); pos += nameLen
+                        val isReply = if (pos < pkt.length) (buf[pos].toInt() and 0xFF) else 0
                         if (devId != identity.deviceId) {
                             val ip = pkt.address.hostAddress ?: ""
                             val prev = discovered[devId]
                             discovered[devId] = DiscoveredDevice(devId, devName, ip, port, System.currentTimeMillis())
                             if (prev == null || prev.ip != ip || prev.name != devName || prev.port != port) {
                                 onDiscoveryUpdated?.invoke()
+                            }
+                            if (isReply == 0) {
+                                try {
+                                    val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+                                    val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                                    val reply = ByteArrayOutputStream().apply {
+                                        write("MFDP".toByteArray(Charsets.UTF_8))
+                                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                                        write(Constants.DEFAULT_PORT and 0xFF)
+                                        write(idB.size); write(idB)
+                                        write(nmB.size); write(nmB)
+                                        write(0x01)
+                                    }.toByteArray()
+                                    udpSocket?.send(DatagramPacket(reply, reply.size, pkt.address, Constants.DISCOVERY_UDP_PORT))
+                                } catch (_: Exception) {}
                             }
                         }
                     }
@@ -236,6 +257,7 @@ class TransferService : Service() {
                         write(Constants.DEFAULT_PORT and 0xFF)
                         write(idBytes.size); write(idBytes)
                         write(nameBytes.size); write(nameBytes)
+                        write(0x00)
                     }.toByteArray()
                     for (bAddr in getAllBroadcastAddresses()) {
                         try {
@@ -301,10 +323,14 @@ class TransferService : Service() {
         if (prefs.getString("last_active_id", "") == deviceId) {
             prefs.edit().remove("last_active_id").apply()
         }
-        discovered.remove(deviceId)
         sessions.remove(deviceId)?.let {
+            sendEncryptedFrame(it, byteArrayOf(0x09))
+            try { Thread.sleep(30) } catch (_: Exception) {}
             closeSession(it)
-            log("已手动断开设备：${it.info.name}")
+            discovered[deviceId]?.let { oldDisc ->
+                discovered[deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
+            }
+            log("已主动断开设备：${it.info.name}")
         }
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
@@ -453,6 +479,14 @@ class TransferService : Service() {
             val bb = ByteBuffer.wrap(pkt)
             when (bb.get().toInt() and 0xFF) {
                 0x08 -> {} // Heartbeat
+                0x09 -> {
+                    peerGracefulDisconnect = true
+                    val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+                    if (prefs.getString("last_active_id", "") == tempSess.info.deviceId) {
+                        prefs.edit().remove("last_active_id").apply()
+                    }
+                    break
+                }
                 0x03 -> {
                     val len = bb.int
                     val bytes = ByteArray(len).also { bb.get(it) }
@@ -511,9 +545,15 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
-        discovered.remove(tempSess.info.deviceId)
+        if (peerGracefulDisconnect) {
+            discovered[tempSess.info.deviceId]?.let { oldDisc ->
+                discovered[tempSess.info.deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
+            }
+        } else {
+            discovered.remove(tempSess.info.deviceId)
+        }
         closeSession(tempSess)
-        log("设备已断开：${tempSess.info.name}")
+        log("${if (peerGracefulDisconnect) "对方已主动断开连接" else "设备已断开"}：${tempSess.info.name}")
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
     }
