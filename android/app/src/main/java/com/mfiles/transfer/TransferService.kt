@@ -117,6 +117,26 @@ class TransferService : Service() {
         onLog?.invoke(msg)
     }
 
+    private fun triggerHaptic() {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+
+            if (!vibrator.hasVibrator()) return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+            } else {
+                vibrator.vibrate(VibrationEffect.createOneShot(25L, 160))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startEngine() {
         if (!running.compareAndSet(false, true)) return
 
@@ -341,6 +361,7 @@ class TransferService : Service() {
                     val text = String(bytes, Charsets.UTF_8)
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("MFiles", text))
+                    triggerHaptic()
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（${text.length} 字符）")
                 }
                 0x04 -> {
@@ -379,6 +400,7 @@ class TransferService : Service() {
                     try { tempSess.currentOutStream?.flush(); tempSess.currentOutStream?.close() } catch (_: Exception) {}
                     tempSess.currentOutStream = null
                     onProgressUpdated?.invoke(ProgressState(false))
+                    triggerHaptic()
                     log("文件已保存至系统下载目录 Download/MFiles：${tempSess.currentSavedName}")
                 }
                 0x07 -> {
@@ -420,11 +442,16 @@ class TransferService : Service() {
                 putInt(bytes.size)
                 put(bytes)
             }.array()
+            var anySent = false
             for (id in targetIds) {
                 sessions[id]?.let {
-                    if (sendEncryptedFrame(it, pkt)) log("已发送剪贴板至 ${it.info.name}")
+                    if (sendEncryptedFrame(it, pkt)) {
+                        anySent = true
+                        log("已发送剪贴板至 ${it.info.name}")
+                    }
                 }
             }
+            if (anySent) triggerHaptic()
         }
     }
 
@@ -491,6 +518,7 @@ class TransferService : Service() {
             val endPkt = ByteBuffer.allocate(9).apply { put(endCmd); putLong(taskId) }.array()
             targets.forEach { sendEncryptedFrame(it, endPkt) }
             onProgressUpdated?.invoke(ProgressState(false))
+            if (!abortRequested.get()) triggerHaptic()
             log(if (abortRequested.get()) "已中止发送" else "文件发送完成（共 ${entries.size} 个）")
         }
     }
