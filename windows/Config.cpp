@@ -4,8 +4,18 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <mutex>
 #include "Config.h"
 #include "Constants.h"
+
+static std::mutex g_cfgMutex;
+
+static std::string TrimCfgStr(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
 
 AppConfig& AppConfig::Instance() {
     static AppConfig inst;
@@ -21,6 +31,7 @@ std::wstring AppConfig::GetExeDir() const {
 }
 
 void AppConfig::Load() {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
     std::wstring iniPath = GetExeDir() + L"\\config.ini";
     wchar_t dirBuf[MAX_PATH] = { 0 };
     GetPrivateProfileStringW(L"General", L"SaveDir", L"", dirBuf, MAX_PATH, iniPath.c_str());
@@ -51,14 +62,22 @@ void AppConfig::Load() {
         if (std::getline(ss, id, '\t') &&
             std::getline(ss, name, '\t') &&
             std::getline(ss, ip, '\t') &&
-            std::getline(ss, portStr, '\t') &&
-            std::getline(ss, code, '\t')) {
+            std::getline(ss, portStr, '\t')) {
+            std::getline(ss, code, '\t');
+            id = TrimCfgStr(id);
+            if (id.empty()) continue;
+            bool dup = false;
+            for (const auto& existing : savedPeers_) {
+                if (existing.deviceId == id) { dup = true; break; }
+            }
+            if (dup) continue;
+
             PeerInfo p;
             p.deviceId = id;
-            p.name     = name;
-            p.ip       = ip;
+            p.name     = TrimCfgStr(name);
+            p.ip       = TrimCfgStr(ip);
             p.port     = static_cast<uint16_t>(std::atoi(portStr.c_str()));
-            p.pairCode = code;
+            p.pairCode = TrimCfgStr(code);
             savedPeers_.push_back(p);
         }
     }
@@ -79,12 +98,15 @@ void AppConfig::Save() {
 }
 
 std::vector<PeerInfo> AppConfig::GetSavedPeers() const {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
     return savedPeers_;
 }
 
 bool AppConfig::FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
     for (const auto& p : savedPeers_) {
-        if (p.deviceId == deviceId) {
+        if (p.deviceId == cid) {
             outPeer = p;
             return true;
         }
@@ -93,21 +115,35 @@ bool AppConfig::FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) co
 }
 
 void AppConfig::UpsertSavedPeer(const PeerInfo& peer) {
-    for (auto& p : savedPeers_) {
-        if (p.deviceId == peer.deviceId) {
-            p = peer;
-            Save();
-            return;
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    PeerInfo clean = peer;
+    clean.deviceId = TrimCfgStr(clean.deviceId);
+    clean.name     = TrimCfgStr(clean.name);
+    clean.ip       = TrimCfgStr(clean.ip);
+    clean.pairCode = TrimCfgStr(clean.pairCode);
+    clean.connected = false;
+
+    for (const auto& old : savedPeers_) {
+        if (old.deviceId == clean.deviceId && clean.pairCode.empty() && !old.pairCode.empty()) {
+            clean.pairCode = old.pairCode;
+            break;
         }
     }
-    savedPeers_.push_back(peer);
+    savedPeers_.erase(
+        std::remove_if(savedPeers_.begin(), savedPeers_.end(),
+            [&](const PeerInfo& p) { return p.deviceId == clean.deviceId; }),
+        savedPeers_.end());
+    // 最近连接的设备插入首位
+    savedPeers_.insert(savedPeers_.begin(), clean);
     Save();
 }
 
 void AppConfig::RemoveSavedPeer(const std::string& deviceId) {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
     savedPeers_.erase(
         std::remove_if(savedPeers_.begin(), savedPeers_.end(),
-            [&](const PeerInfo& p) { return p.deviceId == deviceId; }),
+            [&](const PeerInfo& p) { return p.deviceId == cid; }),
         savedPeers_.end());
     Save();
 }

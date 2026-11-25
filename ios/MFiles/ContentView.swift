@@ -6,15 +6,15 @@ import UIKit
 struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
     @State private var ipInput = ""
-    @State private var portInput = String(Constants.DEFAULT_PORT)
     @State private var codeInput = ""
+    @State private var keepScreenOn = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
 
-    private enum InputField { case ip, port, code }
+    private enum InputField { case ip, code }
     @FocusState private var focusedField: InputField?
 
     private var activeConnectedPeers: [PeerInfo] {
@@ -25,11 +25,6 @@ struct ContentView: View {
         !activeConnectedPeers.isEmpty
     }
 
-    private var visibleDiscoveredDevices: [DiscoveredDevice] {
-        let connIds = Set(activeConnectedPeers.map { $0.deviceId })
-        return mgr.discoveredDevices.filter { !connIds.contains($0.deviceId) }
-    }
-
     private func dismissKeyboard() {
         focusedField = nil
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -38,7 +33,6 @@ struct ContentView: View {
     private func syncInputsWithConnectionState() {
         if let active = activeConnectedPeers.first {
             ipInput = active.ip
-            portInput = String(active.port)
             if !active.pairCode.isEmpty {
                 codeInput = active.pairCode
             }
@@ -47,11 +41,20 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // 顶部本机信息（端口使用 String(...) 避免千分位逗号）
-            VStack(alignment: .leading, spacing: 4) {
-                Text("本机 IP：\(mgr.getLocalIPAddresses().joined(separator: " / "))")
-                    .font(.footnote)
-                Text("本机固定配对码：【 \(mgr.identity.pairCode) 】  端口：\(String(Constants.DEFAULT_PORT))")
+            // 顶部本机信息 + 保持屏幕常亮复选框
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("本机 IP：\(mgr.getLocalIPAddresses().joined(separator: " / "))")
+                        .font(.footnote)
+                        .lineLimit(1)
+                    Spacer()
+                    Toggle("保持屏幕常亮", isOn: $keepScreenOn)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    Text("屏幕常亮")
+                        .font(.footnote)
+                }
+                Text("本机固定配对码：【 \(mgr.identity.pairCode) 】")
                     .font(.headline)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -59,49 +62,48 @@ struct ContentView: View {
             .background(Color(.secondarySystemBackground))
             .cornerRadius(8)
 
-            // 连接输入栏（收窄 IP 框，加宽配对码框；连接后自动填充并锁定）
-            HStack(spacing: 6) {
-                TextField("目标 IP", text: $ipInput)
+            // 连接输入栏（已移除端口框，拓宽 IP 框、配对码框与连接按钮）
+            HStack(spacing: 8) {
+                TextField("目标 IP 地址", text: $ipInput)
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.decimalPad)
                     .focused($focusedField, equals: .ip)
                     .disabled(isInputsLocked)
-                    .frame(minWidth: 105, maxWidth: 132)
-                TextField("端口", text: $portInput)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .focused($focusedField, equals: .port)
-                    .disabled(isInputsLocked)
-                    .frame(width: 58)
+                    .frame(maxWidth: .infinity)
+
                 TextField("6位配对码", text: $codeInput)
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.numberPad)
                     .focused($focusedField, equals: .code)
                     .disabled(isInputsLocked)
-                    .frame(width: 96)
+                    .frame(width: 104)
+
                 Button("连接") {
                     dismissKeyboard()
-                    let port = UInt16(portInput) ?? Constants.DEFAULT_PORT
                     mgr.connectToPeer(
                         ip: ipInput.trimmingCharacters(in: .whitespaces),
-                        port: port,
+                        port: Constants.DEFAULT_PORT,
                         pairCode: codeInput.trimmingCharacters(in: .whitespaces)
                     )
                 }
                 .buttonStyle(.borderedProminent)
+                .frame(width: 72)
                 .disabled(isInputsLocked)
             }
 
-            // 操作按钮栏
+            // 操作按钮栏（左右各占屏幕一半宽度）
             HStack(spacing: 10) {
-                Button("传送文件") {
+                Button {
                     dismissKeyboard()
                     showFilePicker = true
+                } label: {
+                    Text("传送文件")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
 
-                Button("传送剪贴板") {
+                Button {
                     dismissKeyboard()
                     let txt = UIPasteboard.general.string ?? ""
                     if txt.isEmpty {
@@ -109,9 +111,12 @@ struct ContentView: View {
                     } else {
                         dispatchSend(urls: [], clip: txt)
                     }
+                } label: {
+                    Text("传送剪贴板")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }
                 .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity)
             }
 
             // 进度条（支持中止）
@@ -127,76 +132,125 @@ struct ContentView: View {
                 .cornerRadius(8)
             }
 
-            // 设备列表（局域网发现 + 已配对/在线设备）
-            List {
-                Section("同层局域网设备（点击填入）") {
-                    if visibleDiscoveredDevices.isEmpty {
-                        Text("暂无未连接设备（跨路由请直接在上方输入 IP）")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(visibleDiscoveredDevices) { d in
-                            Button("\(d.name) (\(d.ip):\(String(d.port)))") {
-                                dismissKeyboard()
-                                guard !isInputsLocked else { return }
-                                ipInput = d.ip
-                                portInput = String(d.port)
-                                if let saved = mgr.savedPeers.first(where: { $0.deviceId == d.deviceId }), !saved.pairCode.isEmpty {
-                                    codeInput = saved.pairCode
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("已配对 / 在线设备") {
-                    if mgr.savedPeers.isEmpty {
-                        Text("暂无已配对设备")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(mgr.savedPeers) { p in
-                            HStack {
-                                Text("\(p.connected ? "[已连接]" : "[离线]") \(p.name) (\(p.ip))")
-                                    .font(.footnote)
-                                Spacer()
-                                Button(p.connected ? "断开" : "连接") {
-                                    dismissKeyboard()
-                                    if p.connected {
-                                        mgr.disconnectPeer(p.deviceId)
-                                    } else {
-                                        mgr.connectToPeer(ip: p.ip, port: p.port, pairCode: p.pairCode)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-
-                                Button("删除", role: .destructive) {
-                                    dismissKeyboard()
-                                    mgr.forgetPeer(p.deviceId)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .frame(minHeight: 190, maxHeight: 270)
-
-            // 常驻日志框（最新日志始终在第 1 行）
+            // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. 同层局域网设备（仅未配对新设备）
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("同层局域网设备（点击填入）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        VStack(spacing: 6) {
+                            if mgr.discoveredDevices.isEmpty {
+                                Text("暂无未配对设备（跨路由请直接在上方输入 IP）")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                            } else {
+                                ForEach(mgr.discoveredDevices) { d in
+                                    Button {
+                                        dismissKeyboard()
+                                        guard !isInputsLocked else { return }
+                                        ipInput = d.ip
+                                    } label: {
+                                        HStack {
+                                            Text("\(d.name) (\(d.ip))")
+                                                .font(.footnote)
+                                            Spacer()
+                                            Text("填入")
+                                                .font(.caption)
+                                                .foregroundColor(.accentColor)
+                                        }
+                                        .padding(10)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. 已配对 / 在线设备（最近连接排在首位，支持 [已连接] / [在线] / [离线] 三态）
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已配对 / 在线设备（最近连接排在首位）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        VStack(spacing: 6) {
+                            if mgr.savedPeers.isEmpty {
+                                Text("暂无已配对设备")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                            } else {
+                                ForEach(mgr.savedPeers) { p in
+                                    let statusTag = p.connected ? "[已连接]" : (p.onlineInLan ? "[在线]" : "[离线]")
+                                    HStack(spacing: 8) {
+                                        Text("\(statusTag) \(p.name) (\(p.ip))")
+                                            .font(.footnote)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Button(p.connected ? "断开" : "连接") {
+                                            dismissKeyboard()
+                                            if p.connected {
+                                                mgr.disconnectPeer(p.deviceId)
+                                            } else {
+                                                let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
+                                                mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+
+                                        Button("删除", role: .destructive) {
+                                            dismissKeyboard()
+                                            mgr.forgetPeer(p.deviceId)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 常驻日志框（左右留出空白边距，方便手指上下滑动整个区域）
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("运行与接收日志（最新在首行）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            if mgr.logs.isEmpty {
+                                Text("暂无日志")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(.systemGray6))
+                        .cornerRadius(8)
+                        .padding(.horizontal, 14) // 左右收窄留出手指滑动空白区
                     }
                 }
-                .padding(8)
+                .padding(.bottom, 12)
             }
-            .frame(minHeight: 110)
-            .background(Color(.systemGray6))
-            .cornerRadius(8)
         }
         .padding(12)
         .contentShape(Rectangle())
@@ -204,7 +258,11 @@ struct ContentView: View {
             dismissKeyboard()
         }
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = keepScreenOn
             syncInputsWithConnectionState()
+        }
+        .onChange(of: keepScreenOn) { newVal in
+            UIApplication.shared.isIdleTimerDisabled = newVal
         }
         .onChange(of: mgr.savedPeers) { _ in
             syncInputsWithConnectionState()

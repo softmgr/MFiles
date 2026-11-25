@@ -22,7 +22,8 @@ data class PeerInfo(
     val ip: String,
     val port: Int,
     val pairCode: String,
-    val connected: Boolean = false
+    val connected: Boolean = false,
+    val onlineInLan: Boolean = false
 )
 
 data class DiscoveredDevice(
@@ -252,7 +253,10 @@ class TransferService : Service() {
                         expiredAny = true
                     }
                 }
-                if (expiredAny) onDiscoveryUpdated?.invoke()
+                if (expiredAny) {
+                    onDiscoveryUpdated?.invoke()
+                    onPeersUpdated?.invoke()
+                }
 
                 for (sess in sessions.values) {
                     if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
@@ -624,8 +628,12 @@ class TransferService : Service() {
 
     fun getDiscoveredDevices(): List<DiscoveredDevice> {
         val now = System.currentTimeMillis()
+        val pairedOrConnectedIds = HashSet<String>()
+        getSavedPeers().forEach { pairedOrConnectedIds.add(it.deviceId) }
+        sessions.values.filter { it.alive }.forEach { pairedOrConnectedIds.add(it.info.deviceId) }
+
         return discovered.values
-            .filter { now - it.lastSeenMs < 12_000L && sessions[it.deviceId]?.alive != true }
+            .filter { now - it.lastSeenMs < 12_000L && !pairedOrConnectedIds.contains(it.deviceId) }
             .sortedBy { it.deviceId }
     }
 
@@ -642,6 +650,7 @@ class TransferService : Service() {
     }
 
     fun getSavedPeers(): List<PeerInfo> {
+        val now = System.currentTimeMillis()
         val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
         val raw = prefs.getString("list", "[]") ?: "[]"
         val arr = JSONArray(raw)
@@ -649,16 +658,28 @@ class TransferService : Service() {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val id = o.getString("id")
-            out.add(PeerInfo(id, o.getString("name"), o.getString("ip"), o.getInt("port"), o.getString("code"), sessions[id]?.alive == true))
+            val activeSess = sessions[id]?.takeIf { it.alive }
+            val lanDisc = discovered[id]?.takeIf { now - it.lastSeenMs < 12_000L }
+            val isConn = activeSess != null
+            val isOnline = isConn || (lanDisc != null)
+            val ip = activeSess?.info?.ip ?: lanDisc?.ip ?: o.getString("ip")
+            val name = activeSess?.info?.name ?: lanDisc?.name ?: o.getString("name")
+            out.add(PeerInfo(id, name, ip, o.getInt("port"), o.getString("code"), isConn, isOnline))
         }
         return out
     }
 
     private fun savePeer(peer: PeerInfo) {
-        val list = getSavedPeers().filter { it.deviceId != peer.deviceId }.toMutableList()
-        list.add(peer)
+        val oldList = getSavedPeers()
+        val keptCode = peer.pairCode.ifEmpty {
+            oldList.find { it.deviceId == peer.deviceId }?.pairCode.orEmpty()
+        }
+        val merged = peer.copy(pairCode = keptCode)
+        val newList = oldList.filter { it.deviceId != peer.deviceId }.toMutableList()
+        // 最近连接的设备插入首位
+        newList.add(0, merged)
         val arr = JSONArray()
-        list.forEach {
+        newList.forEach {
             arr.put(JSONObject().apply {
                 put("id", it.deviceId); put("name", it.name); put("ip", it.ip); put("port", it.port); put("code", it.pairCode)
             })

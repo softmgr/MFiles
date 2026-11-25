@@ -1,3 +1,4 @@
+// TransferManager.swift
 import Foundation
 import Darwin
 import UIKit
@@ -5,11 +6,12 @@ import UIKit
 struct PeerInfo: Identifiable, Codable, Hashable {
     var id: String { deviceId }
     let deviceId: String
-    let name: String
-    let ip: String
-    let port: UInt16
-    let pairCode: String
+    var name: String
+    var ip: String
+    var port: UInt16
+    var pairCode: String
     var connected: Bool = false
+    var onlineInLan: Bool = false
 }
 
 struct DiscoveredDevice: Identifiable, Hashable {
@@ -99,7 +101,7 @@ final class TransferManager: ObservableObject {
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
-        log("服务已启动，端口：\(String(Constants.DEFAULT_PORT))，本机固定配对码：\(identity.pairCode)")
+        log("服务已启动，本机固定配对码：\(identity.pairCode)")
     }
 
     private func startTcpServer() {
@@ -167,21 +169,44 @@ final class TransferManager: ObservableObject {
         return addrs
     }
 
-    private func publishDiscoveredIfNeeded() {
+    private func refreshDeviceListsUI() {
         sessionsLock.lock()
-        let connectedIds = Set(sessions.filter { $0.value.alive }.keys)
+        let activeSessions = sessions.filter { $0.value.alive }
+        let activeIds = Set(activeSessions.keys)
         sessionsLock.unlock()
 
         discoveryLock.lock()
-        let sorted = discoveryMap.values
-            .map { $0.device }
-            .filter { !connectedIds.contains($0.deviceId) }
-            .sorted { $0.deviceId < $1.deviceId }
+        let onlineMap = discoveryMap.mapValues { $0.device }
         discoveryLock.unlock()
 
         DispatchQueue.main.async {
-            if self.discoveredDevices != sorted {
-                self.discoveredDevices = sorted
+            let savedIds = Set(self.savedPeers.map { $0.deviceId })
+
+            // 1. “同层局域网设备”严格只显示未配对的新设备
+            let unpaired = onlineMap.values
+                .filter { !savedIds.contains($0.deviceId) && !activeIds.contains($0.deviceId) }
+                .sorted { $0.deviceId < $1.deviceId }
+            if self.discoveredDevices != unpaired {
+                self.discoveredDevices = unpaired
+            }
+
+            // 2. 更新 “已配对 / 在线设备” 的三态（已连接 / 在线 / 离线）
+            for i in self.savedPeers.indices {
+                let id = self.savedPeers[i].deviceId
+                if let sess = activeSessions[id] {
+                    self.savedPeers[i].connected = true
+                    self.savedPeers[i].onlineInLan = true
+                    self.savedPeers[i].ip = sess.info.ip
+                    self.savedPeers[i].name = sess.info.name
+                } else if let lan = onlineMap[id] {
+                    self.savedPeers[i].connected = false
+                    self.savedPeers[i].onlineInLan = true
+                    self.savedPeers[i].ip = lan.ip
+                    self.savedPeers[i].name = lan.name
+                } else {
+                    self.savedPeers[i].connected = false
+                    self.savedPeers[i].onlineInLan = false
+                }
             }
         }
     }
@@ -235,7 +260,7 @@ final class TransferManager: ObservableObject {
                 self.discoveryLock.lock()
                 self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
                 self.discoveryLock.unlock()
-                self.publishDiscoveredIfNeeded()
+                self.refreshDeviceListsUI()
             }
         }
     }
@@ -279,7 +304,7 @@ final class TransferManager: ObservableObject {
                 }
                 self.discoveryLock.unlock()
                 if expiredAny {
-                    self.publishDiscoveredIfNeeded()
+                    self.refreshDeviceListsUI()
                 }
 
                 self.sessionsLock.lock()
@@ -372,15 +397,15 @@ final class TransferManager: ObservableObject {
             }
 
             if isAutoReconnect {
-                self.log("正在自动重连上次设备 \(cleanIp):\(String(port)) ...")
+                self.log("正在自动重连上次设备 \(cleanIp) ...")
             } else {
-                self.log("正在连接 \(cleanIp):\(String(port)) ...")
+                self.log("正在连接 \(cleanIp) ...")
             }
 
             let fd = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
             guard fd >= 0 else {
-                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp):\(String(port))")
-                self.syncPeerListUI()
+                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp)")
+                self.refreshDeviceListsUI()
                 return
             }
             self.handleSocket(fd: fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode)
@@ -398,8 +423,7 @@ final class TransferManager: ObservableObject {
             Darwin.close(s.fd)
             log("设备 \(s.info.name) 已断开（\(reason)）")
         }
-        syncPeerListUI()
-        publishDiscoveredIfNeeded()
+        refreshDeviceListsUI()
     }
 
     /// 用户主动点击「断开」：断开连接并清除自动重连记录
@@ -416,8 +440,7 @@ final class TransferManager: ObservableObject {
             Darwin.close(s.fd)
             log("已手动断开设备：\(s.info.name)")
         }
-        syncPeerListUI()
-        publishDiscoveredIfNeeded()
+        refreshDeviceListsUI()
     }
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
@@ -533,7 +556,7 @@ final class TransferManager: ObservableObject {
             let pNm = String(data: ack.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
             let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1])
 
-            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: expectedCode, connected: true)
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: expectedCode, connected: true, onlineInLan: true)
         } else {
             guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
                 Darwin.close(fd); return
@@ -564,7 +587,7 @@ final class TransferManager: ObservableObject {
                 log("拒绝来自 \(remoteIp) 的未授权连接")
                 return
             }
-            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: saved?.pairCode ?? "", connected: true)
+            session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: saved?.pairCode ?? "", connected: true, onlineInLan: true)
         }
 
         // 记录最近成功连接的设备 ID，用于后台切回前台时自动重连
@@ -578,8 +601,7 @@ final class TransferManager: ObservableObject {
         sessions[session.info.deviceId] = session
         sessionsLock.unlock()
 
-        upsertSavedPeer(session.info)
-        publishDiscoveredIfNeeded()
+        upsertSavedPeerTop(session.info)
         log("已连接设备：\(session.info.name) (\(remoteIp))")
 
         while running && session.alive {
@@ -658,8 +680,7 @@ final class TransferManager: ObservableObject {
         if wasActive {
             log("设备已断开：\(session.info.name)")
         }
-        syncPeerListUI()
-        publishDiscoveredIfNeeded()
+        refreshDeviceListsUI()
     }
 
     private func uniqueSaveUrl(baseName: String) -> URL {
@@ -805,6 +826,7 @@ final class TransferManager: ObservableObject {
             // 冷启动时所有设备初始连接状态必须强制置为 false
             for i in list.indices {
                 list[i].connected = false
+                list[i].onlineInLan = false
             }
             savedPeers = list
         }
@@ -813,27 +835,25 @@ final class TransferManager: ObservableObject {
     private func persistSavedPeers(_ list: [PeerInfo]) {
         // 写入磁盘时始终把 connected 存为 false，避免下次冷启动读出假连接状态
         let sanitized = list.map {
-            PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false)
+            PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false, onlineInLan: false)
         }
         if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: savedPeersKey)
         }
     }
 
-    private func upsertSavedPeer(_ peer: PeerInfo) {
-        sessionsLock.lock()
-        let activeIds = Set(sessions.filter { $0.value.alive }.keys)
-        sessionsLock.unlock()
-
+    private func upsertSavedPeerTop(_ peer: PeerInfo) {
         DispatchQueue.main.async {
-            self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
             var updated = peer
-            updated.connected = activeIds.contains(peer.deviceId)
-            self.savedPeers.append(updated)
-            for i in self.savedPeers.indices {
-                self.savedPeers[i].connected = activeIds.contains(self.savedPeers[i].deviceId)
+            if let existing = self.savedPeers.first(where: { $0.deviceId == peer.deviceId }),
+               updated.pairCode.isEmpty && !existing.pairCode.isEmpty {
+                updated.pairCode = existing.pairCode
             }
+            self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
+            // 最近连接的设备插入首位
+            self.savedPeers.insert(updated, at: 0)
             self.persistSavedPeers(self.savedPeers)
+            self.refreshDeviceListsUI()
         }
     }
 
@@ -842,17 +862,7 @@ final class TransferManager: ObservableObject {
         DispatchQueue.main.async {
             self.savedPeers.removeAll { $0.deviceId == deviceId }
             self.persistSavedPeers(self.savedPeers)
-        }
-    }
-
-    private func syncPeerListUI() {
-        sessionsLock.lock()
-        let activeIds = Set(sessions.filter { $0.value.alive }.keys)
-        sessionsLock.unlock()
-        DispatchQueue.main.async {
-            for i in self.savedPeers.indices {
-                self.savedPeers[i].connected = activeIds.contains(self.savedPeers[i].deviceId)
-            }
+            self.refreshDeviceListsUI()
         }
     }
 

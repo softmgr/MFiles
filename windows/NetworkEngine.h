@@ -5,6 +5,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -32,6 +33,11 @@ struct PeerSession {
     uint64_t     recvStartTick = 0;
 };
 
+struct PeerDisplayItem {
+    PeerInfo info;
+    bool     onlineInLan = false; // 未连接但在局域网广播中在线
+};
+
 class NetworkEngine {
 public:
     using NotifyCallback = std::function<void()>;
@@ -47,11 +53,14 @@ public:
     void ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode);
     void DisconnectPeer(const std::string& deviceId);
 
-    std::vector<PeerInfo> GetAllPeersMerged() const;
+    std::vector<PeerDisplayItem> GetAllPeersMerged() const;
     std::vector<PeerInfo> GetConnectedPeers() const;
     std::vector<DiscoveredDevice> GetDiscoveredDevices() const;
     std::vector<std::string> GetLocalIPv4s() const;
     LocalIdentity GetIdentity() const { return identity_; }
+
+    void AppendLog(const std::wstring& msg);
+    std::wstring GetLogsText() const;
 
     void SendClipboardToTargets(const std::string& text, const std::vector<std::string>& targetDeviceIds);
     void SendFilesToTargets(const std::vector<std::wstring>& filePaths, const std::vector<std::string>& targetDeviceIds);
@@ -61,6 +70,7 @@ public:
     NotifyCallback    onPeersChanged;
     NotifyCallback    onDiscoveryChanged;
     NotifyCallback    onProgressChanged;
+    NotifyCallback    onLogsChanged;
     ClipboardCallback onClipboardReceived;
     AlertCallback     onAlert;
 
@@ -71,6 +81,7 @@ private:
     void DiscoverySendLoop();
     void HeartbeatLoop();
     void HandleClientSocket(SOCKET s, std::string remoteIp, bool isOutbound, std::string expectedPairCode);
+    std::vector<uint32_t> GetAllBroadcastAddrs() const;
 
     bool SendEncryptedFrame(PeerSession& session, const std::vector<uint8_t>& plain);
     bool RecvEncryptedFrame(SOCKET s, std::vector<uint8_t>& outPlain);
@@ -88,6 +99,9 @@ private:
 
     mutable std::mutex discoveryMutex_;
     std::map<std::string, DiscoveredDevice> discovered_;
+
+    mutable std::mutex logMutex_;
+    std::deque<std::wstring> logs_;
 
     mutable std::mutex progressMutex_;
     ProgressSnapshot progress_;

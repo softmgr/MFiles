@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <cmath>
 #include "Constants.h"
 #include "Crypto.h"
 #include "Config.h"
@@ -27,6 +28,7 @@ namespace {
     constexpr UINT WM_UPDATE_PROGRESS   = WM_APP + 4;
     constexpr UINT WM_RECV_CLIPBOARD    = WM_APP + 5;
     constexpr UINT WM_SHOW_ALERT        = WM_APP + 6;
+    constexpr UINT WM_UPDATE_LOGS       = WM_APP + 7;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -46,8 +48,10 @@ namespace {
     HICON g_hGrayIcon   = nullptr;
     NOTIFYICONDATAW g_nid{};
 
-    // 剪贴板真实变更比对（彻底消除启动、连接、后台程序触碰剪贴板时的误发送）
-    std::string g_lastKnownClipText;
+    // 剪贴板序列号 + 归一化内容比对 + 写入冷却期，彻底杜绝自动误弹出发送窗口
+    std::string g_lastKnownClipNorm;
+    DWORD       g_lastClipSeq = 0;
+    uint64_t    g_ignoreClipUntilTick = 0;
 
     // 多设备发送确认上下文
     enum class PendingActionType { None, SendFiles, SendClipboard };
@@ -57,6 +61,50 @@ namespace {
         std::string clipboardText;
         std::vector<PeerInfo> candidates;
     } g_pendingSend;
+
+    // ==================== DPI 缩放辅助函数 ====================
+    UINT GetWindowDpiSafe(HWND hwnd) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        static auto pGetDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        if (pGetDpiForWindow && hwnd) {
+            UINT d = pGetDpiForWindow(hwnd);
+            if (d >= 96) return d;
+        }
+        HDC hdc = GetDC(nullptr);
+        UINT dpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX));
+        ReleaseDC(nullptr, hdc);
+        return (dpi >= 96) ? dpi : 96;
+    }
+
+    int DpiScale(int px, UINT dpi) {
+        return MulDiv(px, static_cast<int>(dpi), 96);
+    }
+
+    RECT CalcWindowRectForClient(int clientW, int clientH, DWORD style, DWORD exStyle, UINT dpi) {
+        RECT rc{ 0, 0, DpiScale(clientW, dpi), DpiScale(clientH, dpi) };
+        using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        static auto pAdjustForDpi = reinterpret_cast<AdjustWindowRectExForDpiFn>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+        if (pAdjustForDpi) {
+            pAdjustForDpi(&rc, style, FALSE, exStyle, dpi);
+        } else {
+            AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+        }
+        return rc;
+    }
+
+    HFONT CreateDpiFont(UINT dpi) {
+        return CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    }
+
+    void ApplyFontToChildren(HWND hParent, HFONT hFont) {
+        EnumChildWindows(hParent, [](HWND hChild, LPARAM lParam) -> BOOL {
+            SendMessageW(hChild, WM_SETFONT, lParam, TRUE);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(hFont));
+    }
 
     std::wstring Utf8ToWide(const std::string& s) {
         if (s.empty()) return {};
@@ -74,17 +122,14 @@ namespace {
         return out;
     }
 
-    HFONT GetUIFont() {
-        static HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        return hFont;
-    }
-
-    void ApplyFontRecursive(HWND hParent) {
-        EnumChildWindows(hParent, [](HWND hChild, LPARAM lParam) -> BOOL {
-            SendMessageW(hChild, WM_SETFONT, lParam, TRUE);
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(GetUIFont()));
+    std::string NormalizeClipText(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+            if (s[i] != '\0') out.push_back(s[i]);
+        }
+        return out;
     }
 
     // 生成去色灰度托盘图标（未连接设备时使用）
@@ -156,24 +201,32 @@ namespace {
         UpdateTrayAppearance();
     }
 
-    std::string GetClipboardUtf8Text(HWND hOwner) {
-        if (!OpenClipboard(hOwner)) return {};
-        std::string res;
+    bool TryOpenClipboardRetry(HWND hOwner) {
+        for (int i = 0; i < 4; ++i) {
+            if (OpenClipboard(hOwner)) return true;
+            Sleep(10);
+        }
+        return false;
+    }
+
+    bool GetClipboardUtf8Text(HWND hOwner, std::string& outText) {
+        if (!TryOpenClipboardRetry(hOwner)) return false;
+        outText.clear();
         HANDLE hData = GetClipboardData(CF_UNICODETEXT);
         if (hData) {
             auto* pText = static_cast<const wchar_t*>(GlobalLock(hData));
             if (pText) {
-                res = WideToUtf8(pText);
+                outText = WideToUtf8(pText);
                 GlobalUnlock(hData);
             }
         }
         CloseClipboard();
-        return res;
+        return true;
     }
 
     void SetClipboardUtf8Text(HWND hOwner, const std::string& utf8) {
         std::wstring w = Utf8ToWide(utf8);
-        if (!OpenClipboard(hOwner)) return;
+        if (!TryOpenClipboardRetry(hOwner)) return;
         EmptyClipboard();
         size_t bytes = (w.size() + 1) * sizeof(wchar_t);
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -194,15 +247,22 @@ namespace {
     constexpr int IDC_TARGET_LIST   = 301;
     constexpr int IDC_TARGET_OK     = 302;
     constexpr int IDC_TARGET_CANCEL = 303;
+    HFONT g_hTargetFont = nullptr;
 
     LRESULT CALLBACK TargetSelectProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            if (g_hTargetFont) DeleteObject(g_hTargetFont);
+            g_hTargetFont = CreateDpiFont(dpi);
+
             CreateWindowExW(0, L"STATIC", L"当前连接了多台设备，请选择要发送的目标设备（可多选）：",
-                WS_CHILD | WS_VISIBLE, 14, 12, 340, 22, hwnd, nullptr, g_hInst, nullptr);
+                WS_CHILD | WS_VISIBLE, DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(350, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             HWND hList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_MULTIPLESEL | LBS_NOINTEGRALHEIGHT,
-                14, 40, 340, 140, hwnd, reinterpret_cast<HMENU>(IDC_TARGET_LIST), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(40, dpi), DpiScale(350, dpi), DpiScale(140, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_TARGET_LIST), g_hInst, nullptr);
             for (size_t i = 0; i < g_pendingSend.candidates.size(); ++i) {
                 const auto& p = g_pendingSend.candidates[i];
                 std::wstring item = Utf8ToWide(p.name + " (" + p.ip + ")");
@@ -210,10 +270,12 @@ namespace {
                 SendMessageW(hList, LB_SETSEL, TRUE, static_cast<LPARAM>(i)); // 默认全选
             }
             CreateWindowExW(0, L"BUTTON", L"确认发送", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                164, 192, 90, 28, hwnd, reinterpret_cast<HMENU>(IDC_TARGET_OK), g_hInst, nullptr);
+                DpiScale(174, dpi), DpiScale(192, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_TARGET_OK), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
-                264, 192, 90, 28, hwnd, reinterpret_cast<HMENU>(IDC_TARGET_CANCEL), g_hInst, nullptr);
-            ApplyFontRecursive(hwnd);
+                DpiScale(274, dpi), DpiScale(192, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_TARGET_CANCEL), g_hInst, nullptr);
+            ApplyFontToChildren(hwnd, g_hTargetFont);
             return 0;
         }
         case WM_COMMAND: {
@@ -252,13 +314,17 @@ namespace {
     }
 
     void OpenTargetSelectionDialog() {
-        RECT rc{};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-        int w = 384, h = 268;
-        int x = (rc.left + rc.right - w) / 2;
-        int y = (rc.top + rc.bottom - h) / 2;
-        HWND hDlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"MFilesTargetSelectClass", L"选择接收设备",
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, g_hMainWnd, nullptr, g_hInst, nullptr);
+        UINT dpi = GetWindowDpiSafe(g_hMainWnd);
+        DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+        RECT wrc = CalcWindowRectForClient(378, 234, style, exStyle, dpi);
+        int w = wrc.right - wrc.left;
+        int h = wrc.bottom - wrc.top;
+        RECT wa{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        HWND hDlg = CreateWindowExW(exStyle, L"MFilesTargetSelectClass", L"选择接收设备",
+            style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
+            g_hMainWnd, nullptr, g_hInst, nullptr);
         SetForegroundWindow(hDlg);
     }
 
@@ -279,10 +345,15 @@ namespace {
         OpenTargetSelectionDialog();
     }
 
-    void DispatchClipboardWithTargetCheck(const std::string& text) {
+    void DispatchClipboardWithTargetCheck(const std::string& text, bool showNoPeerAlert) {
         if (text.empty()) return;
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
-        if (peers.empty()) return;
+        if (peers.empty()) {
+            if (showNoPeerAlert) {
+                MessageBoxW(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+            }
+            return;
+        }
         if (peers.size() == 1) {
             NetworkEngine::Instance().SendClipboardToTargets(text, { peers[0].deviceId });
             return;
@@ -293,11 +364,12 @@ namespace {
         OpenTargetSelectionDialog();
     }
 
-    // ==================== 2. 传送进度条窗口（支持中止） ====================
+    // ==================== 2. 传送进度条窗口（支持中止 + DPI 缩放） ====================
     constexpr int IDC_PROG_LABEL = 401;
     constexpr int IDC_PROG_BAR   = 402;
     constexpr int IDC_PROG_STAT  = 403;
     constexpr int IDC_PROG_ABORT = 404;
+    HFONT g_hProgFont = nullptr;
 
     void RefreshProgressUI() {
         auto snap = NetworkEngine::Instance().GetProgress();
@@ -309,12 +381,17 @@ namespace {
             return;
         }
         if (!g_hProgressWnd || !IsWindow(g_hProgressWnd)) {
-            RECT rc{};
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-            int w = 420, h = 175;
-            g_hProgressWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesProgressClass", L"MFiles 文件传输",
-                WS_POPUP | WS_CAPTION | WS_VISIBLE,
-                rc.right - w - 20, rc.bottom - h - 20, w, h, g_hMainWnd, nullptr, g_hInst, nullptr);
+            UINT dpi = GetWindowDpiSafe(g_hMainWnd);
+            DWORD style = WS_POPUP | WS_CAPTION | WS_VISIBLE;
+            DWORD exStyle = WS_EX_TOPMOST;
+            RECT wrc = CalcWindowRectForClient(410, 138, style, exStyle, dpi);
+            int w = wrc.right - wrc.left;
+            int h = wrc.bottom - wrc.top;
+            RECT wa{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            g_hProgressWnd = CreateWindowExW(exStyle, L"MFilesProgressClass", L"MFiles 文件传输",
+                style, wa.right - w - DpiScale(20, dpi), wa.bottom - h - DpiScale(20, dpi), w, h,
+                g_hMainWnd, nullptr, g_hInst, nullptr);
         }
         std::wstring title = (snap.isSending ? L"正在发送至 " : L"正在接收自 ") +
             Utf8ToWide(snap.peerName) + L"：" + Utf8ToWide(snap.currentFile);
@@ -335,16 +412,24 @@ namespace {
     LRESULT CALLBACK ProgressWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            if (g_hProgFont) DeleteObject(g_hProgFont);
+            g_hProgFont = CreateDpiFont(dpi);
+
             CreateWindowExW(0, L"STATIC", L"准备传输...", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS,
-                14, 12, 380, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROG_LABEL), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(382, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PROG_LABEL), g_hInst, nullptr);
             HWND hBar = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                14, 42, 380, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROG_BAR), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(42, dpi), DpiScale(382, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PROG_BAR), g_hInst, nullptr);
             SendMessageW(hBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             CreateWindowExW(0, L"STATIC", L"进度：0%", WS_CHILD | WS_VISIBLE,
-                14, 72, 270, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROG_STAT), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(74, dpi), DpiScale(276, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PROG_STAT), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"中止传送", WS_CHILD | WS_VISIBLE,
-                304, 98, 90, 28, hwnd, reinterpret_cast<HMENU>(IDC_PROG_ABORT), g_hInst, nullptr);
-            ApplyFontRecursive(hwnd);
+                DpiScale(306, dpi), DpiScale(96, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PROG_ABORT), g_hInst, nullptr);
+            ApplyFontToChildren(hwnd, g_hProgFont);
             return 0;
         }
         case WM_COMMAND:
@@ -358,24 +443,33 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 3. 连接与设备管理窗口 ====================
+    // ==================== 3. 连接与设备管理窗口（移除端口框 + 最近连接置顶 + 倒序日志框） ====================
     constexpr int IDC_DISC_LIST   = 501;
     constexpr int IDC_EDIT_IP     = 502;
-    constexpr int IDC_EDIT_PORT   = 503;
     constexpr int IDC_EDIT_CODE   = 504;
     constexpr int IDC_BTN_CONNECT = 505;
     constexpr int IDC_PEER_LIST   = 506;
     constexpr int IDC_BTN_RECONN  = 507;
     constexpr int IDC_BTN_DISCONN = 508;
     constexpr int IDC_BTN_DELPEER = 509;
+    constexpr int IDC_LOG_EDIT    = 510;
+    HFONT g_hConnFont = nullptr;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
-    std::vector<PeerInfo>         g_uiMergedPeers;
+    std::vector<PeerDisplayItem>  g_uiMergedPeers;
+
+    void RefreshConnectLogs() {
+        if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) return;
+        HWND hLog = GetDlgItem(g_hConnectWnd, IDC_LOG_EDIT);
+        if (hLog) {
+            SetWindowTextW(hLog, NetworkEngine::Instance().GetLogsText().c_str());
+        }
+    }
 
     void RefreshConnectWindowLists() {
         if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) return;
 
-        // 1. 刷新局域网扫描列表并保留用户当前选中项
+        // 1. 局域网未配对设备列表
         HWND hDisc = GetDlgItem(g_hConnectWnd, IDC_DISC_LIST);
         std::string prevDiscId;
         int prevDiscSel = static_cast<int>(SendMessageW(hDisc, LB_GETCURSEL, 0, 0));
@@ -389,7 +483,7 @@ namespace {
         int newDiscSel = -1;
         for (size_t i = 0; i < g_uiDiscovered.size(); ++i) {
             const auto& d = g_uiDiscovered[i];
-            std::wstring item = Utf8ToWide(d.name + "  [" + d.ip + ":" + std::to_string(d.port) + "]");
+            std::wstring item = Utf8ToWide(d.name + "  [" + d.ip + "]");
             SendMessageW(hDisc, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
             if (!prevDiscId.empty() && d.deviceId == prevDiscId) {
                 newDiscSel = static_cast<int>(i);
@@ -399,12 +493,12 @@ namespace {
         SendMessageW(hDisc, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(hDisc, nullptr, TRUE);
 
-        // 2. 刷新已配对/在线设备列表并保留用户当前选中项
+        // 2. 已配对 / 在线设备列表（支持 [已连接] / [在线] / [离线]，最近连接排在首位）
         HWND hPeers = GetDlgItem(g_hConnectWnd, IDC_PEER_LIST);
         std::string prevPeerId;
         int prevPeerSel = static_cast<int>(SendMessageW(hPeers, LB_GETCURSEL, 0, 0));
         if (prevPeerSel >= 0 && prevPeerSel < static_cast<int>(g_uiMergedPeers.size())) {
-            prevPeerId = g_uiMergedPeers[prevPeerSel].deviceId;
+            prevPeerId = g_uiMergedPeers[prevPeerSel].info.deviceId;
         }
 
         SendMessageW(hPeers, WM_SETREDRAW, FALSE, 0);
@@ -412,11 +506,11 @@ namespace {
         g_uiMergedPeers = NetworkEngine::Instance().GetAllPeersMerged();
         int newPeerSel = -1;
         for (size_t i = 0; i < g_uiMergedPeers.size(); ++i) {
-            const auto& p = g_uiMergedPeers[i];
-            std::string status = p.connected ? "[已连接] " : "[未连接] ";
-            std::wstring item = Utf8ToWide(status + p.name + "  (" + p.ip + ":" + std::to_string(p.port) + ")");
+            const auto& itemData = g_uiMergedPeers[i];
+            std::string status = itemData.info.connected ? "[已连接] " : (itemData.onlineInLan ? "[在线] " : "[离线] ");
+            std::wstring item = Utf8ToWide(status + itemData.info.name + "  (" + itemData.info.ip + ")");
             SendMessageW(hPeers, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
-            if (!prevPeerId.empty() && p.deviceId == prevPeerId) {
+            if (!prevPeerId.empty() && itemData.info.deviceId == prevPeerId) {
                 newPeerSel = static_cast<int>(i);
             }
         }
@@ -428,6 +522,10 @@ namespace {
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            if (g_hConnFont) DeleteObject(g_hConnFont);
+            g_hConnFont = CreateDpiFont(dpi);
+
             auto id = NetworkEngine::Instance().GetIdentity();
             auto ips = NetworkEngine::Instance().GetLocalIPv4s();
             std::string ipJoined;
@@ -440,47 +538,65 @@ namespace {
                 L"    监听端口：" + std::to_wstring(AppConfig::Instance().GetListenPort()) +
                 L"    本机固定配对码：【 " + Utf8ToWide(id.pairCode) + L" 】";
             CreateWindowExW(0, L"STATIC", infoLine.c_str(), WS_CHILD | WS_VISIBLE,
-                14, 12, 520, 22, hwnd, nullptr, g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(530, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
 
-            CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未连接设备（双击自动填入下方）：", WS_CHILD | WS_VISIBLE,
-                14, 42, 450, 20, hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未配对设备（双击自动填入下方）：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(42, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                14, 66, 520, 95, hwnd, reinterpret_cast<HMENU>(IDC_DISC_LIST), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(66, dpi), DpiScale(530, dpi), DpiScale(84, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_DISC_LIST), g_hInst, nullptr);
 
-            // 加宽“IP 地址：”标签至 72px，略微收窄 IP 输入框至 118px
-            CreateWindowExW(0, L"STATIC", L"IP 地址：", WS_CHILD | WS_VISIBLE, 14, 174, 72, 22, hwnd, nullptr, g_hInst, nullptr);
+            // 移除端口框，加宽 IP 地址输入框
+            CreateWindowExW(0, L"STATIC", L"IP 地址：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(164, dpi), DpiScale(72, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                88, 171, 118, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), g_hInst, nullptr);
+                DpiScale(88, dpi), DpiScale(161, dpi), DpiScale(195, dpi), DpiScale(25, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), g_hInst, nullptr);
 
-            CreateWindowExW(0, L"STATIC", L"端口：", WS_CHILD | WS_VISIBLE, 214, 174, 46, 22, hwnd, nullptr, g_hInst, nullptr);
-            wchar_t portStr[16] = { 0 };
-            wsprintfW(portStr, L"%u", MFilesConst::DEFAULT_PORT);
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", portStr, WS_CHILD | WS_VISIBLE | ES_NUMBER,
-                262, 171, 56, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PORT), g_hInst, nullptr);
-
-            CreateWindowExW(0, L"STATIC", L"配对码：", WS_CHILD | WS_VISIBLE, 326, 174, 60, 22, hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"6位配对码：", WS_CHILD | WS_VISIBLE,
+                DpiScale(294, dpi), DpiScale(164, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_NUMBER,
-                388, 171, 74, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CODE), g_hInst, nullptr);
+                DpiScale(378, dpi), DpiScale(161, dpi), DpiScale(82, dpi), DpiScale(25, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CODE), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"配对连接", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                468, 170, 66, 26, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), g_hInst, nullptr);
+                DpiScale(468, dpi), DpiScale(160, dpi), DpiScale(76, dpi), DpiScale(27, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), g_hInst, nullptr);
 
-            CreateWindowExW(0, L"STATIC", L"已配对 / 当前在线设备（一次配对永久直连，支持手动断开）：", WS_CHILD | WS_VISIBLE,
-                14, 210, 450, 20, hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"已配对 / 在线设备（最近连接排在首位，支持手动断开）：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(198, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                14, 234, 520, 115, hwnd, reinterpret_cast<HMENU>(IDC_PEER_LIST), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(222, dpi), DpiScale(530, dpi), DpiScale(105, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PEER_LIST), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"连接选中设备", WS_CHILD | WS_VISIBLE,
-                14, 358, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_RECONN), g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_RECONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"断开选中连接", WS_CHILD | WS_VISIBLE,
-                134, 358, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_DISCONN), g_hInst, nullptr);
+                DpiScale(140, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_DISCONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"删除配对记录", WS_CHILD | WS_VISIBLE,
-                254, 358, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
+                DpiScale(266, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
 
-            ApplyFontRecursive(hwnd);
+            CreateWindowExW(0, L"STATIC", L"运行与收发日志（最新消息在首行）：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(376, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                DpiScale(14, dpi), DpiScale(400, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_LOG_EDIT), g_hInst, nullptr);
+
+            ApplyFontToChildren(hwnd, g_hConnFont);
             RefreshConnectWindowLists();
+            RefreshConnectLogs();
             return 0;
         }
         case WM_COMMAND: {
@@ -491,7 +607,6 @@ namespace {
                 if (sel >= 0 && sel < static_cast<int>(g_uiDiscovered.size())) {
                     const auto& d = g_uiDiscovered[sel];
                     SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_IP), Utf8ToWide(d.ip).c_str());
-                    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_PORT), std::to_wstring(d.port).c_str());
                     PeerInfo saved;
                     if (AppConfig::Instance().FindSavedPeer(d.deviceId, saved) && !saved.pairCode.empty()) {
                         SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_CODE), Utf8ToWide(saved.pairCode).c_str());
@@ -499,37 +614,36 @@ namespace {
                     SetFocus(GetDlgItem(hwnd, IDC_EDIT_CODE));
                 }
             } else if (id == IDC_BTN_CONNECT) {
-                wchar_t ipW[64] = { 0 }, portW[16] = { 0 }, codeW[16] = { 0 };
+                wchar_t ipW[64] = { 0 }, codeW[16] = { 0 };
                 GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_IP), ipW, 64);
-                GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_PORT), portW, 16);
                 GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_CODE), codeW, 16);
                 std::string ip = WideToUtf8(ipW);
-                uint16_t port = static_cast<uint16_t>(_wtoi(portW));
                 std::string pairCode = WideToUtf8(codeW);
-                if (ip.empty() || port == 0 || pairCode.empty()) {
-                    MessageBoxW(hwnd, L"请填写目标设备的 IP 地址、端口以及 6 位配对码。", L"MFiles", MB_ICONINFORMATION);
+                if (ip.empty() || pairCode.empty()) {
+                    MessageBoxW(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
-                NetworkEngine::Instance().ConnectToPeer(ip, port, pairCode);
+                NetworkEngine::Instance().ConnectToPeer(ip, MFilesConst::DEFAULT_PORT, pairCode);
             } else if (id == IDC_BTN_RECONN) {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
-                    const auto& p = g_uiMergedPeers[sel];
+                    const auto& p = g_uiMergedPeers[sel].info;
                     if (p.connected) {
                         MessageBoxW(hwnd, L"该设备当前已处于连接状态。", L"MFiles", MB_ICONINFORMATION);
                     } else {
-                        NetworkEngine::Instance().ConnectToPeer(p.ip, p.port, p.pairCode);
+                        uint16_t targetPort = (p.port > 0) ? p.port : MFilesConst::DEFAULT_PORT;
+                        NetworkEngine::Instance().ConnectToPeer(p.ip, targetPort, p.pairCode);
                     }
                 }
             } else if (id == IDC_BTN_DISCONN) {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
-                    NetworkEngine::Instance().DisconnectPeer(g_uiMergedPeers[sel].deviceId);
+                    NetworkEngine::Instance().DisconnectPeer(g_uiMergedPeers[sel].info.deviceId);
                 }
             } else if (id == IDC_BTN_DELPEER) {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
-                    const auto& p = g_uiMergedPeers[sel];
+                    const auto& p = g_uiMergedPeers[sel].info;
                     NetworkEngine::Instance().DisconnectPeer(p.deviceId);
                     AppConfig::Instance().RemoveSavedPeer(p.deviceId);
                     RefreshConnectWindowLists();
@@ -545,30 +659,45 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 4. 极简设置窗口（仅保存目录 + 端口） ====================
+    // ==================== 4. 极简设置窗口（修复 DPI 高度避免底部按钮裁切） ====================
     constexpr int IDC_SET_DIR    = 601;
     constexpr int IDC_SET_BROWSE = 602;
     constexpr int IDC_SET_PORT   = 603;
     constexpr int IDC_SET_SAVE   = 604;
+    HFONT g_hSetFont = nullptr;
 
     LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
-            CreateWindowExW(0, L"STATIC", L"文件保存目录：", WS_CHILD | WS_VISIBLE, 14, 16, 100, 22, hwnd, nullptr, g_hInst, nullptr);
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", AppConfig::Instance().GetSaveDir().c_str(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 114, 13, 250, 24, hwnd, reinterpret_cast<HMENU>(IDC_SET_DIR), g_hInst, nullptr);
-            CreateWindowExW(0, L"BUTTON", L"浏览...", WS_CHILD | WS_VISIBLE,
-                372, 12, 68, 26, hwnd, reinterpret_cast<HMENU>(IDC_SET_BROWSE), g_hInst, nullptr);
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            if (g_hSetFont) DeleteObject(g_hSetFont);
+            g_hSetFont = CreateDpiFont(dpi);
 
-            CreateWindowExW(0, L"STATIC", L"监听端口号：", WS_CHILD | WS_VISIBLE, 14, 52, 100, 22, hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"文件保存目录：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(18, dpi), DpiScale(102, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", AppConfig::Instance().GetSaveDir().c_str(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                DpiScale(118, dpi), DpiScale(15, dpi), DpiScale(252, dpi), DpiScale(25, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_SET_DIR), g_hInst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"浏览...", WS_CHILD | WS_VISIBLE,
+                DpiScale(378, dpi), DpiScale(14, dpi), DpiScale(72, dpi), DpiScale(27, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_SET_BROWSE), g_hInst, nullptr);
+
+            CreateWindowExW(0, L"STATIC", L"监听端口号：", WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(56, dpi), DpiScale(102, dpi), DpiScale(22, dpi),
+                hwnd, nullptr, g_hInst, nullptr);
             wchar_t portBuf[16] = { 0 };
             wsprintfW(portBuf, L"%u", AppConfig::Instance().GetListenPort());
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", portBuf,
-                WS_CHILD | WS_VISIBLE | ES_NUMBER, 114, 49, 90, 24, hwnd, reinterpret_cast<HMENU>(IDC_SET_PORT), g_hInst, nullptr);
+                WS_CHILD | WS_VISIBLE | ES_NUMBER,
+                DpiScale(118, dpi), DpiScale(53, dpi), DpiScale(95, dpi), DpiScale(25, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_SET_PORT), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"保存设置", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                350, 88, 90, 28, hwnd, reinterpret_cast<HMENU>(IDC_SET_SAVE), g_hInst, nullptr);
-            ApplyFontRecursive(hwnd);
+                DpiScale(354, dpi), DpiScale(94, dpi), DpiScale(96, dpi), DpiScale(30, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_SET_SAVE), g_hInst, nullptr);
+            ApplyFontToChildren(hwnd, g_hSetFont);
             return 0;
         }
         case WM_COMMAND: {
@@ -680,19 +809,33 @@ namespace {
 
     LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
-        case WM_CREATE:
-            // 记录启动时的初始剪贴板内容，避免后续任何非内容变更事件触发误发送
-            g_lastKnownClipText = GetClipboardUtf8Text(hwnd);
+        case WM_CREATE: {
+            std::string initClip;
+            if (GetClipboardUtf8Text(hwnd, initClip)) {
+                g_lastKnownClipNorm = NormalizeClipText(initClip);
+            }
+            g_lastClipSeq = GetClipboardSequenceNumber();
             AddClipboardFormatListener(hwnd);
             return 0;
+        }
 
         case WM_CLIPBOARDUPDATE: {
-            std::string clip = GetClipboardUtf8Text(hwnd);
-            if (clip.empty() || clip == g_lastKnownClipText) {
+            DWORD seq = GetClipboardSequenceNumber();
+            if (seq == g_lastClipSeq) return 0;
+            g_lastClipSeq = seq;
+
+            std::string rawClip;
+            if (!GetClipboardUtf8Text(hwnd, rawClip) || rawClip.empty()) {
                 return 0;
             }
-            g_lastKnownClipText = clip;
-            DispatchClipboardWithTargetCheck(clip);
+            std::string norm = NormalizeClipText(rawClip);
+            // 抑制刚写入远端剪贴板后的级联修改，以及未发生真实文本变化的事件
+            if (GetTickCount64() < g_ignoreClipUntilTick || norm == g_lastKnownClipNorm) {
+                g_lastKnownClipNorm = norm;
+                return 0;
+            }
+            g_lastKnownClipNorm = norm;
+            DispatchClipboardWithTargetCheck(rawClip, false);
             return 0;
         }
 
@@ -706,12 +849,15 @@ namespace {
             UINT id = LOWORD(wParam);
             if (id == IDM_CONNECT) {
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
-                    RECT rc{};
-                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-                    int w = 564, h = 438;
+                    UINT dpi = GetWindowDpiSafe(hwnd);
+                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+                    RECT wrc = CalcWindowRectForClient(558, 530, style, 0, dpi);
+                    int w = wrc.right - wrc.left;
+                    int h = wrc.bottom - wrc.top;
+                    RECT wa{};
+                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
                     g_hConnectWnd = CreateWindowExW(0, L"MFilesConnectClass", L"MFiles - 连接与设备管理",
-                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                        (rc.left + rc.right - w) / 2, (rc.top + rc.bottom - h) / 2, w, h,
+                        style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                 } else {
                     SetForegroundWindow(g_hConnectWnd);
@@ -719,22 +865,30 @@ namespace {
             } else if (id == IDM_SEND_FILES) {
                 OpenMultiFileDialogAndSend(hwnd);
             } else if (id == IDM_SEND_CLIP) {
-                std::string clip = GetClipboardUtf8Text(hwnd);
-                if (clip.empty()) {
+                auto peers = NetworkEngine::Instance().GetConnectedPeers();
+                if (peers.empty()) {
+                    MessageBoxW(hwnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+                    return 0;
+                }
+                std::string clip;
+                if (!GetClipboardUtf8Text(hwnd, clip) || clip.empty()) {
                     MessageBoxW(hwnd, L"当前剪贴板中没有文本内容。", L"MFiles", MB_ICONINFORMATION);
                 } else {
-                    g_lastKnownClipText = clip;
-                    DispatchClipboardWithTargetCheck(clip);
+                    g_lastKnownClipNorm = NormalizeClipText(clip);
+                    DispatchClipboardWithTargetCheck(clip, true);
                 }
             } else if (id == IDM_OPEN_RECV_DIR) {
                 ShellExecuteW(nullptr, L"open", AppConfig::Instance().GetSaveDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (id == IDM_SETTINGS) {
-                RECT rc{};
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-                int w = 468, h = 165;
+                UINT dpi = GetWindowDpiSafe(hwnd);
+                DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+                RECT wrc = CalcWindowRectForClient(464, 140, style, 0, dpi);
+                int w = wrc.right - wrc.left;
+                int h = wrc.bottom - wrc.top;
+                RECT wa{};
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
                 CreateWindowExW(0, L"MFilesSettingsClass", L"MFiles 设置",
-                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                    (rc.left + rc.right - w) / 2, (rc.top + rc.bottom - h) / 2, w, h,
+                    style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                     hwnd, nullptr, g_hInst, nullptr);
             } else if (id == IDM_EXIT) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
@@ -760,6 +914,10 @@ namespace {
             RefreshConnectWindowLists();
             return 0;
 
+        case WM_UPDATE_LOGS:
+            RefreshConnectLogs();
+            return 0;
+
         case WM_UPDATE_PROGRESS:
             RefreshProgressUI();
             return 0;
@@ -767,9 +925,10 @@ namespace {
         case WM_RECV_CLIPBOARD: {
             auto* pText = reinterpret_cast<std::string*>(lParam);
             if (pText) {
-                // 先更新 g_lastKnownClipText，再写入剪贴板，彻底防止触发回环发送
-                g_lastKnownClipText = *pText;
+                g_ignoreClipUntilTick = GetTickCount64() + 1500;
+                g_lastKnownClipNorm = NormalizeClipText(*pText);
                 SetClipboardUtf8Text(hwnd, *pText);
+                g_lastClipSeq = GetClipboardSequenceNumber();
                 delete pText;
             }
             return 0;
@@ -844,6 +1003,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     net.onPeersChanged      = []() { PostMessageW(g_hMainWnd, WM_UPDATE_PEERS, 0, 0); };
     net.onDiscoveryChanged  = []() { PostMessageW(g_hMainWnd, WM_UPDATE_DISCOVERY, 0, 0); };
     net.onProgressChanged   = []() { PostMessageW(g_hMainWnd, WM_UPDATE_PROGRESS, 0, 0); };
+    net.onLogsChanged       = []() { PostMessageW(g_hMainWnd, WM_UPDATE_LOGS, 0, 0); };
     net.onClipboardReceived = [](const std::string& t) {
         PostMessageW(g_hMainWnd, WM_RECV_CLIPBOARD, 0, reinterpret_cast<LPARAM>(new std::string(t)));
     };

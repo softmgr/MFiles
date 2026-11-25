@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 #include <thread>
 #include <algorithm>
+#include <set>
 #include <cstdio>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -59,6 +60,29 @@ NetworkEngine& NetworkEngine::Instance() {
     return inst;
 }
 
+void NetworkEngine::AppendLog(const std::wstring& msg) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t ts[32] = { 0 };
+    swprintf_s(ts, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    {
+        std::lock_guard<std::mutex> lk(logMutex_);
+        logs_.push_front(std::wstring(ts) + msg);
+        while (logs_.size() > 200) logs_.pop_back();
+    }
+    if (onLogsChanged) onLogsChanged();
+}
+
+std::wstring NetworkEngine::GetLogsText() const {
+    std::lock_guard<std::mutex> lk(logMutex_);
+    std::wstring all;
+    for (size_t i = 0; i < logs_.size(); ++i) {
+        if (i > 0) all += L"\r\n";
+        all += logs_[i];
+    }
+    return all;
+}
+
 bool NetworkEngine::Start(uint16_t port) {
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -93,6 +117,8 @@ bool NetworkEngine::Start(uint16_t port) {
         uaddr.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
         bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
     }
+
+    AppendLog(L"服务已启动，监听端口：" + std::to_wstring(listenPort_) + L"，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
 
     std::thread(&NetworkEngine::AcceptLoop, this).detach();
     std::thread(&NetworkEngine::DiscoveryRecvLoop, this).detach();
@@ -141,6 +167,7 @@ bool NetworkEngine::RestartListener(uint16_t newPort) {
         listenSock_ = INVALID_SOCKET;
         return false;
     }
+    AppendLog(L"监听端口已变更为：" + std::to_wstring(listenPort_));
     std::thread(&NetworkEngine::AcceptLoop, this).detach();
     return true;
 }
@@ -159,6 +186,7 @@ void NetworkEngine::AcceptLoop() {
 
 void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode) {
     std::thread([this, ip, port, targetPairCode]() {
+        AppendLog(L"正在连接 " + Utf8ToWide(ip) + L":" + std::to_wstring(port) + L" ...");
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {
             if (onAlert) onAlert(L"创建网络套接字失败。");
@@ -169,11 +197,13 @@ void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const st
         addr.sin_port = htons(port);
         if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
             closesocket(s);
+            AppendLog(L"连接失败：IP 地址格式无效");
             if (onAlert) onAlert(L"IP 地址格式无效。");
             return;
         }
         if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
             closesocket(s);
+            AppendLog(L"无法连接到目标设备：" + Utf8ToWide(ip));
             if (onAlert) onAlert(L"无法连接到目标设备，请检查 IP、端口或防火墙设置。");
             return;
         }
@@ -196,8 +226,10 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
         target->alive = false;
         closesocket(target->sock);
         CloseSessionFile(*target, true);
+        AppendLog(L"已断开设备：" + Utf8ToWide(target->info.name));
     }
     if (onPeersChanged) onPeersChanged();
+    if (onDiscoveryChanged) onDiscoveryChanged();
 }
 
 bool NetworkEngine::SendEncryptedFrame(PeerSession& session, const std::vector<uint8_t>& plain) {
@@ -258,11 +290,13 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         std::vector<uint8_t> ack;
         if (!RecvEncryptedFrame(s, ack) || ack.size() < 6 || ack[0] != static_cast<uint8_t>(PacketCmd::AuthAck)) {
             closesocket(s);
+            AppendLog(L"握手失败：加密密钥不匹配");
             if (onAlert) onAlert(L"握手失败或加密密钥不匹配。");
             return;
         }
         if (ack[1] != 0) {
             closesocket(s);
+            AppendLog(L"配对失败：6位配对码错误");
             if (onAlert) onAlert(L"配对码校验失败，请核对对方设备的6位配对码。");
             return;
         }
@@ -312,6 +346,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
 
         if (!codeOk) {
             closesocket(s);
+            AppendLog(L"拒绝了来自 " + Utf8ToWide(remoteIp) + L" 的未授权连接（配对码错误）");
             return;
         }
         std::string storedCode = alreadyPaired ? saved.pairCode : "";
@@ -330,6 +365,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
         sessions_[session->info.deviceId] = session;
     }
+    AppendLog(L"已连接设备：" + Utf8ToWide(session->info.name + " (" + remoteIp + ")"));
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
 
@@ -348,6 +384,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 uint32_t textLen = ReadU32BE(&pkt[1]);
                 if (5 + textLen <= pkt.size()) {
                     std::string text(reinterpret_cast<char*>(&pkt[5]), textLen);
+                    AppendLog(L"收到来自 " + Utf8ToWide(session->info.name) + L" 的剪贴板（" + std::to_wstring(textLen) + L" 字节）");
                     if (onClipboardReceived) onClipboardReceived(text);
                 }
             }
@@ -409,11 +446,13 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 }
             }
         } else if (cmd == PacketCmd::TaskEnd) {
+            std::wstring savedPath = session->currentWritePath;
             CloseSessionFile(*session, false);
             {
                 std::lock_guard<std::mutex> plk(progressMutex_);
                 progress_.active = false;
             }
+            AppendLog(L"文件接收完成：" + savedPath);
             if (onProgressChanged) onProgressChanged();
         } else if (cmd == PacketCmd::TaskAbort) {
             CloseSessionFile(*session, true);
@@ -421,19 +460,25 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 std::lock_guard<std::mutex> plk(progressMutex_);
                 progress_.active = false;
             }
+            AppendLog(L"对方中止了文件传输");
             if (onProgressChanged) onProgressChanged();
         }
     }
 
     CloseSessionFile(*session, true);
+    bool wasActive = false;
     {
         std::lock_guard<std::mutex> lk(sessionsMutex_);
         auto it = sessions_.find(session->info.deviceId);
         if (it != sessions_.end() && it->second == session) {
             sessions_.erase(it);
+            wasActive = true;
         }
     }
     closesocket(s);
+    if (wasActive) {
+        AppendLog(L"设备连接已断开：" + Utf8ToWide(session->info.name));
+    }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
 }
@@ -509,8 +554,35 @@ void NetworkEngine::HeartbeatLoop() {
                 }
             }
         }
-        if (expiredAny && onDiscoveryChanged) onDiscoveryChanged();
+        if (expiredAny) {
+            if (onDiscoveryChanged) onDiscoveryChanged();
+            if (onPeersChanged) onPeersChanged();
+        }
     }
+}
+
+std::vector<uint32_t> NetworkEngine::GetAllBroadcastAddrs() const {
+    std::set<uint32_t> addrs;
+    addrs.insert(INADDR_BROADCAST);
+    ULONG outBufLen = 15000;
+    std::vector<uint8_t> buffer(outBufLen);
+    auto* pAddresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, pAddresses, &outBufLen) == NO_ERROR) {
+        for (auto* curr = pAddresses; curr; curr = curr->Next) {
+            if (curr->OperStatus != IfOperStatusUp || curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            for (auto* ua = curr->FirstUnicastAddress; ua; ua = ua->Next) {
+                auto* sa = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+                uint32_t ipHost = ntohl(sa->sin_addr.s_addr);
+                uint8_t prefix = ua->OnLinkPrefixLength;
+                if (prefix > 0 && prefix < 32) {
+                    uint32_t mask = 0xFFFFFFFFu << (32 - prefix);
+                    uint32_t bcastHost = ipHost | (~mask);
+                    addrs.insert(htonl(bcastHost));
+                }
+            }
+        }
+    }
+    return std::vector<uint32_t>(addrs.begin(), addrs.end());
 }
 
 void NetworkEngine::DiscoverySendLoop() {
@@ -523,14 +595,16 @@ void NetworkEngine::DiscoverySendLoop() {
             pkt.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
             pkt.insert(pkt.end(), identity_.deviceName.begin(), identity_.deviceName.end());
 
-            sockaddr_in bcast{};
-            bcast.sin_family = AF_INET;
-            bcast.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
-            bcast.sin_addr.s_addr = INADDR_BROADCAST;
-            sendto(udpSock_, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
-                reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+            for (uint32_t bcastNet : GetAllBroadcastAddrs()) {
+                sockaddr_in bcast{};
+                bcast.sin_family = AF_INET;
+                bcast.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
+                bcast.sin_addr.s_addr = bcastNet;
+                sendto(udpSock_, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                    reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+            }
         }
-        Sleep(2000);
+        Sleep(1500);
     }
 }
 
@@ -570,7 +644,10 @@ void NetworkEngine::DiscoveryRecvLoop() {
             }
             discovered_[devId] = { devId, devName, ipStr, port, GetTickCount64() };
         }
-        if (changed && onDiscoveryChanged) onDiscoveryChanged();
+        if (changed) {
+            if (onDiscoveryChanged) onDiscoveryChanged();
+            if (onPeersChanged) onPeersChanged();
+        }
     }
 }
 
@@ -583,45 +660,75 @@ std::vector<PeerInfo> NetworkEngine::GetConnectedPeers() const {
     return out;
 }
 
-std::vector<PeerInfo> NetworkEngine::GetAllPeersMerged() const {
-    std::map<std::string, PeerInfo> merged;
-    for (auto p : AppConfig::Instance().GetSavedPeers()) {
+std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
+    uint64_t now = GetTickCount64();
+    std::vector<PeerDisplayItem> out;
+    std::set<std::string> seenIds;
+
+    auto savedList = AppConfig::Instance().GetSavedPeers();
+    std::lock_guard<std::mutex> slk(sessionsMutex_);
+    std::lock_guard<std::mutex> dlk(discoveryMutex_);
+
+    // 按保存顺序（最近连接排在首位）遍历已配对设备，杜绝同设备出现两行
+    for (auto p : savedList) {
         p.deviceId = TrimStr(p.deviceId);
-        p.connected = false;
-        merged[p.deviceId] = p;
+        if (p.deviceId.empty() || seenIds.count(p.deviceId)) continue;
+        seenIds.insert(p.deviceId);
+
+        PeerDisplayItem item;
+        item.info = p;
+        auto sit = sessions_.find(p.deviceId);
+        if (sit != sessions_.end() && sit->second->alive) {
+            item.info.connected = true;
+            item.info.ip = sit->second->info.ip;
+            item.info.port = sit->second->info.port;
+            item.info.name = sit->second->info.name;
+        } else {
+            item.info.connected = false;
+            auto dit = discovered_.find(p.deviceId);
+            if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 12000)) {
+                item.onlineInLan = true;
+                item.info.ip = dit->second.ip;
+                item.info.port = dit->second.port;
+                item.info.name = dit->second.name;
+            }
+        }
+        out.push_back(std::move(item));
     }
-    std::lock_guard<std::mutex> lk(sessionsMutex_);
+
+    // 补充任何未在 savedList 中的活跃会话
     for (const auto& kv : sessions_) {
         if (!kv.second->alive) continue;
         std::string cid = TrimStr(kv.first);
-        auto it = merged.find(cid);
-        if (it != merged.end()) {
-            it->second.connected = true;
-            it->second.ip = kv.second->info.ip;
-            it->second.port = kv.second->info.port;
-            it->second.name = kv.second->info.name;
-        } else {
-            PeerInfo info = kv.second->info;
-            info.deviceId = cid;
-            info.connected = true;
-            merged[cid] = info;
-        }
+        if (seenIds.count(cid)) continue;
+        seenIds.insert(cid);
+        PeerDisplayItem item;
+        item.info = kv.second->info;
+        item.info.connected = true;
+        out.insert(out.begin(), std::move(item));
     }
-    std::vector<PeerInfo> out;
-    out.reserve(merged.size());
-    for (auto& kv : merged) out.push_back(std::move(kv.second));
     return out;
 }
 
 std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
     std::vector<DiscoveredDevice> out;
     uint64_t now = GetTickCount64();
-    std::lock_guard<std::mutex> slk(sessionsMutex_);
+    std::set<std::string> pairedOrConnectedIds;
+    for (const auto& p : AppConfig::Instance().GetSavedPeers()) {
+        pairedOrConnectedIds.insert(TrimStr(p.deviceId));
+    }
+    {
+        std::lock_guard<std::mutex> slk(sessionsMutex_);
+        for (const auto& kv : sessions_) {
+            if (kv.second->alive) pairedOrConnectedIds.insert(TrimStr(kv.first));
+        }
+    }
+
     std::lock_guard<std::mutex> dlk(discoveryMutex_);
     for (const auto& kv : discovered_) {
         if (now - kv.second.lastSeenTick < 12000) {
-            auto sit = sessions_.find(kv.first);
-            if (sit != sessions_.end() && sit->second->alive) continue; // 已连接设备不重复列入
+            // 已配对或已连接设备只显示在下方“已配对 / 在线设备”列表中，不再重复显示于此
+            if (pairedOrConnectedIds.count(TrimStr(kv.first))) continue;
             out.push_back(kv.second);
         }
     }
@@ -660,7 +767,9 @@ void NetworkEngine::SendClipboardToTargets(const std::string& text, const std::v
         for (const auto& id : targetDeviceIds) {
             auto it = sessions_.find(id);
             if (it != sessions_.end() && it->second->alive) {
-                SendEncryptedFrame(*it->second, pkt);
+                if (SendEncryptedFrame(*it->second, pkt)) {
+                    AppendLog(L"已发送剪贴板至 " + Utf8ToWide(it->second->info.name));
+                }
             }
         }
     }).detach();
@@ -696,6 +805,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         uint64_t taskId = GetTickCount64();
         activeTaskId_ = taskId;
         std::string targetLabel = (targets.size() == 1) ? targets[0]->info.name : (std::to_string(targets.size()) + " 台设备");
+        AppendLog(L"开始向 " + Utf8ToWide(targetLabel) + L" 发送 " + std::to_wstring(filePaths.size()) + L" 个文件");
 
         {
             std::lock_guard<std::mutex> plk(progressMutex_);
@@ -778,6 +888,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             std::lock_guard<std::mutex> plk(progressMutex_);
             progress_.active = false;
         }
+        AppendLog(abortRequested_ ? L"已中止文件发送" : L"文件发送完成");
         if (onProgressChanged) onProgressChanged();
     }).detach();
 }
