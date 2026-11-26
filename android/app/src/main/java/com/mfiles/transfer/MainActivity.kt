@@ -244,35 +244,33 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryTextColor)
             setPadding(0, 0, dp(6), 0)
         }
-        val iosSwitchView = object : View(this) {
-            private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-            private val trackRect = RectF()
-
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                setMeasuredDimension(dp(42), dp(24))
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                val w = width.toFloat()
-                val h = height.toFloat()
-                trackRect.set(0f, 0f, w, h)
-                trackPaint.color = if (keepScreenOn) 0xFF34C759.toInt()
-                                   else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-                canvas.drawRoundRect(trackRect, h / 2f, h / 2f, trackPaint)
-
-                val pad = dp(2).toFloat()
-                val radius = (h - pad * 2f) / 2f
-                val cx = if (keepScreenOn) (w - pad - radius) else (pad + radius)
-                val cy = h / 2f
-                canvas.drawCircle(cx, cy, radius, thumbPaint)
-            }
+        val switchTrackDrawable = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
         }
+        val switchThumbDrawable = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        val switchContainer = FrameLayout(this).apply {
+            background = switchTrackDrawable
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(24))
+        }
+        val switchThumb = View(this).apply {
+            background = switchThumbDrawable
+            layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
+        }
+        switchContainer.addView(switchThumb)
 
         val toggleKeepAction = View.OnClickListener {
             keepScreenOn = !keepScreenOn
-            iosSwitchView.invalidate()
+            switchTrackDrawable.setColor(
+                if (keepScreenOn) 0xFF34C759.toInt()
+                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            )
+            switchThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
             if (keepScreenOn) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             } else {
@@ -280,10 +278,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         tvKeepLabel.setOnClickListener(toggleKeepAction)
-        iosSwitchView.setOnClickListener(toggleKeepAction)
+        switchContainer.setOnClickListener(toggleKeepAction)
 
         keepRow.addView(tvKeepLabel)
-        keepRow.addView(iosSwitchView)
+        keepRow.addView(switchContainer)
 
         rightCol.addView(btnScan)
         rightCol.addView(keepRow)
@@ -310,7 +308,7 @@ class MainActivity : ComponentActivity() {
                 val ip = etIp.text.toString().trim()
                 val code = etCode.text.toString().trim()
                 if (ip.isNotEmpty() && code.isNotEmpty()) {
-                    service?.connectToPeer(ip, Constants.DEFAULT_PORT, code)
+                    service?.connectToPeer(ip, Constants.DEFAULT_PORT, code, isFreshPair = true)
                 } else {
                     appendLog("请填写目标 IP 和 6 位配对码")
                 }
@@ -696,7 +694,7 @@ class MainActivity : ComponentActivity() {
             etCode.setText(decoded.pairCode)
             val label = decoded.deviceName.ifEmpty { decoded.ip }
             appendLog("扫码识别成功：$label (${decoded.ip}:${decoded.port})")
-            service?.connectToPeer(decoded.ip, decoded.port, decoded.pairCode)
+            service?.connectToPeer(decoded.ip, decoded.port, decoded.pairCode, isFreshPair = true)
         } else {
             appendLog("无法识别该二维码：非本程序加密二维码")
         }

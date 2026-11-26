@@ -59,6 +59,7 @@ class TransferService : Service() {
     private val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
     private val abortRequested = AtomicBoolean(false)
     private val connectingEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val lastUnpairPushMs = ConcurrentHashMap<String, Long>()
 
     var onPeersUpdated: (() -> Unit)? = null
     var onPeerConnected: (() -> Unit)? = null
@@ -250,6 +251,40 @@ class TransferService : Service() {
                                     udpSocket?.send(DatagramPacket(reply, reply.size, pkt.address, Constants.DISCOVERY_UDP_PORT))
                                 } catch (_: Exception) {}
                             }
+                            if (isPeerUnpaired(devId)) {
+                                val nowMs = System.currentTimeMillis()
+                                val lastPush = lastUnpairPushMs[devId] ?: 0L
+                                if (nowMs - lastPush > 10_000L) {
+                                    lastUnpairPushMs[devId] = nowMs
+                                    ioPool.execute {
+                                        try {
+                                            val s = Socket()
+                                            val targetPort = if (port > 0) port else Constants.DEFAULT_PORT
+                                            s.connect(InetSocketAddress(ip, targetPort), 1500)
+                                            val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
+                                            val tmp = PeerSession(s, PeerInfo(devId, devName, ip, targetPort, ""))
+                                            val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+                                            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                                            val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
+                                            val req = ByteArrayOutputStream().apply {
+                                                write(0x01)
+                                                write(idB.size); write(idB)
+                                                write(nmB.size); write(nmB)
+                                                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                                                write(Constants.DEFAULT_PORT and 0xFF)
+                                                write(0)
+                                                write(ownB.size); write(ownB)
+                                                write(0x01)
+                                            }.toByteArray()
+                                            if (sendEncryptedFrame(tmp, req) && recvEncryptedFrame(inStm) != null) {
+                                                sendEncryptedFrame(tmp, byteArrayOf(0x0A))
+                                                try { Thread.sleep(30) } catch (_: Exception) {}
+                                            }
+                                            closeSession(tmp)
+                                        } catch (_: Exception) {}
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -304,7 +339,7 @@ class TransferService : Service() {
         }
     }
 
-    fun connectToPeer(ip: String, port: Int, pairCode: String, isAutoReconnect: Boolean = false) {
+    fun connectToPeer(ip: String, port: Int, pairCode: String, isAutoReconnect: Boolean = false, isFreshPair: Boolean = false) {
         val cleanIp = ip.trim()
         if (cleanIp.isEmpty()) return
         val endpointKey = "$cleanIp:$port"
@@ -319,7 +354,7 @@ class TransferService : Service() {
                 }
                 val s = Socket()
                 s.connect(InetSocketAddress(cleanIp, port), 3000)
-                handleSocket(s, cleanIp, true, pairCode)
+                handleSocket(s, cleanIp, true, pairCode, isFreshPair)
             } catch (e: Exception) {
                 log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$port 失败：${e.message}")
                 onPeersUpdated?.invoke()
@@ -404,12 +439,13 @@ class TransferService : Service() {
         }
     }
 
-    private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String) {
+    private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String, isFreshPair: Boolean = false) {
         s.tcpNoDelay = true
         val inStream = DataInputStream(BufferedInputStream(s.getInputStream()))
         val tempSess = PeerSession(s, PeerInfo("", "", remoteIp, 0, ""))
 
         if (isOutbound) {
+            val isReconnect = !isFreshPair && getSavedPeers().any { it.ip == remoteIp }
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
             val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
             val cdB = expectedCode.toByteArray(Charsets.UTF_8)
@@ -422,6 +458,7 @@ class TransferService : Service() {
                 write(Constants.DEFAULT_PORT and 0xFF)
                 write(cdB.size); write(cdB)
                 write(ownB.size); write(ownB)
+                write(if (isReconnect) 0x01 else 0x00)
             }.toByteArray()
 
             if (!sendEncryptedFrame(tempSess, req)) { closeSession(tempSess); return }
@@ -430,16 +467,27 @@ class TransferService : Service() {
                 log("握手失败：密钥不匹配或协议异常")
                 closeSession(tempSess); return
             }
-            if (ack[1] != 0x00.toByte()) {
-                log("配对失败：6位配对码错误")
-                closeSession(tempSess); return
-            }
+            val status = ack[1].toInt() and 0xFF
             var pos = 2
             val pIdLen = ack[pos++].toInt() and 0xFF
             val pId = String(ack, pos, pIdLen, Charsets.UTF_8); pos += pIdLen
             val pNmLen = ack[pos++].toInt() and 0xFF
             val pNm = String(ack, pos, pNmLen, Charsets.UTF_8); pos += pNmLen
             val pPort = ((ack[pos].toInt() and 0xFF) shl 8) or (ack[pos + 1].toInt() and 0xFF); pos += 2
+
+            if (status == 0x02) {
+                removePeerLocally(pId)
+                log("对方已解除配对：$pNm")
+                closeSession(tempSess)
+                onPeersUpdated?.invoke()
+                onDiscoveryUpdated?.invoke()
+                return
+            }
+            if (status != 0x00) {
+                log("配对失败：6位配对码错误")
+                closeSession(tempSess); return
+            }
+
             var storedCode = expectedCode
             if (storedCode.isEmpty() && pos < ack.size) {
                 val ownLen = ack[pos++].toInt() and 0xFF
@@ -448,6 +496,7 @@ class TransferService : Service() {
                 }
             }
 
+            clearPeerUnpaired(pId)
             tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, storedCode, true)
             savePeer(tempSess.info)
         } else {
@@ -466,18 +515,30 @@ class TransferService : Service() {
                 val ownLen = req[pos++].toInt() and 0xFF
                 if (pos + ownLen <= req.size) {
                     peerOwnCode = String(req, pos, ownLen, Charsets.UTF_8)
+                    pos += ownLen
                 }
             }
+            val peerIsReconnect = if (pos < req.size) (req[pos].toInt() != 0) else true
 
-            val saved = getSavedPeers().find { it.deviceId == pId }
-            val ok = (recvCode == identity.pairCode) || (saved != null)
+            val wasUnpaired = isPeerUnpaired(pId)
+            val ackStatus = when {
+                wasUnpaired && peerIsReconnect -> 0x02
+                else -> {
+                    val saved = getSavedPeers().find { it.deviceId == pId }
+                    val ok = (recvCode == identity.pairCode) || (saved != null && !wasUnpaired)
+                    if (!ok) 0x01 else {
+                        if (wasUnpaired) clearPeerUnpaired(pId)
+                        0x00
+                    }
+                }
+            }
 
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
             val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
             val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
             val ack = ByteArrayOutputStream().apply {
                 write(0x02)
-                write(if (ok) 0x00 else 0x01)
+                write(ackStatus)
                 write(idB.size); write(idB)
                 write(nmB.size); write(nmB)
                 write((Constants.DEFAULT_PORT shr 8) and 0xFF)
@@ -485,10 +546,11 @@ class TransferService : Service() {
                 write(ownB.size); write(ownB)
             }.toByteArray()
             sendEncryptedFrame(tempSess, ack)
-            if (!ok) {
-                log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
+            if (ackStatus != 0) {
+                if (ackStatus == 0x01) log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
                 closeSession(tempSess); return
             }
+            val saved = getSavedPeers().find { it.deviceId == pId }
             val storedCode = peerOwnCode.ifEmpty { saved?.pairCode.orEmpty() }
             tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, storedCode, true)
             savePeer(tempSess.info)
@@ -793,7 +855,32 @@ class TransferService : Service() {
         prefs.edit().putString("list", arr.toString()).apply()
     }
 
+    private fun isPeerUnpaired(deviceId: String): Boolean {
+        val set = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+            .getStringSet("unpaired_ids", emptySet()).orEmpty()
+        return set.contains(deviceId)
+    }
+
+    private fun markPeerUnpaired(deviceId: String) {
+        if (deviceId.isEmpty()) return
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        val set = HashSet(prefs.getStringSet("unpaired_ids", emptySet()).orEmpty())
+        set.add(deviceId)
+        prefs.edit().putStringSet("unpaired_ids", set).apply()
+    }
+
+    private fun clearPeerUnpaired(deviceId: String) {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        val old = prefs.getStringSet("unpaired_ids", emptySet()).orEmpty()
+        if (old.contains(deviceId)) {
+            val set = HashSet(old)
+            set.remove(deviceId)
+            prefs.edit().putStringSet("unpaired_ids", set).apply()
+        }
+    }
+
     fun forgetPeer(deviceId: String) {
+        markPeerUnpaired(deviceId)
         val savedCopy = getSavedPeers().find { it.deviceId == deviceId }
         removePeerLocally(deviceId)
         val activeSess = sessions.remove(deviceId)

@@ -27,6 +27,9 @@ public:
     bool FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const;
     void UpsertSavedPeer(const PeerInfo& peer);
     void RemoveSavedPeer(const std::string& deviceId);
+    bool IsPeerUnpaired(const std::string& deviceId) const;
+    void MarkPeerUnpaired(const std::string& deviceId);
+    void ClearPeerUnpaired(const std::string& deviceId);
 
 private:
     AppConfig() = default;
@@ -35,4 +38,5 @@ private:
     uint16_t listenPort_ = 9527;
     bool autoSendClipboard_ = false;
     std::vector<PeerInfo> savedPeers_;
+    std::vector<std::string> unpairedPeers_;
 };

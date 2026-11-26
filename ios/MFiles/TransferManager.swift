@@ -76,6 +76,9 @@ final class TransferManager: ObservableObject {
 
     private let savedPeersKey = "mfiles_saved_peers"
     private let lastActivePeerIdKey = "mfiles_last_active_peer_id"
+    private let unpairedPeerIdsKey = "mfiles_unpaired_peer_ids"
+    private var unpairedPeerIds: Set<String> = []
+    private var lastUnpairPushTime: [String: Date] = [:]
 
     private init() {
         loadSavedPeers()
@@ -152,7 +155,7 @@ final class TransferManager: ObservableObject {
                 inet_ntop(AF_INET, &cAddr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
                 let ipStr = String(cString: ipBuf)
                 DispatchQueue.global(qos: .userInitiated).async {
-                    self.handleSocket(fd: cfd, remoteIp: ipStr, isOutbound: false, expectedCode: "")
+                    self.handleSocket(fd: cfd, remoteIp: ipStr, isOutbound: false, expectedCode: "", isFreshPair: false)
                 }
             }
         }
@@ -281,6 +284,38 @@ final class TransferManager: ObservableObject {
                 self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
                 self.discoveryLock.unlock()
                 self.refreshDeviceListsUI()
+
+                // 上线自动补发解除配对通知
+                if self.unpairedPeerIds.contains(devId) {
+                    let now = Date()
+                    let last = self.lastUnpairPushTime[devId] ?? .distantPast
+                    if now.timeIntervalSince(last) > 10.0 {
+                        self.lastUnpairPushTime[devId] = now
+                        DispatchQueue.global(qos: .utility).async {
+                            let targetPort = port > 0 ? port : Constants.DEFAULT_PORT
+                            let fd = self.connectWithTimeout(ip: ipStr, port: targetPort, timeoutSec: 2)
+                            if fd >= 0 {
+                                let tmp = Session(fd: fd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""))
+                                let idB = Data(self.identity.deviceId.utf8)
+                                let nmB = Data(self.identity.deviceName.utf8)
+                                let ownB = Data(self.identity.pairCode.utf8)
+                                var req = Data([0x01, UInt8(idB.count)])
+                                req.append(idB)
+                                req.append(UInt8(nmB.count)); req.append(nmB)
+                                req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+                                req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                                req.append(0)
+                                req.append(UInt8(ownB.count)); req.append(ownB)
+                                req.append(0x01)
+                                if self.sendFrame(session: tmp, plain: req), self.recvFrame(fd: fd) != nil {
+                                    _ = self.sendFrame(session: tmp, plain: Data([0x0A]))
+                                    usleep(30_000)
+                                }
+                                Darwin.close(fd)
+                            }
+                        }
+                    }
+                }
 
                 // 收到非应答探测包时，立即单播回复一次本机身份
                 if isReply == 0x00 {
@@ -419,7 +454,7 @@ final class TransferManager: ObservableObject {
         return fd
     }
 
-    func connectToPeer(ip: String, port: UInt16, pairCode: String, isAutoReconnect: Bool = false) {
+    func connectToPeer(ip: String, port: UInt16, pairCode: String, isAutoReconnect: Bool = false, isFreshPair: Bool = false) {
         let cleanIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanIp.isEmpty else { return }
         let endpointKey = "\(cleanIp):\(port)"
@@ -451,7 +486,7 @@ final class TransferManager: ObservableObject {
                 self.refreshDeviceListsUI()
                 return
             }
-            self.handleSocket(fd: fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode)
+            self.handleSocket(fd: fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
         }
     }
 
@@ -581,12 +616,13 @@ final class TransferManager: ObservableObject {
         return CryptoManager.decrypt(blob)
     }
 
-    private func handleSocket(fd: Int32, remoteIp: String, isOutbound: Bool, expectedCode: String) {
+    private func handleSocket(fd: Int32, remoteIp: String, isOutbound: Bool, expectedCode: String, isFreshPair: Bool = false) {
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         let session = Session(fd: fd, info: PeerInfo(deviceId: "", name: "", ip: remoteIp, port: 0, pairCode: ""))
 
         if isOutbound {
+            let isReconnect = !isFreshPair && savedPeers.contains(where: { $0.ip == remoteIp })
             let idB = Data(identity.deviceId.utf8)
             let nmB = Data(identity.deviceName.utf8)
             let cdB = Data(expectedCode.utf8)
@@ -598,24 +634,41 @@ final class TransferManager: ObservableObject {
             req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
             req.append(UInt8(cdB.count)); req.append(cdB)
             req.append(UInt8(ownB.count)); req.append(ownB)
-
+            req.append(isReconnect ? 0x01 : 0x00)
+     
             guard sendFrame(session: session, plain: req),
                   let ack = recvFrame(fd: fd), ack.count >= 6, ack[0] == 0x02 else {
                 Darwin.close(fd)
                 log("握手失败：密钥不匹配")
                 return
             }
-            guard ack[1] == 0x00 else {
-                Darwin.close(fd)
-                log("配对失败：6位配对码错误")
-                return
-            }
+            let status = ack[1]
             var pos = 2
             let idLen = Int(ack[pos]); pos += 1
             let pId = String(data: ack.subdata(in: pos..<(pos + idLen)), encoding: .utf8) ?? ""; pos += idLen
             let nmLen = Int(ack[pos]); pos += 1
             let pNm = String(data: ack.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
             let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1]); pos += 2
+     
+            if status == 0x02 {
+                Darwin.close(fd)
+                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
+                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                }
+                DispatchQueue.main.async {
+                    self.savedPeers.removeAll { $0.deviceId == pId }
+                    self.persistSavedPeers(self.savedPeers)
+                    self.refreshDeviceListsUI()
+                }
+                log("对方已解除配对：\(pNm)")
+                return
+            }
+            guard status == 0x00 else {
+                Darwin.close(fd)
+                log("配对失败：6位配对码错误")
+                return
+            }
+     
             var storedCode = expectedCode
             if storedCode.isEmpty && pos < ack.count {
                 let ownLen = Int(ack[pos]); pos += 1
@@ -623,7 +676,8 @@ final class TransferManager: ObservableObject {
                     storedCode = String(data: ack.subdata(in: pos..<(pos + ownLen)), encoding: .utf8) ?? ""
                 }
             }
-
+     
+            clearPeerUnpaired(pId)
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         } else {
             guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
@@ -642,28 +696,44 @@ final class TransferManager: ObservableObject {
                 let ownLen = Int(req[pos]); pos += 1
                 if pos + ownLen <= req.count {
                     peerOwnCode = String(data: req.subdata(in: pos..<(pos + ownLen)), encoding: .utf8) ?? ""
+                    pos += ownLen
                 }
             }
-
-            let saved = savedPeers.first { $0.deviceId == pId }
-            let ok = (recvCode == identity.pairCode) || (saved != nil)
-
+            let peerIsReconnect = (pos < req.count) ? (req[pos] != 0x00) : true
+     
+            let wasUnpaired = unpairedPeerIds.contains(pId)
+            var ackStatus: UInt8 = 0x00
+            if wasUnpaired && peerIsReconnect {
+                ackStatus = 0x02
+            } else {
+                let saved = savedPeers.first { $0.deviceId == pId }
+                let ok = (recvCode == identity.pairCode) || (saved != nil && !wasUnpaired)
+                if !ok {
+                    ackStatus = 0x01
+                } else if wasUnpaired {
+                    clearPeerUnpaired(pId)
+                }
+            }
+     
             let idB = Data(identity.deviceId.utf8)
             let nmB = Data(identity.deviceName.utf8)
             let ownB = Data(identity.pairCode.utf8)
-            var ack = Data([0x02, ok ? 0x00 : 0x01, UInt8(idB.count)])
+            var ack = Data([0x02, ackStatus, UInt8(idB.count)])
             ack.append(idB)
             ack.append(UInt8(nmB.count)); ack.append(nmB)
             ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
             ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
             ack.append(UInt8(ownB.count)); ack.append(ownB)
             _ = sendFrame(session: session, plain: ack)
-
-            guard ok else {
+     
+            guard ackStatus == 0x00 else {
                 Darwin.close(fd)
-                log("拒绝来自 \(remoteIp) 的未授权连接")
+                if ackStatus == 0x01 {
+                    log("拒绝来自 \(remoteIp) 的未授权连接")
+                }
                 return
             }
+            let saved = savedPeers.first { $0.deviceId == pId }
             let storedCode = !peerOwnCode.isEmpty ? peerOwnCode : (saved?.pairCode ?? "")
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         }
@@ -1096,6 +1166,9 @@ final class TransferManager: ObservableObject {
             }
             savedPeers = list
         }
+        if let arr = UserDefaults.standard.array(forKey: unpairedPeerIdsKey) as? [String] {
+            unpairedPeerIds = Set(arr)
+        }
     }
 
     private func persistSavedPeers(_ list: [PeerInfo]) {
@@ -1105,6 +1178,18 @@ final class TransferManager: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: savedPeersKey)
+        }
+    }
+
+    private func markPeerUnpaired(_ deviceId: String) {
+        guard !deviceId.isEmpty else { return }
+        unpairedPeerIds.insert(deviceId)
+        UserDefaults.standard.set(Array(unpairedPeerIds), forKey: unpairedPeerIdsKey)
+    }
+
+    private func clearPeerUnpaired(_ deviceId: String) {
+        if unpairedPeerIds.remove(deviceId) != nil {
+            UserDefaults.standard.set(Array(unpairedPeerIds), forKey: unpairedPeerIdsKey)
         }
     }
 
@@ -1127,6 +1212,7 @@ final class TransferManager: ObservableObject {
     }
 
     func forgetPeer(_ deviceId: String) {
+        markPeerUnpaired(deviceId)
         if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
             UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
         }

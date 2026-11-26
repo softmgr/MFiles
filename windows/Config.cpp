@@ -90,6 +90,17 @@ void AppConfig::Load() {
     if (savedPeers_.size() > MFilesConst::MAX_SAVED_PEERS) {
         savedPeers_.resize(MFilesConst::MAX_SAVED_PEERS);
     }
+
+    unpairedPeers_.clear();
+    std::wstring unpairedPath = GetExeDir() + L"\\unpaired.dat";
+    std::ifstream uifs(unpairedPath, std::ios::binary);
+    while (std::getline(uifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string uid = TrimCfgStr(line);
+        if (!uid.empty() && std::find(unpairedPeers_.begin(), unpairedPeers_.end(), uid) == unpairedPeers_.end()) {
+            unpairedPeers_.push_back(uid);
+        }
+    }
 }
 
 void AppConfig::Save() {
@@ -104,6 +115,12 @@ void AppConfig::Save() {
     std::ofstream ofs(peersPath, std::ios::binary | std::ios::trunc);
     for (const auto& p : savedPeers_) {
         ofs << p.deviceId << '\t' << p.name << '\t' << p.ip << '\t' << p.port << '\t' << p.pairCode << "\r\n";
+    }
+
+    std::wstring unpairedPath = GetExeDir() + L"\\unpaired.dat";
+    std::ofstream uofs(unpairedPath, std::ios::binary | std::ios::trunc);
+    for (const auto& uid : unpairedPeers_) {
+        uofs << uid << "\r\n";
     }
 }
 
@@ -196,4 +213,33 @@ void AppConfig::RemoveSavedPeer(const std::string& deviceId) {
             [&](const PeerInfo& p) { return p.deviceId == cid; }),
         savedPeers_.end());
     Save();
+}
+
+bool AppConfig::IsPeerUnpaired(const std::string& deviceId) const {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
+    return std::find(unpairedPeers_.begin(), unpairedPeers_.end(), cid) != unpairedPeers_.end();
+}
+
+void AppConfig::MarkPeerUnpaired(const std::string& deviceId) {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
+    if (cid.empty()) return;
+    if (std::find(unpairedPeers_.begin(), unpairedPeers_.end(), cid) == unpairedPeers_.end()) {
+        unpairedPeers_.push_back(cid);
+        while (unpairedPeers_.size() > 200) {
+            unpairedPeers_.erase(unpairedPeers_.begin());
+        }
+        Save();
+    }
+}
+
+void AppConfig::ClearPeerUnpaired(const std::string& deviceId) {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
+    auto it = std::remove(unpairedPeers_.begin(), unpairedPeers_.end(), cid);
+    if (it != unpairedPeers_.end()) {
+        unpairedPeers_.erase(it, unpairedPeers_.end());
+        Save();
+    }
 }

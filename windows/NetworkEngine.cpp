@@ -264,6 +264,7 @@ void NetworkEngine::UnpairPeer(const std::string& deviceId) {
         }
     }
 
+    AppConfig::Instance().MarkPeerUnpaired(cleanId);
     AppConfig::Instance().RemoveSavedPeer(cleanId);
 
     if (target) {
@@ -359,6 +360,16 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     session->lastRecvMs = GetTickCount64();
 
     if (isOutbound) {
+        PeerInfo existingSaved;
+        bool isReconnect = AppConfig::Instance().FindSavedPeer(expectedPairCode, existingSaved);
+        // 通过目标 IP 核对是否已有本地配对记录
+        for (const auto& sp : AppConfig::Instance().GetSavedPeers()) {
+            if (sp.ip == remoteIp) {
+                isReconnect = true;
+                break;
+            }
+        }
+
         // 主动发起方发送 AuthReq
         std::vector<uint8_t> req;
         req.push_back(static_cast<uint8_t>(PacketCmd::AuthReq));
@@ -372,6 +383,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         // 附带本机自身配对码，供对端保存
         req.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
         req.insert(req.end(), identity_.pairCode.begin(), identity_.pairCode.end());
+        req.push_back(isReconnect ? 0x01 : 0x00);
 
         if (!SendEncryptedFrame(*session, req)) {
             closesocket(s);
@@ -384,12 +396,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             if (onAlert) onAlert(L"握手失败或加密密钥不匹配。");
             return;
         }
-        if (ack[1] != 0) {
-            closesocket(s);
-            AppendLog(L"配对失败：6位配对码错误");
-            if (onAlert) onAlert(L"配对码校验失败，请核对对方设备的6位配对码。");
-            return;
-        }
+        uint8_t status = ack[1];
         size_t pos = 2;
         uint8_t idLen = ack[pos++];
         if (pos + idLen + 1 > ack.size()) { closesocket(s); return; }
@@ -398,6 +405,22 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         if (pos + nameLen + 2 > ack.size()) { closesocket(s); return; }
         std::string peerName = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), nameLen)); pos += nameLen;
         uint16_t peerPort = ReadU16BE(&ack[pos]); pos += 2;
+
+        if (status == 0x02) {
+            closesocket(s);
+            AppConfig::Instance().RemoveSavedPeer(peerId);
+            AppendLog(L"对方已解除配对：" + Utf8ToWide(peerName));
+            if (onPeersChanged) onPeersChanged();
+            if (onDiscoveryChanged) onDiscoveryChanged();
+            return;
+        }
+        if (status != 0) {
+            closesocket(s);
+            AppendLog(L"配对失败：6位配对码错误");
+            if (onAlert) onAlert(L"配对码校验失败，请核对对方设备的6位配对码。");
+            return;
+        }
+
         std::string storedCode = expectedPairCode;
         if (storedCode.empty() && pos < ack.size()) {
             uint8_t ownLen = ack[pos++];
@@ -406,6 +429,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
         }
 
+        AppConfig::Instance().ClearPeerUnpaired(peerId);
         session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
     } else {
@@ -432,16 +456,29 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             uint8_t ownLen = req[pos++];
             if (pos + ownLen <= req.size()) {
                 peerOwnCode = TrimStr(std::string(reinterpret_cast<char*>(&req[pos]), ownLen));
+                pos += ownLen;
+            }
+        }
+        bool peerIsReconnect = (pos < req.size()) ? (req[pos] != 0x00) : true;
+
+        bool wasUnpaired = AppConfig::Instance().IsPeerUnpaired(peerId);
+        uint8_t ackStatus = 0x00;
+        if (wasUnpaired && peerIsReconnect) {
+            ackStatus = 0x02; // 告知对端本机已主动解除配对
+        } else {
+            PeerInfo saved;
+            bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
+            bool codeOk = (recvCode == identity_.pairCode) || (alreadyPaired && !wasUnpaired);
+            if (!codeOk) {
+                ackStatus = 0x01;
+            } else if (wasUnpaired) {
+                AppConfig::Instance().ClearPeerUnpaired(peerId);
             }
         }
 
-        PeerInfo saved;
-        bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
-        bool codeOk = (recvCode == identity_.pairCode) || alreadyPaired;
-
         std::vector<uint8_t> ack;
         ack.push_back(static_cast<uint8_t>(PacketCmd::AuthAck));
-        ack.push_back(codeOk ? 0x00 : 0x01);
+        ack.push_back(ackStatus);
         ack.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
         ack.insert(ack.end(), identity_.deviceId.begin(), identity_.deviceId.end());
         ack.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
@@ -451,11 +488,15 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         ack.insert(ack.end(), identity_.pairCode.begin(), identity_.pairCode.end());
         SendEncryptedFrame(*session, ack);
 
-        if (!codeOk) {
+        if (ackStatus != 0x00) {
             closesocket(s);
-            AppendLog(L"拒绝了来自 " + Utf8ToWide(remoteIp) + L" 的未授权连接（配对码错误）");
+            if (ackStatus == 0x01) {
+                AppendLog(L"拒绝了来自 " + Utf8ToWide(remoteIp) + L" 的未授权连接（配对码错误）");
+            }
             return;
         }
+        PeerInfo saved;
+        bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
         std::string storedCode = !peerOwnCode.empty() ? peerOwnCode : (alreadyPaired ? saved.pairCode : "");
         session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
@@ -826,6 +867,59 @@ void NetworkEngine::DiscoveryRecvLoop() {
             dst.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
             sendto(udpSock_, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
                 reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        }
+
+        // 若该设备在本地“已解除配对”名单中且刚重新上线，主动推送一次 0x0A 同步解除配对
+        if (AppConfig::Instance().IsPeerUnpaired(devId)) {
+            static std::mutex s_pushMtx;
+            static std::map<std::string, uint64_t> s_lastPushTick;
+            uint64_t nowTick = GetTickCount64();
+            bool shouldPush = false;
+            {
+                MutexGuard plk(s_pushMtx);
+                auto pit = s_lastPushTick.find(devId);
+                if (pit == s_lastPushTick.end() || nowTick - pit->second > 10000) {
+                    s_lastPushTick[devId] = nowTick;
+                    shouldPush = true;
+                }
+            }
+            if (shouldPush) {
+                std::string targetIp(ipStr);
+                uint16_t targetPort = (port > 0) ? port : MFilesConst::DEFAULT_PORT;
+                std::thread([this, targetIp, targetPort]() {
+                    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (s == INVALID_SOCKET) return;
+                    DWORD timeoutMs = 1500;
+                    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = htons(targetPort);
+                    if (inet_pton(AF_INET, targetIp.c_str(), &addr.sin_addr) == 1 &&
+                        connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                        PeerSession tmp;
+                        tmp.sock = s;
+                        std::vector<uint8_t> req;
+                        req.push_back(static_cast<uint8_t>(PacketCmd::AuthReq));
+                        req.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+                        req.insert(req.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+                        req.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+                        req.insert(req.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+                        WriteU16BE(req, listenPort_);
+                        req.push_back(0); // 空配对码（若对方仍保留本机配对则直接放行）
+                        req.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
+                        req.insert(req.end(), identity_.pairCode.begin(), identity_.pairCode.end());
+                        req.push_back(0x01);
+                        std::vector<uint8_t> ack;
+                        if (SendEncryptedFrame(tmp, req) && RecvEncryptedFrame(s, ack)) {
+                            std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
+                            SendEncryptedFrame(tmp, unpairPkt);
+                            Sleep(30);
+                        }
+                    }
+                    closesocket(s);
+                }).detach();
+            }
         }
     }
 }

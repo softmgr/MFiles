@@ -119,7 +119,8 @@ struct ContentView: View {
                         mgr.connectToPeer(
                             ip: ipInput.trimmingCharacters(in: .whitespaces),
                             port: Constants.DEFAULT_PORT,
-                            pairCode: codeInput.trimmingCharacters(in: .whitespaces)
+                            pairCode: codeInput.trimmingCharacters(in: .whitespaces),
+                            isFreshPair: true
                         )
                     }
                     .buttonStyle(.borderedProminent)
@@ -354,7 +355,7 @@ struct ContentView: View {
                     ipInput = info.ip
                     codeInput = info.pairCode
                     mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
-                    mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode)
+                    mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
                 } else {
                     mgr.log("无法识别该二维码：非本程序加密二维码")
                 }

@@ -755,6 +755,14 @@ namespace {
             RefreshConnectHeaderAndQr(hwnd);
             RefreshConnectWindowLists(hwnd);
             RefreshConnectLogs(hwnd);
+
+            DragAcceptFiles(hwnd, TRUE);
+            using ChangeWindowMessageFilterExFn = BOOL(WINAPI*)(HWND, UINT, DWORD, PVOID);
+            if (auto pFilterEx = reinterpret_cast<ChangeWindowMessageFilterExFn>(
+                GetProcAddress(GetModuleHandleW(L"user32.dll"), "ChangeWindowMessageFilterEx"))) {
+                pFilterEx(hwnd, WM_DROPFILES, 1 /*MSGFLT_ALLOW*/, nullptr);
+                pFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, 1 /*MSGFLT_ALLOW*/, nullptr);
+            }
             return 0;
         }
         case WM_ACTIVATE:
@@ -837,6 +845,47 @@ namespace {
                 } else {
                     DestroyWindow(hwnd);
                 }
+            }
+            return 0;
+        }
+        case WM_DROPFILES: {
+            if (g_qrZoomed) {
+                ToggleQrZoom(hwnd, false);
+            }
+            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+            UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+            std::vector<std::wstring> filesToSend;
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                if (len == 0) continue;
+                std::wstring itemPath(len + 1, L'\0');
+                DragQueryFileW(hDrop, i, itemPath.data(), len + 1);
+                while (!itemPath.empty() && itemPath.back() == L'\0') itemPath.pop_back();
+                if (itemPath.empty()) continue;
+
+                DWORD attrs = GetFileAttributesW(itemPath.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+                if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    // 拖放文件夹时，仅收集该文件夹第一层内的文件，不遍历下层子文件夹
+                    std::wstring searchPattern = itemPath + L"\\*";
+                    WIN32_FIND_DATAW fd{};
+                    HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
+                    if (hFind != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                                filesToSend.push_back(itemPath + L"\\" + fd.cFileName);
+                            }
+                        } while (FindNextFileW(hFind, &fd));
+                        FindClose(hFind);
+                    }
+                } else {
+                    filesToSend.push_back(itemPath);
+                }
+            }
+            DragFinish(hDrop);
+            if (!filesToSend.empty()) {
+                DispatchFilesWithTargetCheck(filesToSend);
             }
             return 0;
         }
@@ -1066,9 +1115,18 @@ namespace {
             return 0;
         }
 
+        case WM_TIMER:
+            if (wParam == 9001) {
+                KillTimer(hwnd, 9001);
+                UpdateTrayAppearance();
+            }
+            return 0;
+
         case WM_TRAYICON:
-            if (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP) {
+            if (lParam == WM_RBUTTONUP) {
                 ShowTrayContextMenu(hwnd);
+            } else if (lParam == WM_LBUTTONDBLCLK) {
+                SendMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0);
             }
             return 0;
 
@@ -1244,12 +1302,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hMainWnd = CreateWindowExW(0, L"MFilesMainClass", L"MFiles", WS_OVERLAPPEDWINDOW,
         0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
 
+    bool isSilent = HasSilentArg();
+
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hMainWnd;
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = g_hGrayIcon ? g_hGrayIcon : g_hColorIcon;
+    g_nid.hIcon = isSilent ? (g_hGrayIcon ? g_hGrayIcon : g_hColorIcon) : g_hColorIcon;
     wcscpy_s(g_nid.szTip, L"MFiles");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
@@ -1272,11 +1332,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (!net.Start(AppConfig::Instance().GetListenPort())) {
         ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"MFiles", MB_ICONERROR);
+    } else if (!isSilent) {
+        ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
+        SetTimer(g_hMainWnd, 9001, 60, nullptr);
     } else {
         UpdateTrayAppearance();
-        if (!HasSilentArg()) {
-            ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
-        }
     }
 
     MSG msg{};
