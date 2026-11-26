@@ -12,6 +12,8 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 
+using MutexGuard = std::lock_guard<std::mutex>;
+
 static std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -66,7 +68,7 @@ void NetworkEngine::AppendLog(const std::wstring& msg) {
     wchar_t ts[32] = { 0 };
     swprintf_s(ts, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
     {
-        std::lock_guard<std::mutex> lk(logMutex_);
+        MutexGuard lk(logMutex_);
         logs_.push_front(std::wstring(ts) + msg);
         while (logs_.size() > 200) logs_.pop_back();
     }
@@ -74,7 +76,7 @@ void NetworkEngine::AppendLog(const std::wstring& msg) {
 }
 
 std::wstring NetworkEngine::GetLogsText() const {
-    std::lock_guard<std::mutex> lk(logMutex_);
+    MutexGuard lk(logMutex_);
     std::wstring all;
     for (size_t i = 0; i < logs_.size(); ++i) {
         if (i > 0) all += L"\r\n";
@@ -137,7 +139,7 @@ void NetworkEngine::Stop() {
         closesocket(udpSock_);
         udpSock_ = INVALID_SOCKET;
     }
-    std::lock_guard<std::mutex> lk(sessionsMutex_);
+    MutexGuard lk(sessionsMutex_);
     for (auto& kv : sessions_) {
         kv.second->alive = false;
         closesocket(kv.second->sock);
@@ -215,7 +217,7 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
     std::string cleanId = TrimStr(deviceId);
     std::shared_ptr<PeerSession> target;
     {
-        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        MutexGuard lk(sessionsMutex_);
         auto it = sessions_.find(cleanId);
         if (it != sessions_.end()) {
             target = it->second;
@@ -224,23 +226,24 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
     }
     if (target) {
         // 主动断开前发送 0x09 通知对端（对端收到后同样取消自动重连）
+        PeerSession& sessRef = *target;
         std::vector<uint8_t> discPkt = { static_cast<uint8_t>(PacketCmd::PeerDisconnect) };
-        SendEncryptedFrame(*target, discPkt);
+        SendEncryptedFrame(sessRef, discPkt);
         Sleep(30);
 
-        target->alive = false;
-        closesocket(target->sock);
-        CloseSessionFile(*target, true);
+        sessRef.alive = false;
+        closesocket(sessRef.sock);
+        CloseSessionFile(sessRef, true);
 
         // 若该设备此前在局域网在线表中，刷新其时间戳使其直接显示为 [在线]
         {
-            std::lock_guard<std::mutex> dlk(discoveryMutex_);
+            MutexGuard dlk(discoveryMutex_);
             auto dit = discovered_.find(cleanId);
             if (dit != discovered_.end()) {
                 dit->second.lastSeenTick = GetTickCount64();
             }
         }
-        AppendLog(L"已主动断开设备：" + Utf8ToWide(target->info.name));
+        AppendLog(L"已主动断开设备：" + Utf8ToWide(sessRef.info.name));
     }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
@@ -250,33 +253,37 @@ void NetworkEngine::UnpairPeer(const std::string& deviceId) {
     std::string cleanId = TrimStr(deviceId);
     PeerInfo savedCopy;
     bool hadSaved = AppConfig::Instance().FindSavedPeer(cleanId, savedCopy);
+
     std::shared_ptr<PeerSession> target;
     {
-        std::lock_guardstd::mutex lk(sessionsMutex_);
+        MutexGuard lk(sessionsMutex_);
         auto it = sessions_.find(cleanId);
         if (it != sessions_.end()) {
             target = it->second;
             sessions_.erase(it);
         }
     }
+
     AppConfig::Instance().RemoveSavedPeer(cleanId);
+
     if (target) {
+        PeerSession& sessRef = *target;
         std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
-        SendEncryptedFrame(target, unpairPkt);
+        SendEncryptedFrame(sessRef, unpairPkt);
         Sleep(30);
-        target->alive = false;
-        closesocket(target->sock);
-        CloseSessionFile(target, true);
-        AppendLog(L"已解除与 " + Utf8ToWide(target->info.name) + L" 的配对");
+        sessRef.alive = false;
+        closesocket(sessRef.sock);
+        CloseSessionFile(sessRef, true);
+        AppendLog(L"已解除与 " + Utf8ToWide(sessRef.info.name) + L" 的配对");
     } else if (hadSaved && !savedCopy.ip.empty()) {
         // 若当前处于已断开状态但对端仍在线，后台短连接通知对端同步解除配对
-        std::thread(
-        {
+        std::thread([this, savedCopy]() {
             SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (s == INVALID_SOCKET) return;
             DWORD timeoutMs = 1500;
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char>(&timeoutMs), sizeof(timeoutMs));
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char>(&timeoutMs), sizeof(timeoutMs));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             uint16_t port = (savedCopy.port > 0) ? savedCopy.port : MFilesConst::DEFAULT_PORT;
@@ -307,6 +314,7 @@ void NetworkEngine::UnpairPeer(const std::string& deviceId) {
         }).detach();
         AppendLog(L"已删除配对记录：" + Utf8ToWide(savedCopy.name));
     }
+
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
 }
@@ -320,7 +328,7 @@ bool NetworkEngine::SendEncryptedFrame(PeerSession& session, const std::vector<u
     WriteU16BE(header, MFilesConst::FRAME_MAGIC);
     WriteU32BE(header, static_cast<uint32_t>(cipherBlob.size()));
 
-    std::lock_guard<std::mutex> lk(session.sendMutex);
+    MutexGuard lk(session.sendMutex);
     if (!session.alive || session.sock == INVALID_SOCKET) return false;
     if (!SendAllBytes(session.sock, header.data(), header.size())) return false;
     if (!SendAllBytes(session.sock, cipherBlob.data(), cipherBlob.size())) return false;
@@ -455,7 +463,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
 
     // 注册活跃会话（若同一设备已有旧连接则替换）
     {
-        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        MutexGuard lk(sessionsMutex_);
         auto it = sessions_.find(session->info.deviceId);
         if (it != sessions_.end()) {
             it->second->alive = false;
@@ -512,7 +520,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 session->recvFileIndex  = UINT32_MAX;
                 session->recvStartTick  = GetTickCount64();
 
-                std::lock_guard<std::mutex> plk(progressMutex_);
+                MutexGuard plk(progressMutex_);
                 progress_ = { true, false, session->info.name, "", 0, session->recvTotalBytes, 0.0 };
                 if (onProgressChanged) onProgressChanged();
             }
@@ -549,7 +557,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                     double elapsed = (GetTickCount64() - session->recvStartTick) / 1000.0;
                     double speed = (elapsed > 0.05) ? (session->recvDoneBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
 
-                    std::lock_guard<std::mutex> plk(progressMutex_);
+                    MutexGuard plk(progressMutex_);
                     progress_.active = true;
                     progress_.isSending = false;
                     progress_.peerName = session->info.name;
@@ -565,7 +573,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             uint32_t fileCount = session->recvFileCount;
             CloseSessionFile(*session, false);
             {
-                std::lock_guard<std::mutex> plk(progressMutex_);
+                MutexGuard plk(progressMutex_);
                 progress_.active = false;
             }
             AppendLog(L"文件接收完成：" + savedPath);
@@ -581,7 +589,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         } else if (cmd == PacketCmd::TaskAbort) {
             CloseSessionFile(*session, true);
             {
-                std::lock_guard<std::mutex> plk(progressMutex_);
+                MutexGuard plk(progressMutex_);
                 progress_.active = false;
             }
             AppendLog(L"对方中止了文件传输");
@@ -592,7 +600,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     CloseSessionFile(*session, true);
     bool wasActive = false;
     {
-        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        MutexGuard lk(sessionsMutex_);
         auto it = sessions_.find(session->info.deviceId);
         if (it != sessions_.end() && it->second == session) {
             sessions_.erase(it);
@@ -600,7 +608,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
     }
     {
-        std::lock_guard<std::mutex> dlk(discoveryMutex_);
+        MutexGuard dlk(discoveryMutex_);
         if (peerUnpaired || peerGracefulDisconnect) {
             // 对端主动点按“断开”且仍在局域网内：保留并刷新时间戳，立即平滑显示为 [在线]
             auto dit = discovered_.find(session->info.deviceId);
@@ -668,7 +676,7 @@ void NetworkEngine::HeartbeatLoop() {
         uint64_t now = GetTickCount64();
         std::vector<std::shared_ptr<PeerSession>> snapshot;
         {
-            std::lock_guard<std::mutex> lk(sessionsMutex_);
+            MutexGuard lk(sessionsMutex_);
             for (auto& kv : sessions_) snapshot.push_back(kv.second);
         }
         for (auto& sess : snapshot) {
@@ -685,7 +693,7 @@ void NetworkEngine::HeartbeatLoop() {
         // 仅当发现列表中有条目过期被移除时才通知 UI 刷新
         bool expiredAny = false;
         {
-            std::lock_guard<std::mutex> dlk(discoveryMutex_);
+            MutexGuard dlk(discoveryMutex_);
             for (auto it = discovered_.begin(); it != discovered_.end(); ) {
                 if (now - it->second.lastSeenTick >= 4500) {
                     it = discovered_.erase(it);
@@ -789,7 +797,7 @@ void NetworkEngine::DiscoveryRecvLoop() {
 
         bool changed = false;
         {
-            std::lock_guard<std::mutex> lk(discoveryMutex_);
+            MutexGuard lk(discoveryMutex_);
             auto it = discovered_.find(devId);
             if (it == discovered_.end() ||
                 it->second.ip != ipStr ||
@@ -824,7 +832,7 @@ void NetworkEngine::DiscoveryRecvLoop() {
 
 std::vector<PeerInfo> NetworkEngine::GetConnectedPeers() const {
     std::vector<PeerInfo> out;
-    std::lock_guard<std::mutex> lk(sessionsMutex_);
+    MutexGuard lk(sessionsMutex_);
     for (const auto& kv : sessions_) {
         if (kv.second->alive) out.push_back(kv.second->info);
     }
@@ -837,8 +845,8 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
     std::set<std::string> seenIds;
 
     auto savedList = AppConfig::Instance().GetSavedPeers();
-    std::lock_guard<std::mutex> slk(sessionsMutex_);
-    std::lock_guard<std::mutex> dlk(discoveryMutex_);
+    MutexGuard slk(sessionsMutex_);
+    MutexGuard dlk(discoveryMutex_);
 
     // 按保存顺序（最近连接排在首位）遍历已配对设备，杜绝同设备出现两行
     for (auto p : savedList) {
@@ -889,13 +897,13 @@ std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
         pairedOrConnectedIds.insert(TrimStr(p.deviceId));
     }
     {
-        std::lock_guard<std::mutex> slk(sessionsMutex_);
+        MutexGuard slk(sessionsMutex_);
         for (const auto& kv : sessions_) {
             if (kv.second->alive) pairedOrConnectedIds.insert(TrimStr(kv.first));
         }
     }
 
-    std::lock_guard<std::mutex> dlk(discoveryMutex_);
+    MutexGuard dlk(discoveryMutex_);
     for (const auto& kv : discovered_) {
         if (now - kv.second.lastSeenTick < 4500) {
             // 已配对或已连接设备只显示在下方“已配对 / 在线设备”列表中，不再重复显示于此
@@ -934,7 +942,7 @@ void NetworkEngine::SendClipboardToTargets(const std::string& text, const std::v
         WriteU32BE(pkt, static_cast<uint32_t>(text.size()));
         pkt.insert(pkt.end(), text.begin(), text.end());
 
-        std::lock_guard<std::mutex> lk(sessionsMutex_);
+        MutexGuard lk(sessionsMutex_);
         for (const auto& id : targetDeviceIds) {
             auto it = sessions_.find(id);
             if (it != sessions_.end() && it->second->alive) {
@@ -952,7 +960,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
     std::thread([this, filePaths, targetDeviceIds]() {
         std::vector<std::shared_ptr<PeerSession>> targets;
         {
-            std::lock_guard<std::mutex> lk(sessionsMutex_);
+            MutexGuard lk(sessionsMutex_);
             for (const auto& id : targetDeviceIds) {
                 auto it = sessions_.find(id);
                 if (it != sessions_.end() && it->second->alive) {
@@ -979,7 +987,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         AppendLog(L"开始向 " + Utf8ToWide(targetLabel) + L" 发送 " + std::to_wstring(filePaths.size()) + L" 个文件");
 
         {
-            std::lock_guard<std::mutex> plk(progressMutex_);
+            MutexGuard plk(progressMutex_);
             progress_ = { true, true, targetLabel, "", 0, totalBytes, 0.0 };
         }
         if (onProgressChanged) onProgressChanged();
@@ -1037,7 +1045,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
                 double elapsed = (GetTickCount64() - startTick) / 1000.0;
                 double speed = (elapsed > 0.05) ? (sentBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
                 {
-                    std::lock_guard<std::mutex> plk(progressMutex_);
+                    MutexGuard plk(progressMutex_);
                     progress_.currentFile = utf8Name;
                     progress_.transferredBytes = sentBytes;
                     progress_.speedMBps = speed;
@@ -1056,7 +1064,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         for (auto& t : targets) SendEncryptedFrame(*t, endPkt);
 
         {
-            std::lock_guard<std::mutex> plk(progressMutex_);
+            MutexGuard plk(progressMutex_);
             progress_.active = false;
         }
         AppendLog(abortRequested_ ? L"已中止文件发送" : L"文件发送完成");
@@ -1069,6 +1077,6 @@ void NetworkEngine::AbortCurrentTransfer() {
 }
 
 ProgressSnapshot NetworkEngine::GetProgress() const {
-    std::lock_guard<std::mutex> lk(progressMutex_);
+    MutexGuard lk(progressMutex_);
     return progress_;
 }
