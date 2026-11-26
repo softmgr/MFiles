@@ -9,7 +9,6 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
 
 data class QrDecodedPeer(
     val ip: String,
@@ -45,7 +44,7 @@ object QrCodeHelper {
         if (!trimmed.startsWith("MFILES1:")) return null
         return try {
             val cipher = Base64.decode(trimmed.removePrefix("MFILES1:"), Base64.DEFAULT)
-            val plain = CryptoManager.decrypt(cipher)
+            val plain = CryptoManager.decrypt(cipher) ?: return null
             if (plain.size < 10 ||
                 plain[0] != 'M'.code.toByte() || plain[1] != 'F'.code.toByte() ||
                 plain[2] != 'Q'.code.toByte() || plain[3] != 'R'.code.toByte() || plain[4] != 0x01.toByte()) {
@@ -92,6 +91,7 @@ object QrCodeHelper {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             bmp.setPixels(pixels, 0, w, 0, 0, w, h)
 
+            @Suppress("DEPRECATION")
             val iconDrawable = context.resources.getDrawable(R.mipmap.mfiles, context.theme)
             if (iconDrawable != null) {
                 val canvas = Canvas(bmp)

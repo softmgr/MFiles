@@ -59,45 +59,6 @@ namespace {
     DWORD       g_lastClipSeq = 0;
     uint64_t    g_ignoreClipUntilTick = 0;
 
-    std::string GetJoinedLocalIps() {
-        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-        std::string joined;
-        for (size_t i = 0; i < ips.size(); ++i) {
-            if (i) joined += " / ";
-            joined += ips[i];
-        }
-        return joined.empty() ? "127.0.0.1" : joined;
-    }
-
-    HBITMAP GetOrUpdateCachedQrBitmap(int sizePx) {
-        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
-        uint16_t port = AppConfig::Instance().GetListenPort();
-        auto id = NetworkEngine::Instance().GetIdentity();
-        std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(sizePx);
-        if (g_hCachedQrBmp && g_cachedQrKey == key) {
-            return g_hCachedQrBmp;
-        }
-        if (g_hCachedQrBmp) {
-            DeleteObject(g_hCachedQrBmp);
-            g_hCachedQrBmp = nullptr;
-        }
-        std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName, id.deviceId);
-        g_hCachedQrBmp = RenderQrCodeBitmapWithIcon(payload, sizePx, g_hColorIcon);
-        g_cachedQrKey = key;
-        return g_hCachedQrBmp;
-    }
-
-    std::wstring BuildNoPeerPromptWithLocalInfo() {
-        std::string ipJoined = GetJoinedLocalIps();
-        uint16_t port = AppConfig::Instance().GetListenPort();
-        std::string code = NetworkEngine::Instance().GetIdentity().pairCode;
-        return L"当前没有已连接的设备。\n\n可在手机端输入以下信息或打开“连接与设备管理”扫码连接：\n"
-               L"本机 IP：" + Utf8ToWide(ipJoined) + L"\n"
-               L"监听端口：" + std::to_wstring(port) + L"\n"
-               L"本机固定配对码：【 " + Utf8ToWide(code) + L" 】";
-    }
-
     // 多设备发送确认上下文
     enum class PendingActionType { None, SendFiles, SendClipboard };
     struct PendingSendAction {
@@ -165,6 +126,45 @@ namespace {
         std::string out(len, '\0');
         WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
         return out;
+    }
+
+    std::string GetJoinedLocalIps() {
+        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
+        std::string joined;
+        for (size_t i = 0; i < ips.size(); ++i) {
+            if (i) joined += " / ";
+            joined += ips[i];
+        }
+        return joined.empty() ? "127.0.0.1" : joined;
+    }
+
+    HBITMAP GetOrUpdateCachedQrBitmap(int sizePx) {
+        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
+        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+        uint16_t port = AppConfig::Instance().GetListenPort();
+        auto id = NetworkEngine::Instance().GetIdentity();
+        std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(sizePx);
+        if (g_hCachedQrBmp && g_cachedQrKey == key) {
+            return g_hCachedQrBmp;
+        }
+        if (g_hCachedQrBmp) {
+            DeleteObject(g_hCachedQrBmp);
+            g_hCachedQrBmp = nullptr;
+        }
+        std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName, id.deviceId);
+        g_hCachedQrBmp = RenderQrCodeBitmapWithIcon(payload, sizePx, g_hColorIcon);
+        g_cachedQrKey = key;
+        return g_hCachedQrBmp;
+    }
+
+    std::wstring BuildNoPeerPromptWithLocalInfo() {
+        std::string ipJoined = GetJoinedLocalIps();
+        uint16_t port = AppConfig::Instance().GetListenPort();
+        std::string code = NetworkEngine::Instance().GetIdentity().pairCode;
+        return L"当前没有已连接的设备。\n\n可在手机端输入以下信息或打开“连接与设备管理”扫码连接：\n"
+               L"本机 IP：" + Utf8ToWide(ipJoined) + L"\n"
+               L"监听端口：" + std::to_wstring(port) + L"\n"
+               L"本机固定配对码：【 " + Utf8ToWide(code) + L" 】";
     }
 
     std::string NormalizeClipText(const std::string& s) {
