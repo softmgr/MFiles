@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
     private var lastDisplayedIpJoined: String = ""
 
     private var activeScannerDialog: Dialog? = null
+    private var activeZoomQrDialog: Dialog? = null
+    private var torchEnabled = false
     private var activeCameraDevice: CameraDevice? = null
     private var activeCaptureSession: CameraCaptureSession? = null
     private var activeImageReader: ImageReader? = null
@@ -177,7 +179,7 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
-        // 顶部信息卡片：左侧 92dp 二维码（点击全屏放大）+ 中间本机 IP/大号配对码 + 右侧扫码按钮与“常亮”开关
+        // 顶部信息卡片：左侧二维码 + 中间本机 IP/配对码 + 右侧扫码图标与 iOS 风格“常亮”滑块开关
         val topCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -206,6 +208,10 @@ class MainActivity : ComponentActivity() {
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
         btnScan = ImageButton(this).apply {
             setImageResource(R.drawable.btn_scan)
@@ -213,16 +219,24 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                gravity = Gravity.END
                 bottomMargin = dp(10)
             }
             contentDescription = "扫描二维码"
             setOnClickListener { startQrScanFlow() }
         }
 
-        // “常亮”文字在左 + 22dp 精确尺寸圆角勾选框在右（rightMargin=4dp，与上方 btn_scan.png 严格右对齐）
+        // iOS 风格左右滑块开关（42dp × 24dp，重写 onMeasure 精确固定尺寸，永不超出屏幕）
         val keepRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.END
+                rightMargin = dp(2)
+            }
         }
         val tvKeepLabel = TextView(this).apply {
             text = "常亮"
@@ -230,50 +244,35 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryTextColor)
             setPadding(0, 0, dp(6), 0)
         }
-        val vKeepCheckBox = object : View(this) {
-            private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                style = Paint.Style.STROKE
-                strokeWidth = dp(2).toFloat()
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
+        val iosSwitchView = object : View(this) {
+            private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            private val trackRect = RectF()
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                setMeasuredDimension(dp(42), dp(24))
             }
-            private val rect = RectF()
-            private val path = Path()
 
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
-                val inset = dp(1).toFloat()
-                rect.set(inset, inset, width - inset, height - inset)
-                val radius = dp(4).toFloat()
-                if (keepScreenOn) {
-                    boxPaint.style = Paint.Style.FILL
-                    boxPaint.color = 0xFF007AFF.toInt()
-                    canvas.drawRoundRect(rect, radius, radius, boxPaint)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                trackRect.set(0f, 0f, w, h)
+                trackPaint.color = if (keepScreenOn) 0xFF34C759.toInt()
+                                   else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                canvas.drawRoundRect(trackRect, h / 2f, h / 2f, trackPaint)
 
-                    path.reset()
-                    path.moveTo(width * 0.26f, height * 0.52f)
-                    path.lineTo(width * 0.44f, height * 0.70f)
-                    path.lineTo(width * 0.75f, height * 0.32f)
-                    canvas.drawPath(path, checkPaint)
-                } else {
-                    boxPaint.style = Paint.Style.STROKE
-                    boxPaint.strokeWidth = dp(2).toFloat()
-                    boxPaint.color = if (night) 0xFF8E8E93.toInt() else 0xFF6E6E73.toInt()
-                    canvas.drawRoundRect(rect, radius, radius, boxPaint)
-                }
-            }
-        }.apply {
-            val boxDim = dp(22)
-            layoutParams = LinearLayout.LayoutParams(boxDim, boxDim).apply {
-                rightMargin = dp(4)
+                val pad = dp(2).toFloat()
+                val radius = (h - pad * 2f) / 2f
+                val cx = if (keepScreenOn) (w - pad - radius) else (pad + radius)
+                val cy = h / 2f
+                canvas.drawCircle(cx, cy, radius, thumbPaint)
             }
         }
 
         val toggleKeepAction = View.OnClickListener {
             keepScreenOn = !keepScreenOn
-            vKeepCheckBox.invalidate()
+            iosSwitchView.invalidate()
             if (keepScreenOn) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             } else {
@@ -281,10 +280,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         tvKeepLabel.setOnClickListener(toggleKeepAction)
-        vKeepCheckBox.setOnClickListener(toggleKeepAction)
+        iosSwitchView.setOnClickListener(toggleKeepAction)
 
         keepRow.addView(tvKeepLabel)
-        keepRow.addView(vKeepCheckBox)
+        keepRow.addView(iosSwitchView)
 
         rightCol.addView(btnScan)
         rightCol.addView(keepRow)
@@ -426,6 +425,12 @@ class MainActivity : ComponentActivity() {
         val svc = service ?: return
         svc.onPeersUpdated = { runOnUiThread { refreshAll() } }
         svc.onDiscoveryUpdated = { runOnUiThread { refreshAll() } }
+        svc.onPeerConnected = {
+            runOnUiThread {
+                activeZoomQrDialog?.dismiss()
+                activeZoomQrDialog = null
+            }
+        }
         svc.onProgressUpdated = { state ->
             runOnUiThread {
                 progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
@@ -481,6 +486,8 @@ class MainActivity : ComponentActivity() {
     // 点击二维码全屏大图预览，点击任意位置关闭
     private fun showZoomedQrDialog() {
         val bmp = cachedQrBitmap ?: return
+        activeZoomQrDialog?.dismiss()
+
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -507,7 +514,11 @@ class MainActivity : ComponentActivity() {
         container.addView(tip)
         container.setOnClickListener { dlg.dismiss() }
         bigQr.setOnClickListener { dlg.dismiss() }
+        dlg.setOnDismissListener {
+            activeZoomQrDialog = null
+        }
         dlg.setContentView(container)
+        activeZoomQrDialog = dlg
         dlg.show()
     }
 
@@ -693,6 +704,8 @@ class MainActivity : ComponentActivity() {
 
     private fun showQrScannerDialog(withCamera: Boolean) {
         closeCameraResources()
+        torchEnabled = false
+
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val rootFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -720,7 +733,7 @@ class MainActivity : ComponentActivity() {
         }
         rootFrame.addView(frameBox)
 
-        // 顶部操作栏：取消 + 相册
+        // 顶部操作栏：取消 + 手电筒 + 从相册选择
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(16), dp(24), dp(16), dp(12))
@@ -734,7 +747,14 @@ class MainActivity : ComponentActivity() {
             text = "取消"
             setOnClickListener { dlg.dismiss() }
         }
-        val spacer = View(this).apply {
+        val spacer1 = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val btnTorch = Button(this).apply {
+            text = "手电筒"
+            visibility = View.GONE
+        }
+        val spacer2 = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
         val btnGallery = Button(this).apply {
@@ -742,7 +762,9 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { openSystemGalleryPicker() }
         }
         topBar.addView(btnCancel)
-        topBar.addView(spacer)
+        topBar.addView(spacer1)
+        topBar.addView(btnTorch)
+        topBar.addView(spacer2)
         topBar.addView(btnGallery)
         rootFrame.addView(topBar)
 
@@ -768,7 +790,7 @@ class MainActivity : ComponentActivity() {
         if (withCamera) {
             textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                    openBackCameraWithAspectFit(textureView, st, width, height)
+                    openBackCameraWithAspectFit(textureView, st, width, height, btnTorch)
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -789,7 +811,13 @@ class MainActivity : ComponentActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun openBackCameraWithAspectFit(textureView: TextureView, surfaceTexture: SurfaceTexture, viewW: Int, viewH: Int) {
+    private fun openBackCameraWithAspectFit(
+        textureView: TextureView,
+        surfaceTexture: SurfaceTexture,
+        viewW: Int,
+        viewH: Int,
+        btnTorch: Button
+    ) {
         try {
             val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val camId = cm.cameraIdList.firstOrNull { id ->
@@ -800,6 +828,7 @@ class MainActivity : ComponentActivity() {
             val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             val maxZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceIn(1f, 6f)
+            val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val choices = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
@@ -880,6 +909,21 @@ class MainActivity : ComponentActivity() {
                                     try {
                                         session.setRepeatingRequest(reqBuilder.build(), null, handler)
                                     } catch (_: Exception) {}
+
+                                    runOnUiThread {
+                                        btnTorch.visibility = if (hasFlash) View.VISIBLE else View.GONE
+                                        btnTorch.setOnClickListener {
+                                            torchEnabled = !torchEnabled
+                                            btnTorch.text = if (torchEnabled) "关灯" else "手电筒"
+                                            reqBuilder.set(
+                                                CaptureRequest.FLASH_MODE,
+                                                if (torchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+                                            )
+                                            try {
+                                                session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                            } catch (_: Exception) {}
+                                        }
+                                    }
 
                                     // 绑定双指缩放与点击重新对焦
                                     var currentZoom = 1.0f

@@ -34,6 +34,7 @@ namespace {
     constexpr UINT WM_SHOW_ALERT        = WM_APP + 6;
     constexpr UINT WM_UPDATE_LOGS       = WM_APP + 7;
     constexpr UINT WM_SHOW_BALLOON      = WM_APP + 8;
+    constexpr UINT WM_PEER_CONNECTED    = WM_APP + 9;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -267,16 +268,11 @@ namespace {
 
     void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg) {
         if (!g_hMainWnd) return;
-        g_nid.uFlags = NIF_ICON | NIF_INFO;
-        g_nid.hIcon = g_hColorIcon;
+        g_nid.uFlags = NIF_INFO;
         wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(g_nid.szInfo, msg.c_str(), _TRUNCATE);
-        g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
-        g_nid.hBalloonIcon = g_hColorIcon;
+        g_nid.dwInfoFlags = NIIF_INFO;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-
-        // 延迟 300ms 再恢复未连接时的灰色托盘状态，确保系统通知横幅已截取全彩标题图标
-        SetTimer(g_hMainWnd, 9001, 300, nullptr);
     }
 
     bool TryOpenClipboardRetry(HWND hOwner) {
@@ -550,6 +546,7 @@ namespace {
     std::string                   g_lastConnectDlgIpJoined;
     bool                          g_qrZoomed = false;
     HBITMAP                       g_hZoomedQrBmp = nullptr;
+    std::string                   g_zoomedQrKey;
 
     void RefreshConnectHeaderAndQr(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
@@ -634,18 +631,13 @@ namespace {
     }
 
     void ToggleQrZoom(HWND hwnd, bool zoom) {
+        if (g_qrZoomed == zoom) return;
         g_qrZoomed = zoom;
-        if (zoom) {
-            // 立即将焦点从下方的 LISTBOX/EDIT 移回主窗口，防止焦点控件穿帮遮挡大图
-            SetFocus(hwnd);
-        }
-
         RECT rcClient{};
         GetClientRect(hwnd, &rcClient);
         int cw = rcClient.right - rcClient.left;
         int ch = rcClient.bottom - rcClient.top;
         UINT dpi = GetWindowDpiSafe(hwnd);
-
         EnumChildWindows(hwnd, [](HWND hChild, LPARAM lParam) -> BOOL {
             bool isZoomed = (lParam != 0);
             int cid = GetDlgCtrlID(hChild);
@@ -654,21 +646,22 @@ namespace {
             }
             return TRUE;
         }, zoom ? 1 : 0);
-
         HWND hQr = GetDlgItem(hwnd, IDC_QR_PIC);
         if (zoom) {
             int qrDim = std::min(cw, ch) - DpiScale(36, dpi);
             int x = (cw - qrDim) / 2;
             int y = (ch - qrDim) / 2;
-            if (g_hZoomedQrBmp) {
-                DeleteObject(g_hZoomedQrBmp);
-                g_hZoomedQrBmp = nullptr;
-            }
             auto ips = NetworkEngine::Instance().GetLocalIPv4s();
             std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+            uint16_t port = AppConfig::Instance().GetListenPort();
             auto id = NetworkEngine::Instance().GetIdentity();
-            std::string payload = BuildEncryptedQrPayload(primaryIp, AppConfig::Instance().GetListenPort(), id.pairCode, id.deviceName);
-            g_hZoomedQrBmp = RenderQrCodeBitmapWithIcon(payload, qrDim, g_hColorIcon);
+            std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(qrDim);
+            if (!g_hZoomedQrBmp || g_zoomedQrKey != key) {
+                if (g_hZoomedQrBmp) DeleteObject(g_hZoomedQrBmp);
+                std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName);
+                g_hZoomedQrBmp = RenderQrCodeBitmapWithIcon(payload, qrDim, g_hColorIcon);
+                g_zoomedQrKey = key;
+            }
             SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_hZoomedQrBmp));
             SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
         } else {
@@ -778,12 +771,16 @@ namespace {
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
-            if (id == IDC_QR_PIC && code == STN_CLICKED) {
-                ToggleQrZoom(hwnd, !g_qrZoomed);
+            if (id == IDC_QR_PIC) {
+                if (code == STN_CLICKED) {
+                    ToggleQrZoom(hwnd, !g_qrZoomed);
+                }
                 return 0;
             }
             if (g_qrZoomed) {
-                ToggleQrZoom(hwnd, false);
+                if (id == IDCANCEL) {
+                    ToggleQrZoom(hwnd, false);
+                }
                 return 0;
             }
             if (id == IDC_DISC_LIST && code == LBN_DBLCLK) {
@@ -828,10 +825,9 @@ namespace {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
                     const auto& p = g_uiMergedPeers[sel].info;
-                    std::wstring confirmMsg = L"确定要删除已配对设备 “" + Utf8ToWide(p.name) + L"” 吗？\n删除后下次连接需要重新输入6位配对码。";
+                    std::wstring confirmMsg = L"确定要解除并删除与 “" + Utf8ToWide(p.name) + L"” 的配对吗？\n删除后双方均会解除配对，下次连接需重新输入6位配对码。";
                     if (ShowForegroundMessageBox(hwnd, confirmMsg, L"MFiles 确认删除", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
-                        NetworkEngine::Instance().DisconnectPeer(p.deviceId);
-                        AppConfig::Instance().RemoveSavedPeer(p.deviceId);
+                        NetworkEngine::Instance().UnpairPeer(p.deviceId);
                         RefreshConnectWindowLists(hwnd);
                     }
                 }
@@ -1070,13 +1066,6 @@ namespace {
             return 0;
         }
 
-        case WM_TIMER:
-            if (wParam == 9001) {
-                KillTimer(hwnd, 9001);
-                UpdateTrayAppearance();
-            }
-            return 0;
-
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP) {
                 ShowTrayContextMenu(hwnd);
@@ -1197,6 +1186,13 @@ namespace {
             return 0;
         }
 
+        case WM_PEER_CONNECTED: {
+            if (g_hConnectWnd && IsWindow(g_hConnectWnd) && g_qrZoomed) {
+                ToggleQrZoom(g_hConnectWnd, false);
+            }
+            return 0;
+        }
+
         case WM_DESTROY:
             RemoveClipboardFormatListener(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -1262,6 +1258,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     net.onDiscoveryChanged  = []() { PostMessageW(g_hMainWnd, WM_UPDATE_DISCOVERY, 0, 0); };
     net.onProgressChanged   = []() { PostMessageW(g_hMainWnd, WM_UPDATE_PROGRESS, 0, 0); };
     net.onLogsChanged       = []() { PostMessageW(g_hMainWnd, WM_UPDATE_LOGS, 0, 0); };
+    net.onPeerConnected     = []() { PostMessageW(g_hMainWnd, WM_PEER_CONNECTED, 0, 0); };
     net.onTrayNotify        = [](const std::wstring& title, const std::wstring& msg) {
         auto* pPair = new std::pair<std::wstring, std::wstring>(title, msg);
         PostMessageW(g_hMainWnd, WM_SHOW_BALLOON, 0, reinterpret_cast<LPARAM>(pPair));

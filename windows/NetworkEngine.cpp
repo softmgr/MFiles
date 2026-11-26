@@ -118,7 +118,7 @@ bool NetworkEngine::Start(uint16_t port) {
         bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
     }
 
-    AppendLog(L"服务已启动，监听端口：" + std::to_wstring(listenPort_) + L"，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
+    AppendLog(L"服务已启动，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
 
     std::thread(&NetworkEngine::AcceptLoop, this).detach();
     std::thread(&NetworkEngine::DiscoveryRecvLoop, this).detach();
@@ -241,6 +241,71 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
             }
         }
         AppendLog(L"已主动断开设备：" + Utf8ToWide(target->info.name));
+    }
+    if (onPeersChanged) onPeersChanged();
+    if (onDiscoveryChanged) onDiscoveryChanged();
+}
+
+void NetworkEngine::UnpairPeer(const std::string& deviceId) {
+    std::string cleanId = TrimStr(deviceId);
+    PeerInfo savedCopy;
+    bool hadSaved = AppConfig::Instance().FindSavedPeer(cleanId, savedCopy);
+    std::shared_ptr<PeerSession> target;
+    {
+        std::lock_guardstd::mutex lk(sessionsMutex_);
+        auto it = sessions_.find(cleanId);
+        if (it != sessions_.end()) {
+            target = it->second;
+            sessions_.erase(it);
+        }
+    }
+    AppConfig::Instance().RemoveSavedPeer(cleanId);
+    if (target) {
+        std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
+        SendEncryptedFrame(target, unpairPkt);
+        Sleep(30);
+        target->alive = false;
+        closesocket(target->sock);
+        CloseSessionFile(target, true);
+        AppendLog(L"已解除与 " + Utf8ToWide(target->info.name) + L" 的配对");
+    } else if (hadSaved && !savedCopy.ip.empty()) {
+        // 若当前处于已断开状态但对端仍在线，后台短连接通知对端同步解除配对
+        std::thread(
+        {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) return;
+            DWORD timeoutMs = 1500;
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char>(&timeoutMs), sizeof(timeoutMs));
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char>(&timeoutMs), sizeof(timeoutMs));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            uint16_t port = (savedCopy.port > 0) ? savedCopy.port : MFilesConst::DEFAULT_PORT;
+            addr.sin_port = htons(port);
+            if (inet_pton(AF_INET, savedCopy.ip.c_str(), &addr.sin_addr) == 1 &&
+                connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                PeerSession tmp;
+                tmp.sock = s;
+                std::vector<uint8_t> req;
+                req.push_back(static_cast<uint8_t>(PacketCmd::AuthReq));
+                req.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+                req.insert(req.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+                req.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+                req.insert(req.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+                WriteU16BE(req, listenPort_);
+                req.push_back(static_cast<uint8_t>(savedCopy.pairCode.size()));
+                req.insert(req.end(), savedCopy.pairCode.begin(), savedCopy.pairCode.end());
+                req.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
+                req.insert(req.end(), identity_.pairCode.begin(), identity_.pairCode.end());
+                std::vector<uint8_t> ack;
+                if (SendEncryptedFrame(tmp, req) && RecvEncryptedFrame(s, ack)) {
+                    std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
+                    SendEncryptedFrame(tmp, unpairPkt);
+                    Sleep(30);
+                }
+            }
+            closesocket(s);
+        }).detach();
+        AppendLog(L"已删除配对记录：" + Utf8ToWide(savedCopy.name));
     }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
@@ -402,8 +467,10 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     AppendLog(L"已连接设备：" + Utf8ToWide(session->info.name + " (" + remoteIp + ")"));
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();
+    if (onPeerConnected) onPeerConnected();
 
     bool peerGracefulDisconnect = false;
+    bool peerUnpaired = false;
 
     // 主接收循环
     while (running_ && session->alive) {
@@ -417,6 +484,10 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             continue;
         } else if (cmd == PacketCmd::PeerDisconnect) {
             peerGracefulDisconnect = true;
+            break;
+        } else if (cmd == PacketCmd::PeerUnpair) {
+            peerUnpaired = true;
+            AppConfig::Instance().RemoveSavedPeer(session->info.deviceId);
             break;
         } else if (cmd == PacketCmd::Clipboard) {
             if (pkt.size() >= 5) {
@@ -530,7 +601,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     }
     {
         std::lock_guard<std::mutex> dlk(discoveryMutex_);
-        if (peerGracefulDisconnect) {
+        if (peerUnpaired || peerGracefulDisconnect) {
             // 对端主动点按“断开”且仍在局域网内：保留并刷新时间戳，立即平滑显示为 [在线]
             auto dit = discovered_.find(session->info.deviceId);
             if (dit != discovered_.end()) {
@@ -543,7 +614,11 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     }
     closesocket(s);
     if (wasActive) {
-        AppendLog((peerGracefulDisconnect ? L"对方已主动断开连接：" : L"设备连接已断开：") + Utf8ToWide(session->info.name));
+        if (peerUnpaired) {
+            AppendLog(L"对方已解除配对：" + Utf8ToWide(session->info.name));
+        } else {
+            AppendLog((peerGracefulDisconnect ? L"对方已主动断开连接：" : L"设备连接已断开：") + Utf8ToWide(session->info.name));
+        }
     }
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();

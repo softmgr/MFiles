@@ -54,6 +54,7 @@ public:
 
     void ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode);
     void DisconnectPeer(const std::string& deviceId);
+    void UnpairPeer(const std::string& deviceId);
 
     std::vector<PeerDisplayItem> GetAllPeersMerged() const;
     std::vector<PeerInfo> GetConnectedPeers() const;
@@ -70,6 +71,7 @@ public:
     ProgressSnapshot GetProgress() const;
 
     NotifyCallback    onPeersChanged;
+    NotifyCallback    onPeerConnected;
     NotifyCallback    onDiscoveryChanged;
     NotifyCallback    onProgressChanged;
     NotifyCallback    onLogsChanged;

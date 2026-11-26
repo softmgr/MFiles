@@ -61,6 +61,7 @@ class TransferService : Service() {
     private val connectingEndpoints = ConcurrentHashMap.newKeySet<String>()
 
     var onPeersUpdated: (() -> Unit)? = null
+    var onPeerConnected: (() -> Unit)? = null
     var onDiscoveryUpdated: (() -> Unit)? = null
     var onProgressUpdated: ((ProgressState) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
@@ -194,7 +195,7 @@ class TransferService : Service() {
                     reuseAddress = true
                     bind(InetSocketAddress(Constants.DEFAULT_PORT))
                 }
-                log("服务已监听端口 ${Constants.DEFAULT_PORT}，固定配对码：${identity.pairCode}")
+                log("服务已启动，本机固定配对码：${identity.pairCode}")
                 while (running.get()) {
                     val cs = serverSocket?.accept() ?: break
                     val remoteIp = (cs.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
@@ -499,10 +500,12 @@ class TransferService : Service() {
         sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
         triggerHaptic()
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
+        onPeerConnected?.invoke()
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
 
         var peerGracefulDisconnect = false
+        var peerUnpaired = false
 
         while (running.get() && tempSess.alive) {
             val pkt = recvEncryptedFrame(inStream) ?: break
@@ -517,6 +520,11 @@ class TransferService : Service() {
                     if (prefs.getString("last_active_id", "") == tempSess.info.deviceId) {
                         prefs.edit().remove("last_active_id").apply()
                     }
+                    break
+                }
+                0x0A -> {
+                    peerUnpaired = true
+                    removePeerLocally(tempSess.info.deviceId)
                     break
                 }
                 0x03 -> {
@@ -585,7 +593,12 @@ class TransferService : Service() {
             discovered.remove(tempSess.info.deviceId)
         }
         closeSession(tempSess)
-        log("${if (peerGracefulDisconnect) "对方已主动断开连接" else "设备已断开"}：${tempSess.info.name}")
+        val discLog = when {
+            peerUnpaired -> "对方已解除配对：${tempSess.info.name}"
+            peerGracefulDisconnect -> "对方已主动断开连接：${tempSess.info.name}"
+            else -> "设备已断开：${tempSess.info.name}"
+        }
+        log(discLog)
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
     }
@@ -765,8 +778,11 @@ class TransferService : Service() {
         getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE).edit().putString("list", arr.toString()).apply()
     }
 
-    fun forgetPeer(deviceId: String) {
-        disconnectPeer(deviceId)
+    private fun removePeerLocally(deviceId: String) {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        if (prefs.getString("last_active_id", "") == deviceId) {
+            prefs.edit().remove("last_active_id").apply()
+        }
         val list = getSavedPeers().filter { it.deviceId != deviceId }
         val arr = JSONArray()
         list.forEach {
@@ -774,7 +790,51 @@ class TransferService : Service() {
                 put("id", it.deviceId); put("name", it.name); put("ip", it.ip); put("port", it.port); put("code", it.pairCode)
             })
         }
-        getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE).edit().putString("list", arr.toString()).apply()
+        prefs.edit().putString("list", arr.toString()).apply()
+    }
+
+    fun forgetPeer(deviceId: String) {
+        val savedCopy = getSavedPeers().find { it.deviceId == deviceId }
+        removePeerLocally(deviceId)
+        val activeSess = sessions.remove(deviceId)
+
+        if (activeSess != null) {
+            ioPool.execute {
+                sendEncryptedFrame(activeSess, byteArrayOf(0x0A))
+                try { Thread.sleep(30) } catch (_: Exception) {}
+                closeSession(activeSess)
+                log("已解除与 ${activeSess.info.name} 的配对")
+            }
+        } else if (savedCopy != null && savedCopy.ip.isNotEmpty()) {
+            ioPool.execute {
+                try {
+                    val s = Socket()
+                    val port = if (savedCopy.port > 0) savedCopy.port else Constants.DEFAULT_PORT
+                    s.connect(InetSocketAddress(savedCopy.ip, port), 1500)
+                    val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
+                    val tmp = PeerSession(s, savedCopy)
+                    val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+                    val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                    val cdB = savedCopy.pairCode.toByteArray(Charsets.UTF_8)
+                    val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
+                    val req = ByteArrayOutputStream().apply {
+                        write(0x01)
+                        write(idB.size); write(idB)
+                        write(nmB.size); write(nmB)
+                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                        write(Constants.DEFAULT_PORT and 0xFF)
+                        write(cdB.size); write(cdB)
+                        write(ownB.size); write(ownB)
+                    }.toByteArray()
+                    if (sendEncryptedFrame(tmp, req) && recvEncryptedFrame(inStm) != null) {
+                        sendEncryptedFrame(tmp, byteArrayOf(0x0A))
+                        try { Thread.sleep(30) } catch (_: Exception) {}
+                    }
+                    closeSession(tmp)
+                } catch (_: Exception) {}
+                log("已删除配对记录：${savedCopy.name}")
+            }
+        }
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
     }

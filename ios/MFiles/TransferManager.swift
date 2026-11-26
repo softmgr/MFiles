@@ -33,6 +33,7 @@ final class TransferManager: ObservableObject {
     @Published var isTransferring = false
     @Published var progressLabel = ""
     @Published var progressValue: Double = 0.0
+    @Published var peerConnectedTick: Int = 0
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
     private var cachedQrKey: String = ""
@@ -679,10 +680,14 @@ final class TransferManager: ObservableObject {
         sessionsLock.unlock()
 
         upsertSavedPeerTop(session.info)
+        DispatchQueue.main.async {
+            self.peerConnectedTick += 1
+        }
         triggerHaptic()
         log("已连接设备：\(session.info.name) (\(remoteIp))")
 
         var peerGracefulDisconnect = false
+        var peerUnpaired = false
 
         while running && session.alive {
             guard let pkt = recvFrame(fd: fd) else { break }
@@ -697,6 +702,17 @@ final class TransferManager: ObservableObject {
                 peerGracefulDisconnect = true
                 if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == session.info.deviceId {
                     UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                }
+                break
+            } else if cmd == 0x0A {
+                peerUnpaired = true
+                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == session.info.deviceId {
+                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                }
+                DispatchQueue.main.async {
+                    self.savedPeers.removeAll { $0.deviceId == session.info.deviceId }
+                    self.persistSavedPeers(self.savedPeers)
+                    self.refreshDeviceListsUI()
                 }
                 break
             } else if cmd == 0x03, pkt.count >= 5 {
@@ -776,7 +792,11 @@ final class TransferManager: ObservableObject {
         try? session.fileHandle?.close()
         Darwin.close(fd)
         if wasActive {
-            log("\(peerGracefulDisconnect ? "对方已主动断开连接" : "设备已断开")：\(session.info.name)")
+            if peerUnpaired {
+                log("对方已解除配对：\(session.info.name)")
+            } else {
+                log("\(peerGracefulDisconnect ? "对方已主动断开连接" : "设备已断开")：\(session.info.name)")
+            }
         }
         refreshDeviceListsUI()
     }
@@ -1107,11 +1127,55 @@ final class TransferManager: ObservableObject {
     }
 
     func forgetPeer(_ deviceId: String) {
-        disconnectPeer(deviceId)
+        if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
+            UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+        }
+        let savedCopy = savedPeers.first { $0.deviceId == deviceId }
+   
+        sessionsLock.lock()
+        let activeSess = sessions.removeValue(forKey: deviceId)
+        sessionsLock.unlock()
+   
         DispatchQueue.main.async {
             self.savedPeers.removeAll { $0.deviceId == deviceId }
             self.persistSavedPeers(self.savedPeers)
             self.refreshDeviceListsUI()
+        }
+   
+        if let s = activeSess {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = self.sendFrame(session: s, plain: Data([0x0A]))
+                usleep(30_000)
+                s.alive = false
+                try? s.fileHandle?.close()
+                Darwin.close(s.fd)
+                self.log("已解除与 \(s.info.name) 的配对")
+            }
+        } else if let target = savedCopy, !target.ip.isEmpty {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let port = target.port > 0 ? target.port : Constants.DEFAULT_PORT
+                let fd = self.connectWithTimeout(ip: target.ip, port: port, timeoutSec: 2)
+                if fd >= 0 {
+                    let tmp = Session(fd: fd, info: target)
+                    let idB = Data(self.identity.deviceId.utf8)
+                    let nmB = Data(self.identity.deviceName.utf8)
+                    let cdB = Data(target.pairCode.utf8)
+                    let ownB = Data(self.identity.pairCode.utf8)
+                    var req = Data([0x01, UInt8(idB.count)])
+                    req.append(idB)
+                    req.append(UInt8(nmB.count)); req.append(nmB)
+                    req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+                    req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                    req.append(UInt8(cdB.count)); req.append(cdB)
+                    req.append(UInt8(ownB.count)); req.append(ownB)
+                    if self.sendFrame(session: tmp, plain: req), self.recvFrame(fd: fd) != nil {
+                        _ = self.sendFrame(session: tmp, plain: Data([0x0A]))
+                        usleep(30_000)
+                    }
+                    Darwin.close(fd)
+                }
+                self.log("已删除配对记录：\(target.name)")
+            }
         }
     }
 

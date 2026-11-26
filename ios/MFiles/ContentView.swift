@@ -337,6 +337,11 @@ struct ContentView: View {
         .onChange(of: mgr.savedPeers) { _ in
             syncInputsWithConnectionState()
         }
+        .onChange(of: mgr.peerConnectedTick) { _ in
+            if showZoomedQr {
+                showZoomedQr = false
+            }
+        }
         .sheet(isPresented: $showFilePicker) {
             MultiFilePicker { urls in
                 dispatchSend(urls: urls, clip: nil)

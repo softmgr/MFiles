@@ -13,7 +13,8 @@ enum class PacketCmd : uint8_t {
     TaskEnd        = 0x06,
     TaskAbort      = 0x07,
     Heartbeat      = 0x08,
-    PeerDisconnect = 0x09
+    PeerDisconnect = 0x09,
+    PeerUnpair     = 0x0A
 };
 
 struct PeerInfo {
