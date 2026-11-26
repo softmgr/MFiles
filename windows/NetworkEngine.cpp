@@ -615,7 +615,13 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                     size_t chunkLen = pkt.size() - (metaEnd + 16);
 
                     if (fileIndex != session->recvFileIndex || session->hWriteFile == INVALID_HANDLE_VALUE) {
-                        CloseSessionFile(*session, false);
+                        if (session->hWriteFile != INVALID_HANDLE_VALUE) {
+                            std::wstring prevSavedPath = session->currentWritePath;
+                            CloseSessionFile(*session, false);
+                            if (!prevSavedPath.empty()) {
+                                AppendLog(L"文件接收完成：" + prevSavedPath);
+                            }
+                        }
                         session->recvFileIndex = fileIndex;
                         std::wstring wName = Utf8ToWide(utf8Name);
                         session->currentWritePath = BuildUniqueSavePath(wName);
@@ -1122,7 +1128,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
 
         uint64_t taskId = GetTickCount64();
         activeTaskId_ = taskId;
-        std::string targetLabel = (targets.size() == 1) ? targets[0]->info.name : (std::to_string(targets.size()) + " 台设备");
+        std::string targetLabel = (targets.size() == 1) ? targets[0]->info.ip : (std::to_string(targets.size()) + " 台设备");
         AppendLog(L"开始向 " + Utf8ToWide(targetLabel) + L" 发送 " + std::to_wstring(filePaths.size()) + L" 个文件");
 
         {
@@ -1195,6 +1201,9 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             } while (offset < fileSize);
 
             CloseHandle(hFile);
+            if (!abortRequested_) {
+                AppendLog(L"已发送文件：" + wBaseName);
+            }
         }
 
         std::vector<uint8_t> endPkt;

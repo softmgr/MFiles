@@ -181,12 +181,28 @@ namespace {
         return out;
     }
 
-    int ShowForegroundMessageBox(HWND hParent, const std::wstring& text, const std::wstring& caption, UINT type) {
-        HWND hOwner = (hParent && IsWindow(hParent) && IsWindowVisible(hParent)) ? hParent : g_hMainWnd;
-        if (hOwner) {
-            SetForegroundWindow(hOwner);
+    HWND ResolveForegroundDialogOwner(HWND preferredOwner) {
+        if (preferredOwner && IsWindow(preferredOwner) && IsWindowVisible(preferredOwner)) {
+            return preferredOwner;
         }
-        return MessageBoxW(hOwner, text.c_str(), caption.c_str(), type | MB_TOPMOST | MB_SETFOREGROUND);
+        if (g_hConnectWnd && IsWindow(g_hConnectWnd) && IsWindowVisible(g_hConnectWnd)) {
+            return g_hConnectWnd;
+        }
+        if (g_hSettingsWnd && IsWindow(g_hSettingsWnd) && IsWindowVisible(g_hSettingsWnd)) {
+            return g_hSettingsWnd;
+        }
+        if (g_hTargetWnd && IsWindow(g_hTargetWnd) && IsWindowVisible(g_hTargetWnd)) {
+            return g_hTargetWnd;
+        }
+        return preferredOwner;
+    }
+
+    int ShowForegroundMessageBox(HWND hwndOwner, const std::wstring& text, const std::wstring& title, UINT type) {
+        HWND actualOwner = ResolveForegroundDialogOwner(hwndOwner);
+        if (actualOwner && IsWindow(actualOwner)) {
+            SetForegroundWindow(actualOwner);
+        }
+        return MessageBoxW(actualOwner, text.c_str(), title.c_str(), type | MB_SETFOREGROUND | MB_TOPMOST);
     }
 
     bool HasSilentArg() {
@@ -725,6 +741,7 @@ namespace {
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 DpiScale(88, dpi), DpiScale(247, dpi), DpiScale(195, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), g_hInst, nullptr);
+            SendMessageW(GetDlgItem(hwnd, IDC_EDIT_IP), EM_SETLIMITTEXT, 15, 0);
 
             CreateWindowExW(0, L"STATIC", L"6位配对码：", WS_CHILD | WS_VISIBLE,
                 DpiScale(294, dpi), DpiScale(250, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
@@ -732,6 +749,7 @@ namespace {
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
                 DpiScale(378, dpi), DpiScale(247, dpi), DpiScale(82, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CODE), g_hInst, nullptr);
+            SendMessageW(GetDlgItem(hwnd, IDC_EDIT_CODE), EM_SETLIMITTEXT, 6, 0);
 
             CreateWindowExW(0, L"BUTTON", L"配对连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                 DpiScale(468, dpi), DpiScale(246, dpi), DpiScale(76, dpi), DpiScale(27, dpi),
@@ -788,6 +806,12 @@ namespace {
                 return 0;
             }
             break;
+         case WM_RBUTTONUP:
+             if (!g_qrZoomed) {
+                 ShowTrayContextMenu(hwnd);
+                 return 0;
+             }
+             break;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
@@ -1061,7 +1085,7 @@ namespace {
         POINT pt{};
         GetCursorPos(&pt);
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+        TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g_hMainWnd, nullptr);
         DestroyMenu(hMenu);
     }
 

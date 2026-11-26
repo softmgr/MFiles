@@ -635,6 +635,9 @@ class TransferService : Service() {
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
                 0x04 -> {
+                    try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
+                    tempSess.currentOutStream = null
+                    tempSess.currentSavedName = ""
                     tempSess.recvTaskId = bb.long
                     bb.int // fileCount
                     tempSess.recvTotalBytes = bb.long
@@ -653,7 +656,16 @@ class TransferService : Service() {
 
                     if (taskId == tempSess.recvTaskId) {
                         if (fileIdx != tempSess.recvFileIndex || tempSess.currentOutStream == null) {
-                            try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
+                            if (tempSess.currentOutStream != null) {
+                                try {
+                                    tempSess.currentOutStream?.flush()
+                                    tempSess.currentOutStream?.close()
+                                } catch (_: Exception) {}
+                                tempSess.currentOutStream = null
+                                if (tempSess.currentSavedName.isNotEmpty()) {
+                                    log("文件已保存至系统下载目录 Download/MFiles：${tempSess.currentSavedName}")
+                                }
+                            }
                             tempSess.recvFileIndex = fileIdx
                             tempSess.currentSavedName = rawName.ifEmpty { "received_file.bin" }
                             tempSess.currentOutStream = openDownloadOutputStream(tempSess.currentSavedName)
@@ -669,13 +681,20 @@ class TransferService : Service() {
                 0x06 -> {
                     try { tempSess.currentOutStream?.flush(); tempSess.currentOutStream?.close() } catch (_: Exception) {}
                     tempSess.currentOutStream = null
+                    val finalSavedName = tempSess.currentSavedName
+                    tempSess.currentSavedName = ""
+                    tempSess.recvFileIndex = -1
                     onProgressUpdated?.invoke(ProgressState(false))
                     triggerHaptic()
-                    log("文件已保存至系统下载目录 Download/MFiles：${tempSess.currentSavedName}")
+                    if (finalSavedName.isNotEmpty()) {
+                        log("文件已保存至系统下载目录 Download/MFiles：$finalSavedName")
+                    }
                 }
                 0x07 -> {
                     try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
                     tempSess.currentOutStream = null
+                    tempSess.currentSavedName = ""
+                    tempSess.recvFileIndex = -1
                     onProgressUpdated?.invoke(ProgressState(false))
                     log("对方中止了文件传输")
                 }
@@ -762,6 +781,9 @@ class TransferService : Service() {
             val totalBytes = entries.sumOf { it.size }
             val taskId = System.currentTimeMillis()
 
+            val targetLabel = if (targets.size == 1) targets[0].info.ip else "${targets.size} 台设备"
+            log("开始向 $targetLabel 发送 ${entries.size} 个文件")
+
             val beginPkt = ByteBuffer.allocate(21).apply {
                 put(0x04); putLong(taskId); putInt(entries.size); putLong(totalBytes)
             }.array()
@@ -794,6 +816,9 @@ class TransferService : Service() {
                         onProgressUpdated?.invoke(ProgressState(true, true, "发送：${entry.name}", pct))
                         if (n <= 0) break
                     }
+                }
+                if (!abortRequested.get()) {
+                    log("已发送文件：${entry.name}")
                 }
             }
 

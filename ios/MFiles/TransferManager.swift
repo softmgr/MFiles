@@ -643,7 +643,7 @@ final class TransferManager: ObservableObject {
             req.append(UInt8(cdB.count)); req.append(cdB)
             req.append(UInt8(ownB.count)); req.append(ownB)
             req.append(isReconnect ? 0x01 : 0x00)
-     
+
             guard sendFrame(session: session, plain: req),
                   let ack = recvFrame(fd: fd), ack.count >= 6, ack[0] == 0x02 else {
                 Darwin.close(fd)
@@ -657,7 +657,7 @@ final class TransferManager: ObservableObject {
             let nmLen = Int(ack[pos]); pos += 1
             let pNm = String(data: ack.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""; pos += nmLen
             let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1]); pos += 2
-     
+
             if status == 0x02 {
                 Darwin.close(fd)
                 if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
@@ -676,7 +676,7 @@ final class TransferManager: ObservableObject {
                 log("配对失败：6位配对码错误")
                 return
             }
-     
+
             var storedCode = expectedCode
             if storedCode.isEmpty && pos < ack.count {
                 let ownLen = Int(ack[pos]); pos += 1
@@ -684,7 +684,7 @@ final class TransferManager: ObservableObject {
                     storedCode = String(data: ack.subdata(in: pos..<(pos + ownLen)), encoding: .utf8) ?? ""
                 }
             }
-     
+
             clearPeerUnpaired(pId)
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         } else {
@@ -828,9 +828,12 @@ final class TransferManager: ObservableObject {
                         UIPasteboard.general.string = text
                     }
                     triggerHaptic()
-                    log("收到来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
+                    log("已接收来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
                 }
             } else if cmd == 0x04, pkt.count >= 21 {
+                try? session.fileHandle?.close()
+                session.fileHandle = nil
+                session.savedFileName = ""
                 session.recvTaskId = readU64BE(pkt, 1)
                 session.recvTotal = readU64BE(pkt, 13)
                 session.recvDone = 0
@@ -845,7 +848,14 @@ final class TransferManager: ObservableObject {
                 let chunk = pkt.subdata(in: (15 + nameLen + 16)..<pkt.count)
 
                 if fileIdx != session.recvFileIdx || session.fileHandle == nil {
-                    try? session.fileHandle?.close()
+                    if let oldFh = session.fileHandle {
+                        try? oldFh.synchronize()
+                        try? oldFh.close()
+                        session.fileHandle = nil
+                        if !session.savedFileName.isEmpty {
+                            log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(session.savedFileName)")
+                        }
+                    }
                     session.recvFileIdx = fileIdx
                     let dstUrl = uniqueSaveUrl(baseName: baseName)
                     session.savedFileName = dstUrl.lastPathComponent
@@ -863,14 +873,22 @@ final class TransferManager: ObservableObject {
                     self.progressValue = pct
                 }
             } else if cmd == 0x06 {
+                try? session.fileHandle?.synchronize()
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
+                let finalName = session.savedFileName
+                session.savedFileName = ""
+                session.recvFileIdx = UInt32.max
                 DispatchQueue.main.async { self.isTransferring = false }
                 triggerHaptic()
-                log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(session.savedFileName)")
+                if !finalName.isEmpty {
+                    log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(finalName)")
+                }
             } else if cmd == 0x07 {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
+                session.savedFileName = ""
+                session.recvFileIdx = UInt32.max
                 DispatchQueue.main.async { self.isTransferring = false }
                 log("对方中止了文件传输")
             }
@@ -976,6 +994,9 @@ final class TransferManager: ObservableObject {
             }
             let taskId = UInt64(Date().timeIntervalSince1970 * 1000)
 
+            let targetLabel = targets.count == 1 ? targets[0].info.ip : "\(targets.count) 台设备"
+            self.log("开始向 \(targetLabel) 发送 \(urls.count) 个文件")
+
             var beginPkt = Data([0x04])
             self.appendU64BE(&beginPkt, taskId)
             self.appendU32BE(&beginPkt, UInt32(urls.count))
@@ -1015,6 +1036,9 @@ final class TransferManager: ObservableObject {
                     if chunk.isEmpty { break }
                 }
                 try? fh.close()
+                if !self.abortRequested {
+                    self.log("已发送文件：\(u.lastPathComponent)")
+                }
             }
 
             var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
