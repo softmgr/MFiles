@@ -2,6 +2,7 @@
 import Foundation
 import Darwin
 import UIKit
+import CoreImage
 
 struct PeerInfo: Identifiable, Codable, Hashable {
     var id: String { deviceId }
@@ -32,6 +33,9 @@ final class TransferManager: ObservableObject {
     @Published var isTransferring = false
     @Published var progressLabel = ""
     @Published var progressValue: Double = 0.0
+    @Published var localIpDisplay: String = ""
+    @Published var cachedQrImage: UIImage?
+    private var cachedQrKey: String = ""
 
     private final class Session {
         let fd: Int32
@@ -101,6 +105,7 @@ final class TransferManager: ObservableObject {
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
+        refreshLocalNetworkInfoIfNeeded()
         log("服务已启动，本机固定配对码：\(identity.pairCode)")
     }
 
@@ -493,6 +498,7 @@ final class TransferManager: ObservableObject {
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
+        refreshLocalNetworkInfoIfNeeded()
         let now = Date()
         sessionsLock.lock()
         let currentSessions = Array(sessions.values)
@@ -911,6 +917,111 @@ final class TransferManager: ObservableObject {
             freeifaddrs(ifaddr)
         }
         return ips
+    }
+
+    func refreshLocalNetworkInfoIfNeeded() {
+        let ips = getLocalIPAddresses()
+        let joined = ips.isEmpty ? "未连接 Wi-Fi" : ips.joined(separator: " / ")
+        let primaryIp = ips.first ?? "127.0.0.1"
+        let key = "\(primaryIp):\(Constants.DEFAULT_PORT):\(identity.deviceName)"
+   
+        DispatchQueue.main.async {
+            if self.localIpDisplay != joined {
+                self.localIpDisplay = joined
+            }
+            if self.cachedQrKey != key || self.cachedQrImage == nil {
+                self.cachedQrKey = key
+                self.cachedQrImage = self.generateEncryptedQrImage(ip: primaryIp)
+            }
+        }
+    }
+
+    private func generateEncryptedQrImage(ip: String) -> UIImage? {
+        var plain = Data("MFQR".utf8)
+        plain.append(0x01)
+        let ipB = Data(ip.utf8)
+        let cdB = Data(identity.pairCode.utf8)
+        let nmB = Data(identity.deviceName.utf8)
+        let idB = Data(identity.deviceId.utf8)
+   
+        plain.append(UInt8(ipB.count)); plain.append(ipB)
+        plain.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+        plain.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        plain.append(UInt8(cdB.count)); plain.append(cdB)
+        plain.append(UInt8(nmB.count)); plain.append(nmB)
+        plain.append(UInt8(idB.count)); plain.append(idB)
+   
+        guard let cipher = CryptoManager.encrypt(plain) else { return nil }
+        let payload = "MFILES1:" + cipher.base64EncodedString()
+   
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+        filter.setValue("H", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+   
+        let size: CGFloat = 240
+        let scale = size / output.extent.size.width
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let ctx = CIContext()
+        guard let cgImg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let baseQr = UIImage(cgImage: cgImg)
+   
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
+        return renderer.image { _ in
+            baseQr.draw(in: CGRect(x: 0, y: 0, width: size, height: size))
+            if let appIcon = loadAppIconImage() {
+                let iconSize = size * 0.22
+                let pad: CGFloat = 4
+                let box = CGRect(
+                    x: (size - iconSize - pad * 2) / 2,
+                    y: (size - iconSize - pad * 2) / 2,
+                    width: iconSize + pad * 2,
+                    height: iconSize + pad * 2
+                )
+                UIColor.white.setFill()
+                UIBezierPath(roundedRect: box, cornerRadius: 6).fill()
+                appIcon.draw(in: box.insetBy(dx: pad, dy: pad))
+            }
+        }
+    }
+   
+    private func loadAppIconImage() -> UIImage? {
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let last = files.last,
+           let img = UIImage(named: last) {
+            return img
+        }
+        return UIImage(named: "AppIcon")
+    }
+   
+    func decodeEncryptedQrPayload(_ raw: String) -> (ip: String, port: UInt16, pairCode: String, name: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("MFILES1:") else { return nil }
+        let b64 = String(trimmed.dropFirst("MFILES1:".count))
+        guard let cipher = Data(base64Encoded: b64),
+              let plain = CryptoManager.decrypt(cipher),
+              plain.count >= 10,
+              plain[0] == 0x4D, plain[1] == 0x46, plain[2] == 0x51, plain[3] == 0x52, plain[4] == 0x01 else {
+            return nil
+        }
+        var pos = 5
+        let ipLen = Int(plain[pos]); pos += 1
+        guard pos + ipLen + 3 <= plain.count else { return nil }
+        let ip = String(data: plain.subdata(in: pos..<(pos + ipLen)), encoding: .utf8) ?? ""; pos += ipLen
+        let port = (UInt16(plain[pos]) << 8) | UInt16(plain[pos + 1]); pos += 2
+        let cdLen = Int(plain[pos]); pos += 1
+        guard pos + cdLen <= plain.count else { return nil }
+        let code = String(data: plain.subdata(in: pos..<(pos + cdLen)), encoding: .utf8) ?? ""; pos += cdLen
+        var name = ""
+        if pos < plain.count {
+            let nmLen = Int(plain[pos]); pos += 1
+            if pos + nmLen <= plain.count {
+                name = String(data: plain.subdata(in: pos..<(pos + nmLen)), encoding: .utf8) ?? ""
+            }
+        }
+        return ip.isEmpty ? nil : (ip, port, code, name)
     }
 
     private func loadSavedPeers() {

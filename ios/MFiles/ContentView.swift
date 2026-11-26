@@ -1,6 +1,8 @@
 // ContentView.swift
 import SwiftUI
 import UniformTypeIdentifiers
+import AVFoundation
+import CoreImage
 import UIKit
 
 struct ContentView: View {
@@ -10,6 +12,7 @@ struct ContentView: View {
     @State private var keepScreenOn = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
+    @State private var showScanner = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
@@ -42,28 +45,55 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // 顶部本机信息 + 保持屏幕常亮复选框
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("本机 IP：\(mgr.getLocalIPAddresses().joined(separator: " / "))")
-                        .font(.footnote)
-                        .lineLimit(1)
-                    Spacer()
-                    Toggle("保持屏幕常亮", isOn: $keepScreenOn)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                    Text("屏幕常亮")
-                        .font(.footnote)
+            // 顶部信息卡片：左侧二维码 + 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
+            HStack(alignment: .center, spacing: 10) {
+                if let qr = mgr.cachedQrImage {
+                    Image(uiImage: qr)
+                        .resizable()
+                        .interpolation(.none)
+                        .frame(width: 78, height: 78)
+                        .cornerRadius(6)
                 }
-                Text("本机固定配对码：【 \(mgr.identity.pairCode) 】")
-                    .font(.headline)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("本机 IP：\n\(mgr.localIpDisplay)")
+                        .font(.caption)
+                        .lineLimit(3)
+                    Text("配对码：【 \(mgr.identity.pairCode) 】")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .trailing, spacing: 10) {
+                    Button {
+                        dismissKeyboard()
+                        showScanner = true
+                    } label: {
+                        Image("btn_scan")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 26, height: 26)
+                            .padding(4)
+                    }
+                    .disabled(isInputsLocked)
+
+                    HStack(spacing: 4) {
+                        Text("常亮")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Toggle("保持屏幕常亮", isOn: $keepScreenOn)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .scaleEffect(0.8)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(Color(.secondarySystemBackground))
             .cornerRadius(8)
 
-            // 连接输入栏（已移除端口框，拓宽 IP 框、配对码框与连接按钮）
+            // 连接输入栏
             HStack(spacing: 8) {
                 TextField("目标 IP 地址", text: $ipInput)
                     .textFieldStyle(.roundedBorder)
@@ -144,7 +174,7 @@ struct ContentView: View {
 
                         VStack(spacing: 6) {
                             if mgr.discoveredDevices.isEmpty {
-                                Text("暂无未配对设备（跨路由请直接在上方输入 IP）")
+                                Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
                                     .font(.footnote)
                                     .foregroundColor(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -266,6 +296,7 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn
+            mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
         }
         .onChange(of: keepScreenOn) { newVal in
@@ -277,6 +308,19 @@ struct ContentView: View {
         .sheet(isPresented: $showFilePicker) {
             MultiFilePicker { urls in
                 dispatchSend(urls: urls, clip: nil)
+            }
+        }
+        .sheet(isPresented: $showScanner) {
+            QrScannerSheet { rawCode in
+                showScanner = false
+                if let info = mgr.decodeEncryptedQrPayload(rawCode) {
+                    ipInput = info.ip
+                    codeInput = info.pairCode
+                    mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
+                    mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode)
+                } else {
+                    mgr.log("无法识别该二维码：非本程序加密二维码")
+                }
             }
         }
         .sheet(isPresented: $showTargetSheet) {
@@ -361,6 +405,155 @@ struct MultiFilePicker: UIViewControllerRepresentable {
         init(onPicked: @escaping ([URL]) -> Void) { self.onPicked = onPicked }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             onPicked(urls)
+        }
+    }
+}
+
+struct QrScannerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var showPhotoPicker = false
+    @State private var statusHint = "将镜头对准对方屏幕上的 MFiles 二维码"
+    var onScanned: (String) -> Void
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                CameraQrPreviewView { code in
+                    onScanned(code)
+                }
+                .ignoresSafeArea()
+
+                VStack {
+                    Spacer()
+                    Text(statusHint)
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.65))
+                        .cornerRadius(8)
+                        .padding(.bottom, 20)
+                }
+            }
+            .navigationTitle("扫描设备二维码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("相册") { showPhotoPicker = true }
+                }
+            }
+            .sheet(isPresented: $showPhotoPicker) {
+                PhotoQrPicker { image in
+                    if let text = detectQrInImage(image) {
+                        onScanned(text)
+                    } else {
+                        statusHint = "所选图片中未检测到有效二维码"
+                    }
+                }
+            }
+        }
+    }
+
+    private func detectQrInImage(_ image: UIImage) -> String? {
+        guard let ciImg = CIImage(image: image) else { return nil }
+        let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        let features = detector?.features(in: ciImg) as? [CIQRCodeFeature]
+        return features?.first?.messageString
+    }
+}
+
+struct CameraQrPreviewView: UIViewControllerRepresentable {
+    var onFound: (String) -> Void
+
+    func makeUIViewController(context: Context) -> ScannerVC {
+        let vc = ScannerVC()
+        vc.onFound = onFound
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {}
+
+    final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+        var onFound: ((String) -> Void)?
+        private let session = AVCaptureSession()
+        private var previewLayer: AVCaptureVideoPreviewLayer?
+        private var didEmit = false
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .black
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else { return }
+            session.addInput(input)
+
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else { return }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            output.metadataObjectTypes = [.qr]
+
+            let layer = AVCaptureVideoPreviewLayer(session: session)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = view.bounds
+            view.layer.addSublayer(layer)
+            previewLayer = layer
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.session.startRunning()
+            }
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            previewLayer?.frame = view.bounds
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if session.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.session.stopRunning()
+                }
+            }
+        }
+
+        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+            guard !didEmit,
+                  let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+                  let str = obj.stringValue, !str.isEmpty else { return }
+            didEmit = true
+            session.stopRunning()
+            onFound?(str)
+        }
+    }
+}
+
+struct PhotoQrPicker: UIViewControllerRepresentable {
+    var onPicked: (UIImage) -> Void
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPicked: onPicked) }
+
+    class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let onPicked: (UIImage) -> Void
+        init(onPicked: @escaping (UIImage) -> Void) { self.onPicked = onPicked }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            picker.dismiss(animated: true)
+            if let img = info[.originalImage] as? UIImage {
+                onPicked(img)
+            }
         }
     }
 }

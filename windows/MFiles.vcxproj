@@ -44,6 +44,7 @@
     <ClInclude Include="DeviceIdentity.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="NetworkEngine.h" />
+    <ClInclude Include="QrCodeGen.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
@@ -51,6 +52,7 @@
     <ClCompile Include="DeviceIdentity.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="NetworkEngine.cpp" />
+    <ClCompile Include="QrCodeGen.cpp" />
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>

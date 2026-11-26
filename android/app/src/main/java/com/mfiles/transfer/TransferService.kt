@@ -131,9 +131,19 @@ class TransferService : Service() {
         startForeground(101, notif)
     }
 
+    private val serviceLogs = ArrayDeque<String>()
+
     private fun log(msg: String) {
-        onLog?.invoke(msg)
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        val line = "[$ts] $msg"
+        synchronized(serviceLogs) {
+            serviceLogs.addFirst(line)
+            while (serviceLogs.size > 200) serviceLogs.removeLast()
+        }
+        onLog?.invoke(line)
     }
+
+    fun getServiceLogs(): List<String> = synchronized(serviceLogs) { serviceLogs.toList() }
 
     private fun triggerHaptic() {
         try {

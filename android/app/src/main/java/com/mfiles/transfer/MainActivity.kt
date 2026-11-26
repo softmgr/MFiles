@@ -1,18 +1,19 @@
 package com.mfiles.transfer
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.*
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Rect
+import android.graphics.*
+import android.hardware.camera2.*
+import android.media.ImageReader
 import android.net.Uri
 import android.os.*
 import android.text.InputType
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
+import android.text.TextUtils
+import android.view.*
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.ComponentActivity
@@ -20,12 +21,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private var service: TransferService? = null
     private var bound = false
 
+    private lateinit var ivQrCode: ImageView
     private lateinit var tvHeader: TextView
+    private lateinit var btnScan: ImageButton
     private lateinit var cbKeepScreenOn: CheckBox
     private lateinit var etIp: EditText
     private lateinit var etCode: EditText
@@ -36,9 +40,18 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvProgress: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var tvLogs: TextView
-    private lateinit var logScroll: ScrollView
+    private lateinit var mainScroll: ScrollView
 
     private val logLines = ArrayDeque<String>()
+    private var cachedQrBitmap: Bitmap? = null
+    private var cachedQrKey: String = ""
+    private var lastDisplayedIpJoined: String = ""
+
+    private var activeScannerDialog: AlertDialog? = null
+    private var activeCameraDevice: CameraDevice? = null
+    private var activeCaptureSession: CameraCaptureSession? = null
+    private var activeImageReader: ImageReader? = null
+    private var cameraThread: HandlerThread? = null
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
@@ -48,11 +61,46 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val galleryQrPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            if (bmp != null) {
+                val raw = QrCodeHelper.decodeFromBitmap(bmp)
+                if (raw != null) {
+                    handleScannedQrText(raw)
+                } else {
+                    appendLog("所选图片中未检测到有效二维码")
+                }
+            }
+        } catch (e: Exception) {
+            appendLog("读取图片失败：${e.message}")
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            showQrScannerDialog(withCamera = true)
+        } else {
+            appendLog("未授予相机权限，已切换为仅相册选图扫码")
+            showQrScannerDialog(withCamera = false)
+        }
+    }
+
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as TransferService.LocalBinder).getService()
             bound = true
             bindCallbacks()
+
+            // 同步服务冷启动阶段已生成的历史日志（包括“服务已监听端口...”）
+            val history = service?.getServiceLogs().orEmpty()
+            if (history.isNotEmpty() && logLines.isEmpty()) {
+                for (line in history.asReversed()) {
+                    appendLog(line)
+                }
+            }
+
             refreshAll()
             service?.reconnectLastPeerIfNeeded()
         }
@@ -77,10 +125,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshLocalIpAndQrIfNeeded()
         service?.reconnectLastPeerIfNeeded()
     }
 
     override fun onDestroy() {
+        closeCameraResources()
         if (bound) unbindService(conn)
         super.onDestroy()
     }
@@ -106,6 +156,8 @@ class MainActivity : ComponentActivity() {
         return (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     private fun buildUI() {
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
@@ -113,23 +165,50 @@ class MainActivity : ComponentActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
-        // 顶部卡片：左侧本机信息 + 右侧“保持屏幕常亮”复选框
+        // 顶部信息卡片：左侧二维码 + 中间本机 IP/配对码 + 右侧扫码图标与屏幕常亮开关（与 iOS 保持一致）
         val topCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 18, 20, 18)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             setBackgroundColor(cardBgColor)
         }
+
+        val qrSize = dp(78)
+        ivQrCode = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(qrSize, qrSize).apply {
+                rightMargin = dp(10)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        topCard.addView(ivQrCode)
+
         tvHeader = TextView(this).apply {
-            textSize = 15f
+            textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        topCard.addView(tvHeader)
+
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        btnScan = ImageButton(this).apply {
+            setImageResource(R.drawable.btn_scan)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                bottomMargin = dp(8)
+            }
+            contentDescription = "扫描二维码"
+            setOnClickListener { startQrScanFlow() }
+        }
         cbKeepScreenOn = CheckBox(this).apply {
-            text = "保持屏幕常亮"
-            textSize = 13f
+            text = "常亮"
+            textSize = 12f
             isChecked = false
             setOnCheckedChangeListener { _, isChecked ->
                 if (isChecked) {
@@ -139,14 +218,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        topCard.addView(tvHeader)
-        topCard.addView(cbKeepScreenOn)
+        rightCol.addView(btnScan)
+        rightCol.addView(cbKeepScreenOn)
+        topCard.addView(rightCol)
         root.addView(topCard)
 
-        // 手动连接区（移除端口框，加宽 IP 地址输入框与 6 位配对码框）
+        // 手动连接区
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(8), 0, dp(4))
         }
         etIp = EditText(this).apply {
             hint = "目标 IP 地址"
@@ -172,10 +252,10 @@ class MainActivity : ComponentActivity() {
         inputRow.addView(etIp); inputRow.addView(etCode); inputRow.addView(btnConnect)
         root.addView(inputRow)
 
-        // 发送按钮区
+        // 操作按钮栏
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8, 0, 12)
+            setPadding(0, dp(4), 0, dp(8))
         }
         val btnSendFiles = Button(this).apply {
             text = "传送文件"
@@ -202,7 +282,7 @@ class MainActivity : ComponentActivity() {
         progressLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(0, 4, 0, 12)
+            setPadding(0, dp(2), 0, dp(8))
         }
         tvProgress = TextView(this)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
@@ -213,43 +293,64 @@ class MainActivity : ComponentActivity() {
         progressLayout.addView(tvProgress); progressLayout.addView(progressBar); progressLayout.addView(btnAbort)
         root.addView(progressLayout)
 
-        // 局域网未配对设备列表
-        root.addView(TextView(this).apply {
+        // 中下部整体上下滚动区域：同层局域网设备 + 已配对/在线设备 + 运行日志框
+        mainScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            isFillViewport = true
+        }
+        val scrollContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        scrollContent.addView(TextView(this).apply {
             text = "同层局域网设备（点击填入）："
             textSize = 13f
             setTextColor(secondaryTextColor)
         })
         discoveredContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 4, 0, 4)
+            setPadding(0, dp(4), 0, dp(4))
         }
-        root.addView(discoveredContainer)
+        scrollContent.addView(discoveredContainer)
 
         // 已配对与在线设备列表
-        root.addView(TextView(this).apply {
+        scrollContent.addView(TextView(this).apply {
             text = "已配对 / 在线设备（最近连接排在首位）："
             textSize = 13f
             setTextColor(secondaryTextColor)
-            setPadding(0, 10, 0, 4)
+            setPadding(0, dp(8), 0, dp(4))
         })
-        peersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(peersContainer)
+        peersContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scrollContent.addView(peersContainer)
 
         // 底部常驻日志框（最新日志显示在第 1 行）
-        root.addView(TextView(this).apply {
+        scrollContent.addView(TextView(this).apply {
             text = "运行与接收日志（最新在首行）："
             textSize = 13f
             setTextColor(secondaryTextColor)
-            setPadding(0, 10, 0, 4)
+            setPadding(0, dp(10), 0, dp(4))
         })
-        tvLogs = TextView(this).apply { textSize = 12f }
-        logScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        tvLogs = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
             setBackgroundColor(cardBgColor)
-            setPadding(16, 16, 16, 16)
-            addView(tvLogs)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                // 左右留出空白边距方便手指上下滑动整个区域
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+            }
         }
-        root.addView(logScroll)
+        scrollContent.addView(tvLogs)
+        mainScroll.addView(scrollContent)
+        root.addView(mainScroll)
+
         setContentView(root)
     }
 
@@ -268,17 +369,46 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun appendLog(msg: String) {
-        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        logLines.addFirst("[$ts] $msg")
+        val line = if (msg.startsWith("[")) {
+            msg
+        } else {
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            "[$ts] $msg"
+        }
+        if (logLines.firstOrNull() == line) return
+        logLines.addFirst(line)
         while (logLines.size > 200) logLines.removeLast()
         tvLogs.text = logLines.joinToString("\n")
-        logScroll.post { logScroll.scrollTo(0, 0) }
+    }
+
+    private fun refreshLocalIpAndQrIfNeeded() {
+        val svc = service ?: return
+        val ipList = svc.getLocalIpAddresses()
+        val joined = ipList.joinToString("\n").ifEmpty { "未连接 Wi-Fi" }
+        val primaryIp = ipList.firstOrNull() ?: "127.0.0.1"
+        val qrKey = "$primaryIp:${Constants.DEFAULT_PORT}:${svc.identity.deviceName}"
+
+        if (joined != lastDisplayedIpJoined) {
+            lastDisplayedIpJoined = joined
+            tvHeader.text = "本机 IP：\n$joined\n配对码：【 ${svc.identity.pairCode} 】"
+        }
+        if (qrKey != cachedQrKey || cachedQrBitmap == null) {
+            cachedQrKey = qrKey
+            val payload = QrCodeHelper.buildEncryptedPayload(
+                primaryIp,
+                Constants.DEFAULT_PORT,
+                svc.identity.pairCode,
+                svc.identity.deviceName,
+                svc.identity.deviceId
+            )
+            cachedQrBitmap = QrCodeHelper.generateQrBitmapWithIcon(this, payload, dp(160))
+            cachedQrBitmap?.let { ivQrCode.setImageBitmap(it) }
+        }
     }
 
     private fun refreshAll() {
         val svc = service ?: return
-        val ips = svc.getLocalIpAddresses().joinToString(" / ").ifEmpty { "未连接 Wi-Fi" }
-        tvHeader.text = "本机 IP：$ips\n本机固定配对码：【 ${svc.identity.pairCode} 】"
+        refreshLocalIpAndQrIfNeeded()
 
         val savedPeers = svc.getSavedPeers()
         val activePeer = savedPeers.firstOrNull { it.connected }
@@ -292,6 +422,8 @@ class MainActivity : ComponentActivity() {
         etIp.isEnabled = !locked
         etCode.isEnabled = !locked
         btnConnect.isEnabled = !locked
+        btnScan.isEnabled = !locked
+        btnScan.alpha = if (locked) 0.4f else 1.0f
 
         refreshDiscovered()
 
@@ -301,7 +433,7 @@ class MainActivity : ComponentActivity() {
                 text = "暂无已配对设备"
                 textSize = 12f
                 alpha = 0.65f
-                setPadding(8, 8, 8, 8)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
             })
         } else {
             for (p in savedPeers) {
@@ -313,15 +445,24 @@ class MainActivity : ComponentActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(2), 0, dp(2))
                 }
                 val label = TextView(this).apply {
                     text = "$statusTag ${p.name}\n(${p.ip})"
+                    textSize = 13f
                     maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                // 紧凑按钮尺寸，与 iOS 端一致，避免挤压左侧机器名与 IP
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
+                    textSize = 12f
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
                     setOnClickListener {
                         if (p.connected) svc.disconnectPeer(p.deviceId)
                         else svc.connectToPeer(p.ip, if (p.port > 0) p.port else Constants.DEFAULT_PORT, p.pairCode)
@@ -329,6 +470,12 @@ class MainActivity : ComponentActivity() {
                 }
                 val btnDel = Button(this).apply {
                     text = "删除"
+                    textSize = 12f
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("确认删除配对")
@@ -350,10 +497,10 @@ class MainActivity : ComponentActivity() {
         val list = svc.getDiscoveredDevices()
         if (list.isEmpty()) {
             discoveredContainer.addView(TextView(this).apply {
-                text = "暂无未配对设备（跨路由请直接在上方输入 IP）"
+                text = "暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）"
                 textSize = 12f
                 alpha = 0.65f
-                setPadding(8, 8, 8, 8)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
             })
             return
         }
@@ -361,6 +508,7 @@ class MainActivity : ComponentActivity() {
         for (d in list) {
             val btn = Button(this).apply {
                 text = "${d.name} (${d.ip})"
+                textSize = 13f
                 setOnClickListener {
                     if (locked) return@setOnClickListener
                     etIp.setText(d.ip)
@@ -391,5 +539,180 @@ class MainActivity : ComponentActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    // ==================== 相机与相册扫码实现 ====================
+    private fun startQrScanFlow() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            showQrScannerDialog(withCamera = true)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun handleScannedQrText(raw: String) {
+        closeCameraResources()
+        activeScannerDialog?.dismiss()
+        activeScannerDialog = null
+
+        val decoded = QrCodeHelper.decodeEncryptedPayload(raw)
+        if (decoded != null) {
+            etIp.setText(decoded.ip)
+            etCode.setText(decoded.pairCode)
+            val label = decoded.deviceName.ifEmpty { decoded.ip }
+            appendLog("扫码识别成功：$label (${decoded.ip}:${decoded.port})")
+            service?.connectToPeer(decoded.ip, decoded.port, decoded.pairCode)
+        } else {
+            appendLog("无法识别该二维码：非本程序加密二维码")
+        }
+    }
+
+    private fun showQrScannerDialog(withCamera: Boolean) {
+        closeCameraResources()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+        }
+
+        if (withCamera) {
+            val previewSize = dp(260)
+            val textureView = TextureView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(previewSize, previewSize)
+            }
+            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    openBackCamera(st)
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    closeCameraResources()
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+            container.addView(textureView)
+        }
+
+        container.addView(TextView(this).apply {
+            text = if (withCamera) "请将镜头对准对方屏幕上的 MFiles 二维码，或点击下方从相册选择图片"
+                   else "请点击下方按钮从相册中选择 MFiles 二维码图片"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(4))
+        })
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("扫描设备二维码")
+            .setView(container)
+            .setPositiveButton("从相册选择") { _, _ ->
+                closeCameraResources()
+                galleryQrPicker.launch("image/*")
+            }
+            .setNegativeButton("取消") { _, _ ->
+                closeCameraResources()
+            }
+            .setOnDismissListener {
+                closeCameraResources()
+                activeScannerDialog = null
+            }
+            .create()
+
+        activeScannerDialog = dlg
+        dlg.show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openBackCamera(surfaceTexture: SurfaceTexture) {
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val camId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull() ?: return
+
+            val thread = HandlerThread("MFilesQrCam").apply { start() }
+            cameraThread = thread
+            val handler = Handler(thread.looper)
+
+            val handled = AtomicBoolean(false)
+            val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+            activeImageReader = reader
+
+            reader.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    if (handled.get()) return@setOnImageAvailableListener
+                    val yPlane = img.planes[0]
+                    val yBuf = yPlane.buffer
+                    val rowStride = yPlane.rowStride
+                    val pixelStride = yPlane.pixelStride
+                    val w = img.width
+                    val h = img.height
+                    val pixels = IntArray(w * h)
+                    for (row in 0 until h) {
+                        val rowOffset = row * rowStride
+                        for (col in 0 until w) {
+                            val idx = rowOffset + col * pixelStride
+                            if (idx < yBuf.limit()) {
+                                val yVal = yBuf.get(idx).toInt() and 0xFF
+                                pixels[row * w + col] = (0xFF shl 24) or (yVal shl 16) or (yVal shl 8) or yVal
+                            }
+                        }
+                    }
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.setPixels(pixels, 0, w, 0, 0, w, h)
+                    val decodedText = QrCodeHelper.decodeFromBitmap(bmp)
+                    if (decodedText != null && handled.compareAndSet(false, true)) {
+                        runOnUiThread { handleScannedQrText(decodedText) }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            surfaceTexture.setDefaultBufferSize(640, 480)
+            val previewSurface = Surface(surfaceTexture)
+
+            cm.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    activeCameraDevice = camera
+                    try {
+                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(previewSurface)
+                            addTarget(reader.surface)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                        }
+                        camera.createCaptureSession(listOf(previewSurface, reader.surface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    activeCaptureSession = session
+                                    try {
+                                        session.setRepeatingRequest(req.build(), null, handler)
+                                    } catch (_: Exception) {}
+                                }
+                                override fun onConfigureFailed(session: CameraCaptureSession) {}
+                            }, handler)
+                    } catch (_: Exception) {}
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                }
+            }, handler)
+        } catch (_: Exception) {}
+    }
+
+    private fun closeCameraResources() {
+        try { activeCaptureSession?.close() } catch (_: Exception) {}
+        activeCaptureSession = null
+        try { activeCameraDevice?.close() } catch (_: Exception) {}
+        activeCameraDevice = null
+        try { activeImageReader?.close() } catch (_: Exception) {}
+        activeImageReader = null
+        try { cameraThread?.quitSafely() } catch (_: Exception) {}
+        cameraThread = null
     }
 }

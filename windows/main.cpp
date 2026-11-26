@@ -15,6 +15,7 @@
 #include "Crypto.h"
 #include "Config.h"
 #include "NetworkEngine.h"
+#include "QrCodeGen.h"
 #include "resource.h"
 
 #pragma comment(lib, "comctl32.lib")
@@ -49,12 +50,53 @@ namespace {
     HWND g_hProgressWnd = nullptr;
     HICON g_hColorIcon  = nullptr;
     HICON g_hGrayIcon   = nullptr;
+    HBITMAP g_hCachedQrBmp = nullptr;
+    std::string g_cachedQrKey;
     NOTIFYICONDATAW g_nid{};
 
     // 剪贴板序列号 + 归一化内容比对 + 写入冷却期，彻底杜绝自动误弹出发送窗口
     std::string g_lastKnownClipNorm;
     DWORD       g_lastClipSeq = 0;
     uint64_t    g_ignoreClipUntilTick = 0;
+
+    std::string GetJoinedLocalIps() {
+        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
+        std::string joined;
+        for (size_t i = 0; i < ips.size(); ++i) {
+            if (i) joined += " / ";
+            joined += ips[i];
+        }
+        return joined.empty() ? "127.0.0.1" : joined;
+    }
+
+    HBITMAP GetOrUpdateCachedQrBitmap(int sizePx) {
+        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
+        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+        uint16_t port = AppConfig::Instance().GetListenPort();
+        auto id = NetworkEngine::Instance().GetIdentity();
+        std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(sizePx);
+        if (g_hCachedQrBmp && g_cachedQrKey == key) {
+            return g_hCachedQrBmp;
+        }
+        if (g_hCachedQrBmp) {
+            DeleteObject(g_hCachedQrBmp);
+            g_hCachedQrBmp = nullptr;
+        }
+        std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName, id.deviceId);
+        g_hCachedQrBmp = RenderQrCodeBitmapWithIcon(payload, sizePx, g_hColorIcon);
+        g_cachedQrKey = key;
+        return g_hCachedQrBmp;
+    }
+
+    std::wstring BuildNoPeerPromptWithLocalInfo() {
+        std::string ipJoined = GetJoinedLocalIps();
+        uint16_t port = AppConfig::Instance().GetListenPort();
+        std::string code = NetworkEngine::Instance().GetIdentity().pairCode;
+        return L"当前没有已连接的设备。\n\n可在手机端输入以下信息或打开“连接与设备管理”扫码连接：\n"
+               L"本机 IP：" + Utf8ToWide(ipJoined) + L"\n"
+               L"监听端口：" + std::to_wstring(port) + L"\n"
+               L"本机固定配对码：【 " + Utf8ToWide(code) + L" 】";
+    }
 
     // 多设备发送确认上下文
     enum class PendingActionType { None, SendFiles, SendClipboard };
@@ -366,7 +408,7 @@ namespace {
         if (files.empty()) return;
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
-            ShowForegroundMessageBox(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+            ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
             return;
         }
         if (peers.size() == 1) {
@@ -384,7 +426,7 @@ namespace {
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
             if (showNoPeerAlert) {
-                ShowForegroundMessageBox(g_hMainWnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+                ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
             }
             return;
         }
@@ -490,10 +532,33 @@ namespace {
     constexpr int IDC_BTN_DISCONN = 508;
     constexpr int IDC_BTN_DELPEER = 509;
     constexpr int IDC_LOG_EDIT    = 510;
+    constexpr int IDC_QR_PIC      = 511;
+    constexpr int IDC_INFO_IP     = 512;
+    constexpr int IDC_INFO_CODE   = 513;
     HFONT g_hConnFont = nullptr;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
     std::vector<PeerDisplayItem>  g_uiMergedPeers;
+    std::string                   g_lastConnectDlgIpJoined;
+
+    void RefreshConnectHeaderAndQr(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        UINT dpi = GetWindowDpiSafe(hwnd);
+        std::string ipJoined = GetJoinedLocalIps();
+        bool ipChanged = (ipJoined != g_lastConnectDlgIpJoined);
+        g_lastConnectDlgIpJoined = ipJoined;
+
+        auto id = NetworkEngine::Instance().GetIdentity();
+        SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_IP), (L"本机 IP：" + Utf8ToWide(ipJoined)).c_str());
+        std::wstring codeLine = L"监听端口：" + std::to_wstring(AppConfig::Instance().GetListenPort()) +
+            L"    本机固定配对码：【 " + Utf8ToWide(id.pairCode) + L" 】";
+        SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_CODE), codeLine.c_str());
+
+        if (ipChanged || !g_hCachedQrBmp) {
+            HBITMAP hBmp = GetOrUpdateCachedQrBitmap(DpiScale(92, dpi));
+            SendMessageW(GetDlgItem(hwnd, IDC_QR_PIC), STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(hBmp));
+        }
+    }
 
     void RefreshConnectLogs(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
@@ -565,79 +630,85 @@ namespace {
             if (g_hConnFont) DeleteObject(g_hConnFont);
             g_hConnFont = CreateDpiFont(dpi);
 
-            auto id = NetworkEngine::Instance().GetIdentity();
-            auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-            std::string ipJoined;
-            for (size_t i = 0; i < ips.size(); ++i) {
-                if (i) ipJoined += " / ";
-                ipJoined += ips[i];
-            }
-            if (ipJoined.empty()) ipJoined = "127.0.0.1";
-            std::wstring infoLine = L"本机 IP：" + Utf8ToWide(ipJoined) +
-                L"    监听端口：" + std::to_wstring(AppConfig::Instance().GetListenPort()) +
-                L"    本机固定配对码：【 " + Utf8ToWide(id.pairCode) + L" 】";
-            CreateWindowExW(0, L"STATIC", infoLine.c_str(), WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(530, dpi), DpiScale(22, dpi),
+            g_lastConnectDlgIpJoined.clear();
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", nullptr,
+                WS_CHILD | WS_VISIBLE | SS_BITMAP | SS_CENTERIMAGE,
+                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(96, dpi), DpiScale(96, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_QR_PIC), g_hInst, nullptr);
+
+            CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                DpiScale(122, dpi), DpiScale(18, dpi), DpiScale(422, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_INFO_IP), g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                DpiScale(122, dpi), DpiScale(46, dpi), DpiScale(422, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_INFO_CODE), g_hInst, nullptr);
+            CreateWindowExW(0, L"STATIC", L"使用手机端 MFiles 扫描左侧二维码即可直接配对连接", WS_CHILD | WS_VISIBLE,
+                DpiScale(122, dpi), DpiScale(74, dpi), DpiScale(422, dpi), DpiScale(22, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未配对设备（双击自动填入下方）：", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(42, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
+                DpiScale(14, dpi), DpiScale(118, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                DpiScale(14, dpi), DpiScale(66, dpi), DpiScale(530, dpi), DpiScale(84, dpi),
+                DpiScale(14, dpi), DpiScale(142, dpi), DpiScale(530, dpi), DpiScale(84, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_DISC_LIST), g_hInst, nullptr);
 
-            // 移除端口框，加宽 IP 地址输入框
             CreateWindowExW(0, L"STATIC", L"IP 地址：", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(164, dpi), DpiScale(72, dpi), DpiScale(22, dpi),
+                DpiScale(14, dpi), DpiScale(240, dpi), DpiScale(72, dpi), DpiScale(22, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                DpiScale(88, dpi), DpiScale(161, dpi), DpiScale(195, dpi), DpiScale(25, dpi),
+                DpiScale(88, dpi), DpiScale(237, dpi), DpiScale(195, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"6位配对码：", WS_CHILD | WS_VISIBLE,
-                DpiScale(294, dpi), DpiScale(164, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
+                DpiScale(294, dpi), DpiScale(240, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                DpiScale(378, dpi), DpiScale(161, dpi), DpiScale(82, dpi), DpiScale(25, dpi),
+                DpiScale(378, dpi), DpiScale(237, dpi), DpiScale(82, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CODE), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"配对连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                DpiScale(468, dpi), DpiScale(160, dpi), DpiScale(76, dpi), DpiScale(27, dpi),
+                DpiScale(468, dpi), DpiScale(236, dpi), DpiScale(76, dpi), DpiScale(27, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"已配对 / 在线设备（最近连接排在首位，支持手动断开）：", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(198, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
+                DpiScale(14, dpi), DpiScale(274, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                DpiScale(14, dpi), DpiScale(222, dpi), DpiScale(530, dpi), DpiScale(105, dpi),
+                DpiScale(14, dpi), DpiScale(298, dpi), DpiScale(530, dpi), DpiScale(105, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PEER_LIST), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"连接选中设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(14, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(14, dpi), DpiScale(412, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_RECONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"断开选中连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(140, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(140, dpi), DpiScale(412, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DISCONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"删除配对记录", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(266, dpi), DpiScale(336, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(266, dpi), DpiScale(412, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"运行与收发日志（最新消息在首行）：", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(376, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
+                DpiScale(14, dpi), DpiScale(452, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                DpiScale(14, dpi), DpiScale(400, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
+                DpiScale(14, dpi), DpiScale(476, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_LOG_EDIT), g_hInst, nullptr);
 
             ApplyFontToChildren(hwnd, g_hConnFont);
+            RefreshConnectHeaderAndQr(hwnd);
             RefreshConnectWindowLists(hwnd);
             RefreshConnectLogs(hwnd);
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                RefreshConnectHeaderAndQr(hwnd);
+            }
+            return 0;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
@@ -784,9 +855,14 @@ namespace {
                     ShowForegroundMessageBox(hwnd, L"请输入有效的保存目录和端口号（1~65535）。", L"MFiles", MB_ICONWARNING);
                     return 0;
                 }
+                DWORD dirAttr = GetFileAttributesW(dir);
+                if (dirAttr == INVALID_FILE_ATTRIBUTES || (dirAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    ShowForegroundMessageBox(hwnd, L"文件保存目录不存在，请重新选择或输入已存在的有效文件夹路径。", L"MFiles", MB_ICONWARNING);
+                    SetFocus(GetDlgItem(hwnd, IDC_SET_DIR));
+                    return 0;
+                }
                 bool autoClip = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOCLIP), BM_GETCHECK, 0, 0) == BST_CHECKED);
                 bool autoStart = (SendMessageW(GetDlgItem(hwnd, IDC_SET_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED);
-                CreateDirectoryW(dir, nullptr);
                 AppConfig::Instance().SetSaveDir(dir);
                 AppConfig::Instance().SetListenPort(static_cast<uint16_t>(port));
                 AppConfig::Instance().SetAutoSendClipboard(autoClip);
@@ -923,7 +999,7 @@ namespace {
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-                    RECT wrc = CalcWindowRectForClient(558, 530, style, 0, dpi);
+                    RECT wrc = CalcWindowRectForClient(558, 606, style, 0, dpi);
                     int w = wrc.right - wrc.left;
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
@@ -931,6 +1007,7 @@ namespace {
                     g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"MFiles - 连接与设备管理",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
+                    RefreshConnectHeaderAndQr(g_hConnectWnd);
                     RefreshConnectWindowLists(g_hConnectWnd);
                     RefreshConnectLogs(g_hConnectWnd);
                 } else {
@@ -941,7 +1018,7 @@ namespace {
             } else if (id == IDM_SEND_CLIP) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (peers.empty()) {
-                    ShowForegroundMessageBox(hwnd, L"当前没有已连接的设备，请先点击托盘菜单中的“连接与设备管理...”进行配对连接。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
                 std::string clip;
@@ -1025,6 +1102,10 @@ namespace {
             RemoveClipboardFormatListener(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             NetworkEngine::Instance().Stop();
+            if (g_hCachedQrBmp) {
+                DeleteObject(g_hCachedQrBmp);
+                g_hCachedQrBmp = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         }

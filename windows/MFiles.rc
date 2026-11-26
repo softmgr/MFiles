@@ -19,7 +19,7 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "MFiles"
-            VALUE "FileDescription", "MFiles 跨路由文件与剪贴板互通"
+            VALUE "FileDescription", "MFiles 跨路由局域网文件与剪贴板互通"
             VALUE "FileVersion", "1.0.0.0"
             VALUE "InternalName", "MFiles"
             VALUE "OriginalFilename", "MFiles.exe"
