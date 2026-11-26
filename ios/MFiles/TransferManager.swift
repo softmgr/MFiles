@@ -1066,6 +1066,9 @@ final class TransferManager: ObservableObject {
     private func loadSavedPeers() {
         if let data = UserDefaults.standard.data(forKey: savedPeersKey),
            var list = try? JSONDecoder().decode([PeerInfo].self, from: data) {
+            if list.count > Constants.MAX_SAVED_PEERS {
+                list = Array(list.prefix(Constants.MAX_SAVED_PEERS))
+            }
             // 冷启动时所有设备初始连接状态必须强制置为 false
             for i in list.indices {
                 list[i].connected = false
@@ -1095,6 +1098,9 @@ final class TransferManager: ObservableObject {
             self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
             // 最近连接的设备插入首位
             self.savedPeers.insert(updated, at: 0)
+            if self.savedPeers.count > Constants.MAX_SAVED_PEERS {
+                self.savedPeers.removeLast(self.savedPeers.count - Constants.MAX_SAVED_PEERS)
+            }
             self.persistSavedPeers(self.savedPeers)
             self.refreshDeviceListsUI()
         }

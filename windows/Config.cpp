@@ -86,6 +86,10 @@ void AppConfig::Load() {
             savedPeers_.push_back(p);
         }
     }
+    // savedPeers_ 始终按**最近连接时间**从新到旧排列，超出 MAX_SAVED_PEERS 台时直接移除末尾最久未连接的设备
+    if (savedPeers_.size() > MFilesConst::MAX_SAVED_PEERS) {
+        savedPeers_.resize(MFilesConst::MAX_SAVED_PEERS);
+    }
 }
 
 void AppConfig::Save() {
@@ -176,8 +180,11 @@ void AppConfig::UpsertSavedPeer(const PeerInfo& peer) {
         std::remove_if(savedPeers_.begin(), savedPeers_.end(),
             [&](const PeerInfo& p) { return p.deviceId == clean.deviceId; }),
         savedPeers_.end());
-    // 最近连接的设备插入首位
+    // 每次连接（含重连）均将该设备移至首位，确保末尾始终为距离现在最久未连接的设备
     savedPeers_.insert(savedPeers_.begin(), clean);
+    while (savedPeers_.size() > MFilesConst::MAX_SAVED_PEERS) {
+        savedPeers_.pop_back();
+    }
     Save();
 }
 

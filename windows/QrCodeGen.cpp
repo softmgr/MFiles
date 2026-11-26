@@ -316,42 +316,36 @@ std::string BuildEncryptedQrPayload(
 HBITMAP RenderQrCodeBitmapWithIcon(const std::string& text, int targetSizePx, HICON hCenterIcon) {
     std::vector<uint8_t> mod;
     int qrSize = 0;
-    if (!EncodeQrMatrix(text, mod, qrSize) || qrSize <= 0) return nullptr;
+    if (!EncodeQrMatrix(text, mod, qrSize) || qrSize <= 0 || targetSizePx <= 0) return nullptr;
 
-    int quietModules = qrSize + 2; // 1 格极窄白边，让点阵最大化铺满显示区
-    int rawScale = std::max(2, targetSizePx / quietModules);
-    int rawSize = quietModules * rawScale;
+    // 创建 32 位 BGRA DIBSection，确保每个像素都带有不透明 Alpha=0xFF，彻底避免 CommonControls v6 下变成全透明
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = targetSizePx;
+    bi.bmiHeader.biHeight      = -targetSizePx; // 自顶向下
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
 
+    uint32_t* pBits = nullptr;
     HDC hdcScreen = GetDC(nullptr);
-    HDC hdcRaw = CreateCompatibleDC(hdcScreen);
-    HBITMAP hRawBmp = CreateCompatibleBitmap(hdcScreen, rawSize, rawSize);
-    HGDIOBJ hOldRaw = SelectObject(hdcRaw, hRawBmp);
-
-    HBRUSH hWhite = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
-    HBRUSH hBlack = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    RECT rcRaw{ 0, 0, rawSize, rawSize };
-    FillRect(hdcRaw, &rcRaw, hWhite);
-
-    for (int r = 0; r < qrSize; ++r) {
-        for (int c = 0; c < qrSize; ++c) {
-            if (mod[r * qrSize + c]) {
-                RECT cell{
-                    (c + 1) * rawScale,
-                    (r + 1) * rawScale,
-                    (c + 2) * rawScale,
-                    (r + 2) * rawScale
-                };
-                FillRect(hdcRaw, &cell, hBlack);
-            }
-        }
+    HBITMAP hBmp = CreateDIBSection(hdcScreen, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&pBits), nullptr, 0);
+    if (!hBmp || !pBits) {
+        if (hBmp) DeleteObject(hBmp);
+        ReleaseDC(nullptr, hdcScreen);
+        return nullptr;
     }
 
-    // 缩放到精确 targetSizePx × targetSizePx，确保在 STATIC 控件中铺满显示
-    HDC hdcFinal = CreateCompatibleDC(hdcScreen);
-    HBITMAP hFinalBmp = CreateCompatibleBitmap(hdcScreen, targetSizePx, targetSizePx);
-    HGDIOBJ hOldFinal = SelectObject(hdcFinal, hFinalBmp);
-    SetStretchBltMode(hdcFinal, COLORONCOLOR);
-    StretchBlt(hdcFinal, 0, 0, targetSizePx, targetSizePx, hdcRaw, 0, 0, rawSize, rawSize, SRCCOPY);
+    int quietModules = qrSize + 2; // 1 格极窄白边
+    for (int y = 0; y < targetSizePx; ++y) {
+        int my = (y * quietModules) / targetSizePx - 1;
+        uint32_t* row = pBits + y * targetSizePx;
+        for (int x = 0; x < targetSizePx; ++x) {
+            int mx = (x * quietModules) / targetSizePx - 1;
+            bool isDark = (my >= 0 && my < qrSize && mx >= 0 && mx < qrSize && mod[my * qrSize + mx] != 0);
+            row[x] = isDark ? 0xFF000000u : 0xFFFFFFFFu;
+        }
+    }
 
     if (hCenterIcon) {
         int iconSize = static_cast<int>(targetSizePx * 0.18);
@@ -359,16 +353,27 @@ HBITMAP RenderQrCodeBitmapWithIcon(const std::string& text, int targetSizePx, HI
         int boxSize = iconSize + pad * 2;
         int bx = (targetSizePx - boxSize) / 2;
         int by = (targetSizePx - boxSize) / 2;
-        RECT rcIconBg{ bx, by, bx + boxSize, by + boxSize };
-        FillRect(hdcFinal, &rcIconBg, hWhite);
-        DrawIconEx(hdcFinal, bx + pad, by + pad, hCenterIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+
+        for (int y = by; y < by + boxSize && y < targetSizePx; ++y) {
+            if (y < 0) continue;
+            for (int x = bx; x < bx + boxSize && x < targetSizePx; ++x) {
+                if (x >= 0) pBits[y * targetSizePx + x] = 0xFFFFFFFFu;
+            }
+        }
+
+        HDC hdcMem = CreateCompatibleDC(hdcScreen);
+        HGDIOBJ hOld = SelectObject(hdcMem, hBmp);
+        DrawIconEx(hdcMem, bx + pad, by + pad, hCenterIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        SelectObject(hdcMem, hOld);
+        DeleteDC(hdcMem);
+
+        // 强制将所有像素的 Alpha 通道设为 0xFF，防止 GDI 绘制使背景或点阵变为透明
+        size_t totalPixels = static_cast<size_t>(targetSizePx) * static_cast<size_t>(targetSizePx);
+        for (size_t i = 0; i < totalPixels; ++i) {
+            pBits[i] |= 0xFF000000u;
+        }
     }
 
-    SelectObject(hdcFinal, hOldFinal);
-    DeleteDC(hdcFinal);
-    SelectObject(hdcRaw, hOldRaw);
-    DeleteObject(hRawBmp);
-    DeleteDC(hdcRaw);
     ReleaseDC(nullptr, hdcScreen);
-    return hFinalBmp;
+    return hBmp;
 }

@@ -14,4 +14,5 @@ namespace MFilesConst {
     constexpr size_t   FILE_CHUNK_SIZE    = 1024 * 1024;     // 文件分片大小 1MB
     constexpr int      HEARTBEAT_SEC      = 3;      // NAT 映射保活心跳间隔（秒）
     constexpr int      RECV_TIMEOUT_SEC   = 18;     // 心跳超时断线判定（秒）
+    constexpr size_t   MAX_SAVED_PEERS    = 100;    // 已配对设备上限常量
 }

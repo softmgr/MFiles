@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ivQrCode: ImageView
     private lateinit var tvHeader: TextView
     private lateinit var btnScan: ImageButton
-    private lateinit var swKeepScreenOn: Switch
+    private lateinit var cbKeepScreenOn: CheckBox
     private lateinit var etIp: EditText
     private lateinit var etCode: EditText
     private lateinit var btnConnect: Button
@@ -226,12 +226,23 @@ class MainActivity : ComponentActivity() {
         }
         val tvKeepLabel = TextView(this).apply {
             text = "常亮"
-            textSize = 12f
+            textSize = 12.5f
             setTextColor(secondaryTextColor)
-            setPadding(0, 0, dp(4), 0)
+            setPadding(0, 0, dp(2), 0)
+            setOnClickListener { cbKeepScreenOn.performClick() }
         }
-        swKeepScreenOn = Switch(this).apply {
+        cbKeepScreenOn = CheckBox(this).apply {
+            text = ""
             isChecked = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
             setOnCheckedChangeListener { _, isChecked ->
                 if (isChecked) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -241,7 +252,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         keepRow.addView(tvKeepLabel)
-        keepRow.addView(swKeepScreenOn)
+        keepRow.addView(cbKeepScreenOn)
 
         rightCol.addView(btnScan)
         rightCol.addView(keepRow)
@@ -515,18 +526,20 @@ class MainActivity : ComponentActivity() {
                     textSize = 13.5f
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        rightMargin = dp(6)
+                    }
                 }
                 // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
-                val btnHeight = dp(38)
+                val btnHeight = dp(44)
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
                     textSize = 13.5f
-                    minWidth = 0
-                    minimumWidth = 0
-                    setPadding(dp(14), 0, dp(14), 0)
+                    minWidth = dp(52)
+                    minimumWidth = dp(52)
+                    setPadding(dp(10), 0, dp(10), 0)
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight).apply {
-                        rightMargin = dp(6)
+                        rightMargin = dp(4)
                     }
                     setOnClickListener {
                         if (p.connected) svc.disconnectPeer(p.deviceId)
@@ -536,9 +549,9 @@ class MainActivity : ComponentActivity() {
                 val btnDel = Button(this).apply {
                     text = "删除"
                     textSize = 13.5f
-                    minWidth = 0
-                    minimumWidth = 0
-                    setPadding(dp(12), 0, dp(12), 0)
+                    minWidth = dp(52)
+                    minimumWidth = dp(52)
+                    setPadding(dp(10), 0, dp(10), 0)
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight)
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)

@@ -13,4 +13,5 @@ enum Constants {
     static let FILE_CHUNK_SIZE: Int       = 1024 * 1024
     static let HEARTBEAT_SEC: TimeInterval = 3.0
     static let RECV_TIMEOUT_SEC: TimeInterval = 18.0
+    static let MAX_SAVED_PEERS = 100
 }

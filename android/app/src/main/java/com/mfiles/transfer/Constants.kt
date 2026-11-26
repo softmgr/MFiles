@@ -12,4 +12,5 @@ object Constants {
     const val FILE_CHUNK_SIZE: Int    = 1024 * 1024
     const val HEARTBEAT_MS: Long      = 3000L
     const val RECV_TIMEOUT_MS: Long   = 18000L
+    const val MAX_SAVED_PEERS = 100
 }

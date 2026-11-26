@@ -267,13 +267,16 @@ namespace {
 
     void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg) {
         if (!g_hMainWnd) return;
-        g_nid.uFlags = NIF_INFO;
+        g_nid.uFlags = NIF_ICON | NIF_INFO;
+        g_nid.hIcon = g_hColorIcon;
         wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(g_nid.szInfo, msg.c_str(), _TRUNCATE);
         g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
         g_nid.hBalloonIcon = g_hColorIcon;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-        UpdateTrayAppearance();
+
+        // 延迟 300ms 再恢复未连接时的灰色托盘状态，确保系统通知横幅已截取全彩标题图标
+        SetTimer(g_hMainWnd, 9001, 300, nullptr);
     }
 
     bool TryOpenClipboardRetry(HWND hOwner) {
@@ -632,6 +635,11 @@ namespace {
 
     void ToggleQrZoom(HWND hwnd, bool zoom) {
         g_qrZoomed = zoom;
+        if (zoom) {
+            // 立即将焦点从下方的 LISTBOX/EDIT 移回主窗口，防止焦点控件穿帮遮挡大图
+            SetFocus(hwnd);
+        }
+
         RECT rcClient{};
         GetClientRect(hwnd, &rcClient);
         int cw = rcClient.right - rcClient.left;
@@ -652,7 +660,6 @@ namespace {
             int qrDim = std::min(cw, ch) - DpiScale(36, dpi);
             int x = (cw - qrDim) / 2;
             int y = (ch - qrDim) / 2;
-            SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
             if (g_hZoomedQrBmp) {
                 DeleteObject(g_hZoomedQrBmp);
                 g_hZoomedQrBmp = nullptr;
@@ -663,14 +670,15 @@ namespace {
             std::string payload = BuildEncryptedQrPayload(primaryIp, AppConfig::Instance().GetListenPort(), id.pairCode, id.deviceName);
             g_hZoomedQrBmp = RenderQrCodeBitmapWithIcon(payload, qrDim, g_hColorIcon);
             SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_hZoomedQrBmp));
+            SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
         } else {
             int smallDim = DpiScale(106, dpi);
-            SetWindowPos(hQr, nullptr, DpiScale(14, dpi), DpiScale(12, dpi), smallDim, smallDim, SWP_NOZORDER | SWP_SHOWWINDOW);
+            SetWindowPos(hQr, HWND_TOP, DpiScale(14, dpi), DpiScale(12, dpi), smallDim, smallDim, SWP_SHOWWINDOW);
             HBITMAP hSmall = GetOrUpdateCachedQrBitmap(smallDim);
             SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(hSmall));
             RefreshConnectHeaderAndQr(hwnd);
         }
-        InvalidateRect(hwnd, nullptr, TRUE);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1061,6 +1069,13 @@ namespace {
             DispatchClipboardWithTargetCheck(rawClip, false);
             return 0;
         }
+
+        case WM_TIMER:
+            if (wParam == 9001) {
+                KillTimer(hwnd, 9001);
+                UpdateTrayAppearance();
+            }
+            return 0;
 
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP) {

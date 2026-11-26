@@ -753,6 +753,9 @@ class TransferService : Service() {
         val newList = oldList.filter { it.deviceId != peer.deviceId }.toMutableList()
         // 最近连接的设备插入首位
         newList.add(0, merged)
+        while (newList.size > Constants.MAX_SAVED_PEERS) {
+            newList.removeAt(newList.lastIndex)
+        }
         val arr = JSONArray()
         newList.forEach {
             arr.put(JSONObject().apply {
