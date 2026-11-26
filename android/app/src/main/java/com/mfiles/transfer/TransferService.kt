@@ -274,11 +274,21 @@ class TransferService : Service() {
                                                 write(Constants.DEFAULT_PORT and 0xFF)
                                                 write(0)
                                                 write(ownB.size); write(ownB)
-                                                write(0x01)
+                                                write(0x02) // 0x02 = 离线解除配对同步探测
                                             }.toByteArray()
-                                            if (sendEncryptedFrame(tmp, req) && recvEncryptedFrame(inStm) != null) {
-                                                sendEncryptedFrame(tmp, byteArrayOf(0x0A))
-                                                try { Thread.sleep(30) } catch (_: Exception) {}
+                                            if (sendEncryptedFrame(tmp, req)) {
+                                                val ack = recvEncryptedFrame(inStm)
+                                                if (ack != null && ack.size >= 2 && ack[0] == 0x02.toByte()) {
+                                                    val st = ack[1].toInt() and 0xFF
+                                                    if (st == 0x00) {
+                                                        if (sendEncryptedFrame(tmp, byteArrayOf(0x0A))) {
+                                                            try { Thread.sleep(30) } catch (_: Exception) {}
+                                                            clearPeerUnpaired(devId)
+                                                        }
+                                                    } else if (st == 0x03) {
+                                                        clearPeerUnpaired(devId)
+                                                    }
+                                                }
                                             }
                                             closeSession(tmp)
                                         } catch (_: Exception) {}
@@ -518,11 +528,48 @@ class TransferService : Service() {
                     pos += ownLen
                 }
             }
-            val peerIsReconnect = if (pos < req.size) (req[pos].toInt() != 0) else true
+            val peerMode = if (pos < req.size) (req[pos].toInt() and 0xFF) else 0x01
+
+            fun sendAck(st: Int) {
+                val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+                val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
+                val ack = ByteArrayOutputStream().apply {
+                    write(0x02)
+                    write(st)
+                    write(idB.size); write(idB)
+                    write(nmB.size); write(nmB)
+                    write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                    write(Constants.DEFAULT_PORT and 0xFF)
+                    write(ownB.size); write(ownB)
+                }.toByteArray()
+                sendEncryptedFrame(tempSess, ack)
+            }
+
+            if (peerMode == 0x02) {
+                val saved = getSavedPeers().find { it.deviceId == pId }
+                if (saved != null) {
+                    sendAck(0x00)
+                    val nextPkt = recvEncryptedFrame(inStream)
+                    if (nextPkt != null && nextPkt.isNotEmpty() && (nextPkt[0].toInt() and 0xFF) == 0x0A) {
+                        removePeerLocally(pId)
+                        log("对方已解除配对：$pNm")
+                        onPeersUpdated?.invoke()
+                        onDiscoveryUpdated?.invoke()
+                    }
+                } else {
+                    sendAck(0x03)
+                }
+                closeSession(tempSess)
+                return
+            }
 
             val wasUnpaired = isPeerUnpaired(pId)
             val ackStatus = when {
-                wasUnpaired && peerIsReconnect -> 0x02
+                wasUnpaired && peerMode == 0x01 -> {
+                    clearPeerUnpaired(pId)
+                    0x02
+                }
                 else -> {
                     val saved = getSavedPeers().find { it.deviceId == pId }
                     val ok = (recvCode == identity.pairCode) || (saved != null && !wasUnpaired)
@@ -533,19 +580,7 @@ class TransferService : Service() {
                 }
             }
 
-            val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
-            val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
-            val ack = ByteArrayOutputStream().apply {
-                write(0x02)
-                write(ackStatus)
-                write(idB.size); write(idB)
-                write(nmB.size); write(nmB)
-                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                write(Constants.DEFAULT_PORT and 0xFF)
-                write(ownB.size); write(ownB)
-            }.toByteArray()
-            sendEncryptedFrame(tempSess, ack)
+            sendAck(ackStatus)
             if (ackStatus != 0) {
                 if (ackStatus == 0x01) log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
                 closeSession(tempSess); return
@@ -596,7 +631,8 @@ class TransferService : Service() {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("MFiles", text))
                     triggerHaptic()
-                    log("已接收来自 ${tempSess.info.name} 的剪贴板（${text.length} 字符）")
+                    val charCount = text.codePointCount(0, text.length)
+                    log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
                 0x04 -> {
                     tempSess.recvTaskId = bb.long

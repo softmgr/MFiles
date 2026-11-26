@@ -317,8 +317,9 @@ namespace {
         CloseClipboard();
     }
 
-    // ==================== 1. 多设备发送确认小窗口 ====================
+    // ==================== 1. 多设备发送确认小窗口（支持多选与反选） ====================
     constexpr int IDC_TARGET_LIST   = 301;
+    constexpr int IDC_BTN_INVERT    = 302;
     HFONT g_hTargetFont = nullptr;
 
     LRESULT CALLBACK TargetSelectProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -328,32 +329,49 @@ namespace {
             if (g_hTargetFont) DeleteObject(g_hTargetFont);
             g_hTargetFont = CreateDpiFont(dpi);
 
-            CreateWindowExW(0, L"STATIC", L"当前连接了多台设备，请选择要发送的目标设备（可多选）：",
-                WS_CHILD | WS_VISIBLE, DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(350, dpi), DpiScale(22, dpi),
+            CreateWindowExW(0, L"STATIC", L"请选择要接收的已连接设备（支持多选）：",
+                WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(14, dpi), DpiScale(340, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
+
             HWND hList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_MULTIPLESEL | LBS_NOINTEGRALHEIGHT,
-                DpiScale(14, dpi), DpiScale(40, dpi), DpiScale(350, dpi), DpiScale(140, dpi),
+                DpiScale(14, dpi), DpiScale(40, dpi), DpiScale(340, dpi), DpiScale(150, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_TARGET_LIST), g_hInst, nullptr);
+
             for (size_t i = 0; i < g_pendingSend.candidates.size(); ++i) {
                 const auto& p = g_pendingSend.candidates[i];
-                std::wstring item = Utf8ToWide(p.name + " (" + p.ip + ")");
-                SendMessageW(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+                std::wstring line = Utf8ToWide(p.name + "  (" + p.ip + ")");
+                SendMessageW(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
                 SendMessageW(hList, LB_SETSEL, TRUE, static_cast<LPARAM>(i)); // 默认全选
             }
+
+            CreateWindowExW(0, L"BUTTON", L"反选", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                DpiScale(14, dpi), DpiScale(202, dpi), DpiScale(76, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_INVERT), g_hInst, nullptr);
+
             CreateWindowExW(0, L"BUTTON", L"确认发送", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                DpiScale(174, dpi), DpiScale(192, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                DpiScale(184, dpi), DpiScale(202, dpi), DpiScale(86, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDOK), g_hInst, nullptr);
+
             CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(274, dpi), DpiScale(192, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                DpiScale(278, dpi), DpiScale(202, dpi), DpiScale(76, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDCANCEL), g_hInst, nullptr);
+
             ApplyFontToChildren(hwnd, g_hTargetFont);
             SetFocus(hList);
             return 0;
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == IDOK) {
+            if (id == IDC_BTN_INVERT) {
+                HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
+                int count = static_cast<int>(SendMessageW(hList, LB_GETCOUNT, 0, 0));
+                for (int i = 0; i < count; ++i) {
+                    BOOL isSel = (SendMessageW(hList, LB_GETSEL, i, 0) > 0);
+                    SendMessageW(hList, LB_SETSEL, isSel ? FALSE : TRUE, i);
+                }
+            } else if (id == IDOK) {
                 HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
                 std::vector<std::string> selectedIds;
                 for (size_t i = 0; i < g_pendingSend.candidates.size(); ++i) {
@@ -362,7 +380,7 @@ namespace {
                     }
                 }
                 if (selectedIds.empty()) {
-                    ShowForegroundMessageBox(hwnd, L"请至少选择一台目标设备。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"请至少选择一台接收设备。", L"MFiles", MB_ICONINFORMATION);
                     return 0;
                 }
                 if (g_pendingSend.type == PendingActionType::SendFiles) {
@@ -370,16 +388,13 @@ namespace {
                 } else if (g_pendingSend.type == PendingActionType::SendClipboard) {
                     NetworkEngine::Instance().SendClipboardToTargets(g_pendingSend.clipboardText, selectedIds);
                 }
-                g_pendingSend.type = PendingActionType::None;
                 DestroyWindow(hwnd);
             } else if (id == IDCANCEL) {
-                g_pendingSend.type = PendingActionType::None;
                 DestroyWindow(hwnd);
             }
             return 0;
         }
         case WM_CLOSE:
-            g_pendingSend.type = PendingActionType::None;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -391,21 +406,18 @@ namespace {
 
     void OpenTargetSelectionDialog() {
         if (g_hTargetWnd && IsWindow(g_hTargetWnd)) {
-            SetForegroundWindow(g_hTargetWnd);
-            return;
+            DestroyWindow(g_hTargetWnd);
         }
         UINT dpi = GetWindowDpiSafe(g_hMainWnd);
-        DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
-        RECT wrc = CalcWindowRectForClient(378, 234, style, exStyle, dpi);
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        RECT wrc = CalcWindowRectForClient(368, 244, style, 0, dpi);
         int w = wrc.right - wrc.left;
         int h = wrc.bottom - wrc.top;
         RECT wa{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        g_hTargetWnd = CreateWindowExW(exStyle, L"MFilesTargetSelectClass", L"选择接收设备",
+        g_hTargetWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesTargetSelectClass", L"选择接收设备",
             style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
             g_hMainWnd, nullptr, g_hInst, nullptr);
-        SetForegroundWindow(g_hTargetWnd);
     }
 
     void DispatchFilesWithTargetCheck(const std::vector<std::wstring>& files) {

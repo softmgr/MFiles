@@ -648,15 +648,26 @@ class MainActivity : ComponentActivity() {
         }
         val names = peers.map { "${it.name} (${it.ip})" }.toTypedArray()
         val checked = BooleanArray(peers.size) { true }
-        AlertDialog.Builder(this)
+        val dlg = AlertDialog.Builder(this)
             .setTitle("选择要发送的设备（当前连接 ${peers.size} 台）")
             .setMultiChoiceItems(names, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setNeutralButton("反选", null)
             .setPositiveButton("确认发送") { _, _ ->
                 val selected = peers.filterIndexed { idx, _ -> checked[idx] }.map { it.deviceId }
                 if (selected.isNotEmpty()) onSingleOrConfirmed(selected)
             }
             .setNegativeButton("取消", null)
-            .show()
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val lv = dlg.listView
+                for (i in checked.indices) {
+                    checked[i] = !checked[i]
+                    lv.setItemChecked(i, checked[i])
+                }
+            }
+        }
+        dlg.show()
     }
 
     // ==================== 全屏等比例相机扫码（支持双指缩放 + 点击对焦 + 系统相册选图） ====================

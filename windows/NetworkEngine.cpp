@@ -30,6 +30,14 @@ static std::string WideToUtf8(const std::wstring& w) {
     return out;
 }
 
+static size_t CountUtf8Chars(const std::string& s) {
+    size_t count = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++count;
+    }
+    return count;
+}
+
 static std::string TrimStr(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return {};
@@ -360,8 +368,8 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     session->lastRecvMs = GetTickCount64();
 
     if (isOutbound) {
-        PeerInfo existingSaved;
-        bool isReconnect = AppConfig::Instance().FindSavedPeer(expectedPairCode, existingSaved);
+        bool isReconnect = false;
+
         // 通过目标 IP 核对是否已有本地配对记录
         for (const auto& sp : AppConfig::Instance().GetSavedPeers()) {
             if (sp.ip == remoteIp) {
@@ -459,12 +467,50 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 pos += ownLen;
             }
         }
-        bool peerIsReconnect = (pos < req.size()) ? (req[pos] != 0x00) : true;
+        // 0x00=首次配对, 0x01=普通重连, 0x02=离线解除配对同步探测
+        uint8_t peerMode = (pos < req.size()) ? req[pos] : 0x01;
+
+        auto buildAck = [&](uint8_t st) {
+            std::vector<uint8_t> ack;
+            ack.push_back(static_cast<uint8_t>(PacketCmd::AuthAck));
+            ack.push_back(st);
+            ack.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
+            ack.insert(ack.end(), identity_.deviceId.begin(), identity_.deviceId.end());
+            ack.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
+            ack.insert(ack.end(), identity_.deviceName.begin(), identity_.deviceName.end());
+            WriteU16BE(ack, listenPort_);
+            ack.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
+            ack.insert(ack.end(), identity_.pairCode.begin(), identity_.pairCode.end());
+            SendEncryptedFrame(*session, ack);
+        };
+
+        // 处理对方发来的离线解除配对同步探测
+        if (peerMode == 0x02) {
+            PeerInfo saved;
+            bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
+            if (alreadyPaired) {
+                buildAck(0x00);
+                std::vector<uint8_t> nextPkt;
+                if (RecvEncryptedFrame(s, nextPkt) && !nextPkt.empty() &&
+                    static_cast<PacketCmd>(nextPkt[0]) == PacketCmd::PeerUnpair) {
+                    AppConfig::Instance().RemoveSavedPeer(peerId);
+                    AppendLog(L"对方已解除配对：" + Utf8ToWide(peerName));
+                    if (onPeersChanged) onPeersChanged();
+                    if (onDiscoveryChanged) onDiscoveryChanged();
+                }
+            } else {
+                // 本机早已解除该设备配对，静默返回 0x03 告知对方无需再推，不输出错误日志
+                buildAck(0x03);
+            }
+            closesocket(s);
+            return;
+        }
 
         bool wasUnpaired = AppConfig::Instance().IsPeerUnpaired(peerId);
         uint8_t ackStatus = 0x00;
-        if (wasUnpaired && peerIsReconnect) {
+        if (wasUnpaired && peerMode == 0x01) {
             ackStatus = 0x02; // 告知对端本机已主动解除配对
+            AppConfig::Instance().ClearPeerUnpaired(peerId);
         } else {
             PeerInfo saved;
             bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
@@ -476,17 +522,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
         }
 
-        std::vector<uint8_t> ack;
-        ack.push_back(static_cast<uint8_t>(PacketCmd::AuthAck));
-        ack.push_back(ackStatus);
-        ack.push_back(static_cast<uint8_t>(identity_.deviceId.size()));
-        ack.insert(ack.end(), identity_.deviceId.begin(), identity_.deviceId.end());
-        ack.push_back(static_cast<uint8_t>(identity_.deviceName.size()));
-        ack.insert(ack.end(), identity_.deviceName.begin(), identity_.deviceName.end());
-        WriteU16BE(ack, listenPort_);
-        ack.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
-        ack.insert(ack.end(), identity_.pairCode.begin(), identity_.pairCode.end());
-        SendEncryptedFrame(*session, ack);
+        buildAck(ackStatus);
 
         if (ackStatus != 0x00) {
             closesocket(s);
@@ -543,11 +579,12 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 uint32_t textLen = ReadU32BE(&pkt[1]);
                 if (5 + textLen <= pkt.size()) {
                     std::string text(reinterpret_cast<char*>(&pkt[5]), textLen);
-                    AppendLog(L"收到来自 " + Utf8ToWide(session->info.name) + L" 的剪贴板（" + std::to_wstring(textLen) + L" 字节）");
+                    size_t charCount = CountUtf8Chars(text);
+                    AppendLog(L"已接收来自 " + Utf8ToWide(session->info.name) + L" 的剪贴板（" + std::to_wstring(charCount) + L" 字符）");
                     if (onClipboardReceived) onClipboardReceived(text);
                     if (onTrayNotify) {
                         onTrayNotify(L"收到剪贴板文本",
-                            L"来自 " + Utf8ToWide(session->info.name) + L"（" + std::to_wstring(text.size()) + L" 字节）");
+                            L"来自 " + Utf8ToWide(session->info.name) + L"（" + std::to_wstring(charCount) + L" 字符）");
                     }
                 }
             }
@@ -886,7 +923,7 @@ void NetworkEngine::DiscoveryRecvLoop() {
             if (shouldPush) {
                 std::string targetIp(ipStr);
                 uint16_t targetPort = (port > 0) ? port : MFilesConst::DEFAULT_PORT;
-                std::thread([this, targetIp, targetPort]() {
+                std::thread([this, devId, targetIp, targetPort]() {
                     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                     if (s == INVALID_SOCKET) return;
                     DWORD timeoutMs = 1500;
@@ -909,12 +946,20 @@ void NetworkEngine::DiscoveryRecvLoop() {
                         req.push_back(0); // 空配对码（若对方仍保留本机配对则直接放行）
                         req.push_back(static_cast<uint8_t>(identity_.pairCode.size()));
                         req.insert(req.end(), identity_.pairCode.begin(), identity_.pairCode.end());
-                        req.push_back(0x01);
+                        req.push_back(0x02); // 0x02 = 离线解除配对同步探测
                         std::vector<uint8_t> ack;
-                        if (SendEncryptedFrame(tmp, req) && RecvEncryptedFrame(s, ack)) {
-                            std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
-                            SendEncryptedFrame(tmp, unpairPkt);
-                            Sleep(30);
+                        if (SendEncryptedFrame(tmp, req) && RecvEncryptedFrame(s, ack) &&
+                            ack.size() >= 2 && ack[0] == static_cast<uint8_t>(PacketCmd::AuthAck)) {
+                            uint8_t ackSt = ack[1];
+                            if (ackSt == 0x00) {
+                                std::vector<uint8_t> unpairPkt = { static_cast<uint8_t>(PacketCmd::PeerUnpair) };
+                                if (SendEncryptedFrame(tmp, unpairPkt)) {
+                                    Sleep(30);
+                                    AppConfig::Instance().ClearPeerUnpaired(devId);
+                                }
+                            } else if (ackSt == 0x03) {
+                                AppConfig::Instance().ClearPeerUnpaired(devId);
+                            }
                         }
                     }
                     closesocket(s);

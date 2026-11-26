@@ -380,7 +380,11 @@ struct ContentView: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") { showTargetSheet = false }
                     }
-                    ToolbarItem(placement: .confirmationAction) {
+                    ToolbarItemGroup(placement: .confirmationAction) {
+                        Button("反选") {
+                            let allIds = Set(mgr.connectedPeers().map { $0.deviceId })
+                            selectedTargetIds = allIds.subtracting(selectedTargetIds)
+                        }
                         Button("确认发送") {
                             let ids = Array(selectedTargetIds)
                             showTargetSheet = false

@@ -306,10 +306,18 @@ final class TransferManager: ObservableObject {
                                 req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
                                 req.append(0)
                                 req.append(UInt8(ownB.count)); req.append(ownB)
-                                req.append(0x01)
-                                if self.sendFrame(session: tmp, plain: req), self.recvFrame(fd: fd) != nil {
-                                    _ = self.sendFrame(session: tmp, plain: Data([0x0A]))
-                                    usleep(30_000)
+                                req.append(0x02) // 0x02 = 离线解除配对同步探测
+                                if self.sendFrame(session: tmp, plain: req),
+                                   let ack = self.recvFrame(fd: fd), ack.count >= 2, ack[0] == 0x02 {
+                                    let st = ack[1]
+                                    if st == 0x00 {
+                                        if self.sendFrame(session: tmp, plain: Data([0x0A])) {
+                                            usleep(30_000)
+                                            self.clearPeerUnpaired(devId)
+                                        }
+                                    } else if st == 0x03 {
+                                        self.clearPeerUnpaired(devId)
+                                    }
                                 }
                                 Darwin.close(fd)
                             }
@@ -699,12 +707,48 @@ final class TransferManager: ObservableObject {
                     pos += ownLen
                 }
             }
-            let peerIsReconnect = (pos < req.count) ? (req[pos] != 0x00) : true
-     
+            let peerMode: UInt8 = (pos < req.count) ? req[pos] : 0x01
+
+            func sendAck(_ st: UInt8) {
+                let idB = Data(identity.deviceId.utf8)
+                let nmB = Data(identity.deviceName.utf8)
+                let ownB = Data(identity.pairCode.utf8)
+                var ack = Data([0x02, st, UInt8(idB.count)])
+                ack.append(idB)
+                ack.append(UInt8(nmB.count)); ack.append(nmB)
+                ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+                ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                ack.append(UInt8(ownB.count)); ack.append(ownB)
+                _ = sendFrame(session: session, plain: ack)
+            }
+
+            if peerMode == 0x02 {
+                let saved = savedPeers.first { $0.deviceId == pId }
+                if saved != nil {
+                    sendAck(0x00)
+                    if let nextPkt = recvFrame(fd: fd), !nextPkt.isEmpty, nextPkt[0] == 0x0A {
+                        if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
+                            UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                        }
+                        DispatchQueue.main.async {
+                            self.savedPeers.removeAll { $0.deviceId == pId }
+                            self.persistSavedPeers(self.savedPeers)
+                            self.refreshDeviceListsUI()
+                        }
+                        log("对方已解除配对：\(pNm)")
+                    }
+                } else {
+                    sendAck(0x03)
+                }
+                Darwin.close(fd)
+                return
+            }
+
             let wasUnpaired = unpairedPeerIds.contains(pId)
             var ackStatus: UInt8 = 0x00
-            if wasUnpaired && peerIsReconnect {
+            if wasUnpaired && peerMode == 0x01 {
                 ackStatus = 0x02
+                clearPeerUnpaired(pId)
             } else {
                 let saved = savedPeers.first { $0.deviceId == pId }
                 let ok = (recvCode == identity.pairCode) || (saved != nil && !wasUnpaired)
@@ -714,22 +758,13 @@ final class TransferManager: ObservableObject {
                     clearPeerUnpaired(pId)
                 }
             }
-     
-            let idB = Data(identity.deviceId.utf8)
-            let nmB = Data(identity.deviceName.utf8)
-            let ownB = Data(identity.pairCode.utf8)
-            var ack = Data([0x02, ackStatus, UInt8(idB.count)])
-            ack.append(idB)
-            ack.append(UInt8(nmB.count)); ack.append(nmB)
-            ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-            ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
-            ack.append(UInt8(ownB.count)); ack.append(ownB)
-            _ = sendFrame(session: session, plain: ack)
-     
+
+            sendAck(ackStatus)
+
             guard ackStatus == 0x00 else {
                 Darwin.close(fd)
                 if ackStatus == 0x01 {
-                    log("拒绝来自 \(remoteIp) 的未授权连接")
+                    log("拒绝了来自 \(remoteIp) 的未授权连接（配对码错误）")
                 }
                 return
             }
