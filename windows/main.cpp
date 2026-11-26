@@ -702,6 +702,8 @@ namespace {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
+    void ShowTrayContextMenu(HWND hwnd);
+
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
