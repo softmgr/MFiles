@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ivQrCode: ImageView
     private lateinit var tvHeader: TextView
     private lateinit var btnScan: ImageButton
-    private lateinit var cbKeepScreenOn: CheckBox
+    private var keepScreenOn = false
     private lateinit var etIp: EditText
     private lateinit var etCode: EditText
     private lateinit var btnConnect: Button
@@ -185,10 +185,10 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(cardBgColor)
         }
 
-        val qrSize = dp(92)
+        val qrSize = dp(88)
         ivQrCode = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(qrSize, qrSize).apply {
-                rightMargin = dp(10)
+                rightMargin = dp(8)
             }
             scaleType = ImageView.ScaleType.FIT_XY
             setBackgroundColor(Color.WHITE)
@@ -219,7 +219,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { startQrScanFlow() }
         }
 
-        // 文字“常亮”在左侧，开关在右侧，防止屏幕宽度不足被裁切
+        // “常亮”文字在左 + 22dp 精确尺寸圆角勾选框在右（rightMargin=4dp，与上方 btn_scan.png 严格右对齐）
         val keepRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -228,31 +228,63 @@ class MainActivity : ComponentActivity() {
             text = "常亮"
             textSize = 12.5f
             setTextColor(secondaryTextColor)
-            setPadding(0, 0, dp(2), 0)
-            setOnClickListener { cbKeepScreenOn.performClick() }
+            setPadding(0, 0, dp(6), 0)
         }
-        cbKeepScreenOn = CheckBox(this).apply {
-            text = ""
-            isChecked = false
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnCheckedChangeListener { _, isChecked ->
-                if (isChecked) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val vKeepCheckBox = object : View(this) {
+            private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val rect = RectF()
+            private val path = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val inset = dp(1).toFloat()
+                rect.set(inset, inset, width - inset, height - inset)
+                val radius = dp(4).toFloat()
+                if (keepScreenOn) {
+                    boxPaint.style = Paint.Style.FILL
+                    boxPaint.color = 0xFF007AFF.toInt()
+                    canvas.drawRoundRect(rect, radius, radius, boxPaint)
+
+                    path.reset()
+                    path.moveTo(width * 0.26f, height * 0.52f)
+                    path.lineTo(width * 0.44f, height * 0.70f)
+                    path.lineTo(width * 0.75f, height * 0.32f)
+                    canvas.drawPath(path, checkPaint)
                 } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    boxPaint.style = Paint.Style.STROKE
+                    boxPaint.strokeWidth = dp(2).toFloat()
+                    boxPaint.color = if (night) 0xFF8E8E93.toInt() else 0xFF6E6E73.toInt()
+                    canvas.drawRoundRect(rect, radius, radius, boxPaint)
                 }
             }
+        }.apply {
+            val boxDim = dp(22)
+            layoutParams = LinearLayout.LayoutParams(boxDim, boxDim).apply {
+                rightMargin = dp(4)
+            }
         }
+
+        val toggleKeepAction = View.OnClickListener {
+            keepScreenOn = !keepScreenOn
+            vKeepCheckBox.invalidate()
+            if (keepScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        tvKeepLabel.setOnClickListener(toggleKeepAction)
+        vKeepCheckBox.setOnClickListener(toggleKeepAction)
+
         keepRow.addView(tvKeepLabel)
-        keepRow.addView(cbKeepScreenOn)
+        keepRow.addView(vKeepCheckBox)
 
         rightCol.addView(btnScan)
         rightCol.addView(keepRow)
