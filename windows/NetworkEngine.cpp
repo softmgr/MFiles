@@ -425,12 +425,17 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                     std::string text(reinterpret_cast<char*>(&pkt[5]), textLen);
                     AppendLog(L"收到来自 " + Utf8ToWide(session->info.name) + L" 的剪贴板（" + std::to_wstring(textLen) + L" 字节）");
                     if (onClipboardReceived) onClipboardReceived(text);
+                    if (onTrayNotify) {
+                        onTrayNotify(L"收到剪贴板文本",
+                            L"来自 " + Utf8ToWide(session->info.name) + L"（" + std::to_wstring(text.size()) + L" 字节）");
+                    }
                 }
             }
         } else if (cmd == PacketCmd::TaskBegin) {
             if (pkt.size() >= 21) {
                 CloseSessionFile(*session, true);
                 session->recvTaskId     = ReadU64BE(&pkt[1]);
+                session->recvFileCount  = ReadU32BE(&pkt[9]);
                 session->recvTotalBytes = ReadU64BE(&pkt[13]);
                 session->recvDoneBytes  = 0;
                 session->recvFileIndex  = UINT32_MAX;
@@ -486,6 +491,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
         } else if (cmd == PacketCmd::TaskEnd) {
             std::wstring savedPath = session->currentWritePath;
+            uint32_t fileCount = session->recvFileCount;
             CloseSessionFile(*session, false);
             {
                 std::lock_guard<std::mutex> plk(progressMutex_);
@@ -493,6 +499,14 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
             AppendLog(L"文件接收完成：" + savedPath);
             if (onProgressChanged) onProgressChanged();
+            if (onTrayNotify) {
+                size_t slash = savedPath.find_last_of(L"\\/");
+                std::wstring fileName = (slash != std::wstring::npos) ? savedPath.substr(slash + 1) : savedPath;
+                std::wstring detail = (fileCount > 1)
+                    ? (L"已接收 " + std::to_wstring(fileCount) + L" 个文件，最后文件：" + fileName)
+                    : (L"已保存文件：" + fileName);
+                onTrayNotify(L"文件接收完成（来自 " + Utf8ToWide(session->info.name) + L"）", detail);
+            }
         } else if (cmd == PacketCmd::TaskAbort) {
             CloseSessionFile(*session, true);
             {

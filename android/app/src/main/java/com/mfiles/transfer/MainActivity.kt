@@ -2,7 +2,9 @@ package com.mfiles.transfer
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.*
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -11,8 +13,13 @@ import android.hardware.camera2.*
 import android.media.ImageReader
 import android.net.Uri
 import android.os.*
+import android.provider.MediaStore
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.view.*
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
@@ -30,7 +37,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ivQrCode: ImageView
     private lateinit var tvHeader: TextView
     private lateinit var btnScan: ImageButton
-    private lateinit var cbKeepScreenOn: CheckBox
+    private lateinit var swKeepScreenOn: Switch
     private lateinit var etIp: EditText
     private lateinit var etCode: EditText
     private lateinit var btnConnect: Button
@@ -47,7 +54,7 @@ class MainActivity : ComponentActivity() {
     private var cachedQrKey: String = ""
     private var lastDisplayedIpJoined: String = ""
 
-    private var activeScannerDialog: AlertDialog? = null
+    private var activeScannerDialog: Dialog? = null
     private var activeCameraDevice: CameraDevice? = null
     private var activeCaptureSession: CameraCaptureSession? = null
     private var activeImageReader: ImageReader? = null
@@ -61,8 +68,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val galleryQrPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri == null) return@registerForActivityResult
+    // 直接调用系统相册 App（MediaStore Images）选图
+    private val galleryPickerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val uri = res.data?.data ?: return@registerForActivityResult
         try {
             val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
             if (bmp != null) {
@@ -74,7 +83,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } catch (e: Exception) {
-            appendLog("读取图片失败：${e.message}")
+            appendLog("读取相册图片失败：${e.message}")
         }
     }
 
@@ -82,7 +91,7 @@ class MainActivity : ComponentActivity() {
         if (granted) {
             showQrScannerDialog(withCamera = true)
         } else {
-            appendLog("未授予相机权限，已切换为仅相册选图扫码")
+            appendLog("未授予相机权限，已切换为相册选图扫码")
             showQrScannerDialog(withCamera = false)
         }
     }
@@ -168,7 +177,7 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
-        // 顶部信息卡片：左侧二维码 + 中间本机 IP/配对码 + 右侧扫码图标与屏幕常亮开关（与 iOS 保持一致）
+        // 顶部信息卡片：左侧 92dp 二维码（点击全屏放大）+ 中间本机 IP/大号配对码 + 右侧扫码按钮与“常亮”开关
         val topCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -176,12 +185,15 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(cardBgColor)
         }
 
-        val qrSize = dp(78)
+        val qrSize = dp(92)
         ivQrCode = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(qrSize, qrSize).apply {
                 rightMargin = dp(10)
             }
-            scaleType = ImageView.ScaleType.FIT_CENTER
+            scaleType = ImageView.ScaleType.FIT_XY
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            setOnClickListener { showZoomedQrDialog() }
         }
         topCard.addView(ivQrCode)
 
@@ -200,15 +212,25 @@ class MainActivity : ComponentActivity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-                bottomMargin = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                bottomMargin = dp(10)
             }
             contentDescription = "扫描二维码"
             setOnClickListener { startQrScanFlow() }
         }
-        cbKeepScreenOn = CheckBox(this).apply {
+
+        // 文字“常亮”在左侧，开关在右侧，防止屏幕宽度不足被裁切
+        val keepRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvKeepLabel = TextView(this).apply {
             text = "常亮"
             textSize = 12f
+            setTextColor(secondaryTextColor)
+            setPadding(0, 0, dp(4), 0)
+        }
+        swKeepScreenOn = Switch(this).apply {
             isChecked = false
             setOnCheckedChangeListener { _, isChecked ->
                 if (isChecked) {
@@ -218,8 +240,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        keepRow.addView(tvKeepLabel)
+        keepRow.addView(swKeepScreenOn)
+
         rightCol.addView(btnScan)
-        rightCol.addView(cbKeepScreenOn)
+        rightCol.addView(keepRow)
         topCard.addView(rightCol)
         root.addView(topCard)
 
@@ -390,7 +415,12 @@ class MainActivity : ComponentActivity() {
 
         if (joined != lastDisplayedIpJoined) {
             lastDisplayedIpJoined = joined
-            tvHeader.text = "本机 IP：\n$joined\n配对码：【 ${svc.identity.pairCode} 】"
+            val prefix = "本机 IP：\n$joined\n"
+            val codeLine = "配对码：【 ${svc.identity.pairCode} 】"
+            val ssb = SpannableStringBuilder(prefix + codeLine)
+            ssb.setSpan(StyleSpan(Typeface.BOLD), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.setSpan(RelativeSizeSpan(1.22f), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            tvHeader.text = ssb
         }
         if (qrKey != cachedQrKey || cachedQrBitmap == null) {
             cachedQrKey = qrKey
@@ -398,12 +428,44 @@ class MainActivity : ComponentActivity() {
                 primaryIp,
                 Constants.DEFAULT_PORT,
                 svc.identity.pairCode,
-                svc.identity.deviceName,
-                svc.identity.deviceId
+                svc.identity.deviceName
             )
-            cachedQrBitmap = QrCodeHelper.generateQrBitmapWithIcon(this, payload, dp(160))
+            cachedQrBitmap = QrCodeHelper.generateQrBitmapWithIcon(this, payload, dp(240))
             cachedQrBitmap?.let { ivQrCode.setImageBitmap(it) }
         }
+    }
+
+    // 点击二维码全屏大图预览，点击任意位置关闭
+    private fun showZoomedQrDialog() {
+        val bmp = cachedQrBitmap ?: return
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xE6000000.toInt())
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        val bigDim = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 0.72f).toInt()
+        val bigQr = ImageView(this).apply {
+            setImageBitmap(bmp)
+            scaleType = ImageView.ScaleType.FIT_XY
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(bigDim, bigDim)
+        }
+        val tip = TextView(this).apply {
+            text = "本机固定配对码：【 ${service?.identity?.pairCode.orEmpty()} 】\n点击任意位置关闭"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(18), 0, 0)
+        }
+        container.addView(bigQr)
+        container.addView(tip)
+        container.setOnClickListener { dlg.dismiss() }
+        bigQr.setOnClickListener { dlg.dismiss() }
+        dlg.setContentView(container)
+        dlg.show()
     }
 
     private fun refreshAll() {
@@ -422,8 +484,9 @@ class MainActivity : ComponentActivity() {
         etIp.isEnabled = !locked
         etCode.isEnabled = !locked
         btnConnect.isEnabled = !locked
-        btnScan.isEnabled = !locked
-        btnScan.alpha = if (locked) 0.4f else 1.0f
+        // 保持扫码按钮始终可用，支持继续扫码连接多台设备
+        btnScan.isEnabled = true
+        btnScan.alpha = 1.0f
 
         refreshDiscovered()
 
@@ -445,24 +508,26 @@ class MainActivity : ComponentActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(2), 0, dp(2))
+                    setPadding(0, dp(4), 0, dp(4))
                 }
                 val label = TextView(this).apply {
                     text = "$statusTag ${p.name}\n(${p.ip})"
-                    textSize = 13f
+                    textSize = 13.5f
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
-                // 紧凑按钮尺寸，与 iOS 端一致，避免挤压左侧机器名与 IP
+                // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
+                val btnHeight = dp(38)
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
-                    textSize = 12f
+                    textSize = 13.5f
                     minWidth = 0
                     minimumWidth = 0
-                    minHeight = 0
-                    minimumHeight = 0
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setPadding(dp(14), 0, dp(14), 0)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight).apply {
+                        rightMargin = dp(6)
+                    }
                     setOnClickListener {
                         if (p.connected) svc.disconnectPeer(p.deviceId)
                         else svc.connectToPeer(p.ip, if (p.port > 0) p.port else Constants.DEFAULT_PORT, p.pairCode)
@@ -470,12 +535,11 @@ class MainActivity : ComponentActivity() {
                 }
                 val btnDel = Button(this).apply {
                     text = "删除"
-                    textSize = 12f
+                    textSize = 13.5f
                     minWidth = 0
                     minimumWidth = 0
-                    minHeight = 0
-                    minimumHeight = 0
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setPadding(dp(12), 0, dp(12), 0)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight)
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("确认删除配对")
@@ -541,12 +605,27 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    // ==================== 相机与相册扫码实现 ====================
+    // ==================== 全屏等比例相机扫码（支持双指缩放 + 点击对焦 + 系统相册选图） ====================
     private fun startQrScanFlow() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             showQrScannerDialog(withCamera = true)
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun openSystemGalleryPicker() {
+        closeCameraResources()
+        activeScannerDialog?.dismiss()
+        activeScannerDialog = null
+        val pickIntent = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+            type = "image/*"
+        }
+        try {
+            galleryPickerLauncher.launch(pickIntent)
+        } catch (_: Exception) {
+            val fallback = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
+            galleryPickerLauncher.launch(fallback)
         }
     }
 
@@ -569,20 +648,82 @@ class MainActivity : ComponentActivity() {
 
     private fun showQrScannerDialog(withCamera: Boolean) {
         closeCameraResources()
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16), dp(16), dp(16), dp(8))
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
         }
 
+        val textureView = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         if (withCamera) {
-            val previewSize = dp(260)
-            val textureView = TextureView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(previewSize, previewSize)
+            rootFrame.addView(textureView)
+        }
+
+        // 中心绿色取景框边框
+        val boxDim = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 0.66f).toInt()
+        val frameBox = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(3), 0xFF34C759.toInt())
+                cornerRadius = dp(16).toFloat()
             }
+            layoutParams = FrameLayout.LayoutParams(boxDim, boxDim, Gravity.CENTER)
+        }
+        rootFrame.addView(frameBox)
+
+        // 顶部操作栏：取消 + 相册
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), dp(24), dp(16), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+        val btnCancel = Button(this).apply {
+            text = "取消"
+            setOnClickListener { dlg.dismiss() }
+        }
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val btnGallery = Button(this).apply {
+            text = "从相册选择"
+            setOnClickListener { openSystemGalleryPicker() }
+        }
+        topBar.addView(btnCancel)
+        topBar.addView(spacer)
+        topBar.addView(btnGallery)
+        rootFrame.addView(topBar)
+
+        // 底部提示文字
+        val tvHint = TextView(this).apply {
+            text = if (withCamera) "将取景框对准 MFiles 二维码（支持双指缩放 / 点击屏幕对焦）"
+                   else "请点击右上角“从相册选择”选取二维码图片"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(40)
+            }
+        }
+        rootFrame.addView(tvHint)
+
+        if (withCamera) {
             textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                    openBackCamera(st)
+                    openBackCameraWithAspectFit(textureView, st, width, height)
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -591,51 +732,55 @@ class MainActivity : ComponentActivity() {
                 }
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
-            container.addView(textureView)
         }
 
-        container.addView(TextView(this).apply {
-            text = if (withCamera) "请将镜头对准对方屏幕上的 MFiles 二维码，或点击下方从相册选择图片"
-                   else "请点击下方按钮从相册中选择 MFiles 二维码图片"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(4))
-        })
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("扫描设备二维码")
-            .setView(container)
-            .setPositiveButton("从相册选择") { _, _ ->
-                closeCameraResources()
-                galleryQrPicker.launch("image/*")
-            }
-            .setNegativeButton("取消") { _, _ ->
-                closeCameraResources()
-            }
-            .setOnDismissListener {
-                closeCameraResources()
-                activeScannerDialog = null
-            }
-            .create()
-
+        dlg.setOnDismissListener {
+            closeCameraResources()
+            activeScannerDialog = null
+        }
+        dlg.setContentView(rootFrame)
         activeScannerDialog = dlg
         dlg.show()
     }
 
     @SuppressLint("MissingPermission")
-    private fun openBackCamera(surfaceTexture: SurfaceTexture) {
+    private fun openBackCameraWithAspectFit(textureView: TextureView, surfaceTexture: SurfaceTexture, viewW: Int, viewH: Int) {
         try {
             val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val camId = cm.cameraIdList.firstOrNull { id ->
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
             } ?: cm.cameraIdList.firstOrNull() ?: return
 
+            val chars = cm.getCameraCharacteristics(camId)
+            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val maxZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceIn(1f, 6f)
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val choices = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+            // 选取接近 1280x960 或 1280x720 的高清预览尺寸
+            val bestSize = choices.filter { it.width in 960..1600 && it.height in 720..1200 }
+                .minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 960) }
+                ?: choices.firstOrNull()
+                ?: android.util.Size(1280, 720)
+
+            // 计算等比例 CenterCrop 矩阵，彻底解决左右拉伸变形
+            val matrix = Matrix()
+            val rotated = (sensorOrientation == 90 || sensorOrientation == 270)
+            val bufW = if (rotated) bestSize.height.toFloat() else bestSize.width.toFloat()
+            val bufH = if (rotated) bestSize.width.toFloat() else bestSize.height.toFloat()
+            val scale = maxOf(viewW / bufW, viewH / bufH)
+            val scaleX = (bufW * scale) / viewW
+            val scaleY = (bufH * scale) / viewH
+            matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+            textureView.setTransform(matrix)
+
             val thread = HandlerThread("MFilesQrCam").apply { start() }
             cameraThread = thread
             val handler = Handler(thread.looper)
 
             val handled = AtomicBoolean(false)
-            val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+            val reader = ImageReader.newInstance(bestSize.width, bestSize.height, ImageFormat.YUV_420_888, 2)
             activeImageReader = reader
 
             reader.setOnImageAvailableListener({ r ->
@@ -671,14 +816,14 @@ class MainActivity : ComponentActivity() {
                 }
             }, handler)
 
-            surfaceTexture.setDefaultBufferSize(640, 480)
+            surfaceTexture.setDefaultBufferSize(bestSize.width, bestSize.height)
             val previewSurface = Surface(surfaceTexture)
 
             cm.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     activeCameraDevice = camera
                     try {
-                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             addTarget(previewSurface)
                             addTarget(reader.surface)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -688,8 +833,45 @@ class MainActivity : ComponentActivity() {
                                 override fun onConfigured(session: CameraCaptureSession) {
                                     activeCaptureSession = session
                                     try {
-                                        session.setRepeatingRequest(req.build(), null, handler)
+                                        session.setRepeatingRequest(reqBuilder.build(), null, handler)
                                     } catch (_: Exception) {}
+
+                                    // 绑定双指缩放与点击重新对焦
+                                    var currentZoom = 1.0f
+                                    val scaleDetector = ScaleGestureDetector(this@MainActivity,
+                                        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                                            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                                                if (activeArray == null || maxZoom <= 1f) return false
+                                                currentZoom = (currentZoom * detector.scaleFactor).coerceIn(1.0f, maxZoom)
+                                                val cropW = (activeArray.width() / currentZoom).toInt()
+                                                val cropH = (activeArray.height() / currentZoom).toInt()
+                                                val left = (activeArray.width() - cropW) / 2
+                                                val top = (activeArray.height() - cropH) / 2
+                                                reqBuilder.set(CaptureRequest.SCALER_CROP_REGION,
+                                                    Rect(left, top, left + cropW, top + cropH))
+                                                try {
+                                                    session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                                } catch (_: Exception) {}
+                                                return true
+                                            }
+                                        })
+                                    val tapDetector = GestureDetector(this@MainActivity,
+                                        object : GestureDetector.SimpleOnGestureListener() {
+                                            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                                                reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                                                try {
+                                                    session.capture(reqBuilder.build(), null, handler)
+                                                    reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                                                    session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                                } catch (_: Exception) {}
+                                                return true
+                                            }
+                                        })
+                                    textureView.setOnTouchListener { _, event ->
+                                        scaleDetector.onTouchEvent(event)
+                                        tapDetector.onTouchEvent(event)
+                                        true
+                                    }
                                 }
                                 override fun onConfigureFailed(session: CameraCaptureSession) {}
                             }, handler)

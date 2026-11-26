@@ -154,11 +154,11 @@ class TransferService : Service() {
                 getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             } ?: return
             if (!vibrator.hasVibrator()) return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(45L, 255))
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(VibrationEffect.createOneShot(25L, 160))
+                vibrator.vibrate(45L)
             }
         } catch (_: Exception) {}
     }
@@ -497,6 +497,7 @@ class TransferService : Service() {
             .edit().putString("last_active_id", tempSess.info.deviceId).apply()
 
         sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
+        triggerHaptic()
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()

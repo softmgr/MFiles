@@ -1,12 +1,14 @@
 // QrCodeGen.cpp
 #include "QrCodeGen.h"
 #include "Crypto.h"
+#include <ws2tcpip.h>
 #include <wincrypt.h>
 #include <vector>
 #include <algorithm>
 #include <cstring>
 
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 namespace {
     struct QrVersionInfo {
@@ -19,19 +21,20 @@ namespace {
         int g2Data;
     };
 
-    constexpr QrVersionInfo kVersions[] = {
-        {  1,   9, 17, 1,  9, 0,  0 },
-        {  2,  16, 28, 1, 16, 0,  0 },
-        {  3,  26, 22, 2, 13, 0,  0 },
-        {  4,  36, 16, 4,  9, 0,  0 },
-        {  5,  46, 22, 2, 11, 2, 12 },
-        {  6,  60, 28, 4, 15, 0,  0 },
-        {  7,  66, 26, 4, 13, 1, 14 },
-        {  8,  86, 26, 4, 14, 2, 15 },
-        {  9, 100, 24, 4, 12, 4, 13 },
-        { 10, 122, 28, 6, 15, 2, 16 },
-        { 11, 140, 24, 3, 12, 8, 13 },
-        { 12, 158, 28, 7, 14, 4, 15 }
+    // ISO/IEC 18004 标准 ECC Level M 参数表（Version 1 ~ 12）
+    constexpr QrVersionInfo kVersionsM[] = {
+        {  1,  16, 10, 1, 16, 0,  0 },
+        {  2,  28, 16, 1, 28, 0,  0 },
+        {  3,  44, 26, 1, 44, 0,  0 },
+        {  4,  64, 18, 2, 32, 0,  0 },
+        {  5,  86, 24, 2, 43, 0,  0 },
+        {  6, 108, 16, 4, 27, 0,  0 },
+        {  7, 124, 18, 4, 31, 0,  0 },
+        {  8, 154, 22, 2, 38, 2, 39 },
+        {  9, 182, 22, 3, 36, 2, 37 },
+        { 10, 216, 26, 4, 43, 1, 44 },
+        { 11, 254, 30, 1, 50, 4, 51 },
+        { 12, 290, 22, 6, 36, 2, 37 }
     };
 
     uint8_t GfMul(uint8_t a, uint8_t b) {
@@ -69,7 +72,7 @@ namespace {
     }
 
     int CalcFormatBits(int maskId) {
-        int data = (2 << 3) | maskId; // ECC Level H = 2 (binary 10)
+        int data = (0 << 3) | maskId; // ECC Level M = 0 (binary 00)
         int d = data << 10;
         for (int i = 4; i >= 0; --i) {
             if (d & (1 << (i + 10))) d ^= (0x537 << i);
@@ -96,15 +99,15 @@ namespace {
     bool EncodeQrMatrix(const std::string& text, std::vector<uint8_t>& outModules, int& outSize) {
         int verIdx = -1;
         for (int i = 0; i < 12; ++i) {
-            int headerBits = (kVersions[i].version <= 9) ? 12 : 20;
-            int capBytes = (kVersions[i].totalDataCodewords * 8 - headerBits) / 8;
+            int headerBits = (kVersionsM[i].version <= 9) ? 12 : 20;
+            int capBytes = (kVersionsM[i].totalDataCodewords * 8 - headerBits) / 8;
             if (static_cast<int>(text.size()) <= capBytes) {
                 verIdx = i;
                 break;
             }
         }
         if (verIdx < 0) return false;
-        const auto& info = kVersions[verIdx];
+        const auto& info = kVersionsM[verIdx];
         int ver = info.version;
         int sz = 17 + 4 * ver;
         outSize = sz;
@@ -267,19 +270,33 @@ std::string BuildEncryptedQrPayload(
     const std::string& ip,
     uint16_t port,
     const std::string& pairCode,
-    const std::string& deviceName,
-    const std::string& deviceId) {
-    std::vector<uint8_t> plain = { 'M', 'F', 'Q', 'R', 0x01 };
-    plain.push_back(static_cast<uint8_t>(ip.size()));
-    plain.insert(plain.end(), ip.begin(), ip.end());
+    const std::string& deviceName) {
+    // 机器名截断至最多 16 字节 UTF-8，确保二维码点阵极度精简（Version 4~5）
+    std::string shortName = deviceName;
+    if (shortName.size() > 16) {
+        shortName.resize(16);
+        while (!shortName.empty() && (static_cast<unsigned char>(shortName.back()) & 0xC0) == 0x80) {
+            shortName.pop_back();
+        }
+    }
+
+    std::vector<uint8_t> plain = { 'M', 'F', 'Q', 'R' };
+    in_addr ia{};
+    if (inet_pton(AF_INET, ip.c_str(), &ia) == 1) {
+        plain.push_back(0x02);
+        const uint8_t* p4 = reinterpret_cast<const uint8_t*>(&ia.s_addr);
+        plain.insert(plain.end(), p4, p4 + 4);
+    } else {
+        plain.push_back(0x01);
+        plain.push_back(static_cast<uint8_t>(ip.size()));
+        plain.insert(plain.end(), ip.begin(), ip.end());
+    }
     plain.push_back(static_cast<uint8_t>((port >> 8) & 0xFF));
     plain.push_back(static_cast<uint8_t>(port & 0xFF));
     plain.push_back(static_cast<uint8_t>(pairCode.size()));
     plain.insert(plain.end(), pairCode.begin(), pairCode.end());
-    plain.push_back(static_cast<uint8_t>(deviceName.size()));
-    plain.insert(plain.end(), deviceName.begin(), deviceName.end());
-    plain.push_back(static_cast<uint8_t>(deviceId.size()));
-    plain.insert(plain.end(), deviceId.begin(), deviceId.end());
+    plain.push_back(static_cast<uint8_t>(shortName.size()));
+    plain.insert(plain.end(), shortName.begin(), shortName.end());
 
     std::vector<uint8_t> cipher;
     if (!CryptoEngine::Instance().Encrypt(plain, cipher)) return {};
@@ -293,7 +310,7 @@ std::string BuildEncryptedQrPayload(
     CryptBinaryToStringA(cipher.data(), static_cast<DWORD>(cipher.size()),
         CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, b64.data(), &b64Len);
     while (!b64.empty() && b64.back() == '\0') b64.pop_back();
-    return "MFILES1:" + b64;
+    return "MF2:" + b64;
 }
 
 HBITMAP RenderQrCodeBitmapWithIcon(const std::string& text, int targetSizePx, HICON hCenterIcon) {
@@ -301,47 +318,57 @@ HBITMAP RenderQrCodeBitmapWithIcon(const std::string& text, int targetSizePx, HI
     int qrSize = 0;
     if (!EncodeQrMatrix(text, mod, qrSize) || qrSize <= 0) return nullptr;
 
-    int quietModules = qrSize + 4;
-    int scale = std::max(2, targetSizePx / quietModules);
-    int imgSize = quietModules * scale;
+    int quietModules = qrSize + 2; // 1 格极窄白边，让点阵最大化铺满显示区
+    int rawScale = std::max(2, targetSizePx / quietModules);
+    int rawSize = quietModules * rawScale;
 
     HDC hdcScreen = GetDC(nullptr);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    HBITMAP hBmp = CreateCompatibleBitmap(hdcScreen, imgSize, imgSize);
-    HGDIOBJ hOldBmp = SelectObject(hdcMem, hBmp);
+    HDC hdcRaw = CreateCompatibleDC(hdcScreen);
+    HBITMAP hRawBmp = CreateCompatibleBitmap(hdcScreen, rawSize, rawSize);
+    HGDIOBJ hOldRaw = SelectObject(hdcRaw, hRawBmp);
 
     HBRUSH hWhite = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     HBRUSH hBlack = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    RECT rcAll{ 0, 0, imgSize, imgSize };
-    FillRect(hdcMem, &rcAll, hWhite);
+    RECT rcRaw{ 0, 0, rawSize, rawSize };
+    FillRect(hdcRaw, &rcRaw, hWhite);
 
     for (int r = 0; r < qrSize; ++r) {
         for (int c = 0; c < qrSize; ++c) {
             if (mod[r * qrSize + c]) {
                 RECT cell{
-                    (c + 2) * scale,
-                    (r + 2) * scale,
-                    (c + 3) * scale,
-                    (r + 3) * scale
+                    (c + 1) * rawScale,
+                    (r + 1) * rawScale,
+                    (c + 2) * rawScale,
+                    (r + 2) * rawScale
                 };
-                FillRect(hdcMem, &cell, hBlack);
+                FillRect(hdcRaw, &cell, hBlack);
             }
         }
     }
 
+    // 缩放到精确 targetSizePx × targetSizePx，确保在 STATIC 控件中铺满显示
+    HDC hdcFinal = CreateCompatibleDC(hdcScreen);
+    HBITMAP hFinalBmp = CreateCompatibleBitmap(hdcScreen, targetSizePx, targetSizePx);
+    HGDIOBJ hOldFinal = SelectObject(hdcFinal, hFinalBmp);
+    SetStretchBltMode(hdcFinal, COLORONCOLOR);
+    StretchBlt(hdcFinal, 0, 0, targetSizePx, targetSizePx, hdcRaw, 0, 0, rawSize, rawSize, SRCCOPY);
+
     if (hCenterIcon) {
-        int iconSize = static_cast<int>(imgSize * 0.22);
-        int pad = std::max(2, scale);
+        int iconSize = static_cast<int>(targetSizePx * 0.18);
+        int pad = std::max(2, targetSizePx / 48);
         int boxSize = iconSize + pad * 2;
-        int bx = (imgSize - boxSize) / 2;
-        int by = (imgSize - boxSize) / 2;
+        int bx = (targetSizePx - boxSize) / 2;
+        int by = (targetSizePx - boxSize) / 2;
         RECT rcIconBg{ bx, by, bx + boxSize, by + boxSize };
-        FillRect(hdcMem, &rcIconBg, hWhite);
-        DrawIconEx(hdcMem, bx + pad, by + pad, hCenterIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        FillRect(hdcFinal, &rcIconBg, hWhite);
+        DrawIconEx(hdcFinal, bx + pad, by + pad, hCenterIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
     }
 
-    SelectObject(hdcMem, hOldBmp);
-    DeleteDC(hdcMem);
+    SelectObject(hdcFinal, hOldFinal);
+    DeleteDC(hdcFinal);
+    SelectObject(hdcRaw, hOldRaw);
+    DeleteObject(hRawBmp);
+    DeleteDC(hdcRaw);
     ReleaseDC(nullptr, hdcScreen);
-    return hBmp;
+    return hFinalBmp;
 }

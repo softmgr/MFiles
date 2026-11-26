@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showScanner = false
+    @State private var showZoomedQr = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
@@ -44,255 +45,286 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            // 顶部信息卡片：左侧二维码 + 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
-            HStack(alignment: .center, spacing: 10) {
-                if let qr = mgr.cachedQrImage {
-                    Image(uiImage: qr)
-                        .resizable()
-                        .interpolation(.none)
-                        .frame(width: 78, height: 78)
-                        .cornerRadius(6)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("本机 IP：\n\(mgr.localIpDisplay)")
-                        .font(.caption)
-                        .lineLimit(3)
-                    Text("配对码：【 \(mgr.identity.pairCode) 】")
-                        .font(.subheadline.bold())
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .trailing, spacing: 10) {
-                    Button {
-                        dismissKeyboard()
-                        showScanner = true
-                    } label: {
-                        Image("btn_scan")
+        ZStack {
+            VStack(spacing: 10) {
+                // 顶部信息卡片：左侧放大版二维码（点击全屏放大）+ 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
+                HStack(alignment: .center, spacing: 10) {
+                    if let qr = mgr.cachedQrImage {
+                        Image(uiImage: qr)
                             .resizable()
-                            .scaledToFit()
-                            .frame(width: 26, height: 26)
-                            .padding(4)
+                            .interpolation(.none)
+                            .frame(width: 92, height: 92)
+                            .cornerRadius(6)
+                            .onTapGesture {
+                                dismissKeyboard()
+                                showZoomedQr = true
+                            }
                     }
-                    .disabled(isInputsLocked)
 
-                    HStack(spacing: 4) {
-                        Text("常亮")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Toggle("保持屏幕常亮", isOn: $keepScreenOn)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            .scaleEffect(0.8)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本机 IP：\n\(mgr.localIpDisplay)")
+                            .font(.caption)
+                            .lineLimit(3)
+                        Text("配对码：【 \(mgr.identity.pairCode) 】")
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .trailing, spacing: 12) {
+                        Button {
+                            dismissKeyboard()
+                            showScanner = true
+                        } label: {
+                            Image("btn_scan")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 28, height: 28)
+                                .padding(4)
+                        }
+
+                        HStack(spacing: 4) {
+                            Text("常亮")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Toggle("保持屏幕常亮", isOn: $keepScreenOn)
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .scaleEffect(0.82)
+                        }
                     }
                 }
-            }
-            .padding(10)
-            .background(Color(.secondarySystemBackground))
-            .cornerRadius(8)
-
-            // 连接输入栏
-            HStack(spacing: 8) {
-                TextField("目标 IP 地址", text: $ipInput)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .ip)
-                    .disabled(isInputsLocked)
-                    .frame(maxWidth: .infinity)
-
-                TextField("6位配对码", text: $codeInput)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .focused($focusedField, equals: .code)
-                    .disabled(isInputsLocked)
-                    .frame(width: 104)
-
-                Button("连接") {
-                    dismissKeyboard()
-                    mgr.connectToPeer(
-                        ip: ipInput.trimmingCharacters(in: .whitespaces),
-                        port: Constants.DEFAULT_PORT,
-                        pairCode: codeInput.trimmingCharacters(in: .whitespaces)
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-                .frame(width: 72)
-                .disabled(isInputsLocked)
-            }
-
-            // 操作按钮栏（左右各占屏幕一半宽度）
-            HStack(spacing: 10) {
-                Button {
-                    dismissKeyboard()
-                    showFilePicker = true
-                } label: {
-                    Text("传送文件")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    dismissKeyboard()
-                    let txt = UIPasteboard.general.string ?? ""
-                    if txt.isEmpty {
-                        mgr.log("当前剪贴板无文本内容")
-                    } else {
-                        dispatchSend(urls: [], clip: txt)
-                    }
-                } label: {
-                    Text("传送剪贴板")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.bordered)
-            }
-
-            // 进度条（支持中止）
-            if mgr.isTransferring {
-                VStack(spacing: 4) {
-                    Text(mgr.progressLabel).font(.caption).lineLimit(1)
-                    ProgressView(value: mgr.progressValue)
-                    Button("中止传送", role: .destructive) { mgr.abortTransfer() }
-                        .buttonStyle(.bordered)
-                }
-                .padding(8)
+                .padding(10)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(8)
-            }
+
+                // 连接输入栏
+                HStack(spacing: 8) {
+                    TextField("目标 IP 地址", text: $ipInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.decimalPad)
+                        .focused($focusedField, equals: .ip)
+                        .disabled(isInputsLocked)
+                        .frame(maxWidth: .infinity)
+
+                    TextField("6位配对码", text: $codeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .code)
+                        .disabled(isInputsLocked)
+                        .frame(width: 104)
+
+                    Button("连接") {
+                        dismissKeyboard()
+                        mgr.connectToPeer(
+                            ip: ipInput.trimmingCharacters(in: .whitespaces),
+                            port: Constants.DEFAULT_PORT,
+                            pairCode: codeInput.trimmingCharacters(in: .whitespaces)
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(width: 72)
+                    .disabled(isInputsLocked)
+                }
+
+            // 操作按钮栏（左右各占屏幕一半宽度）
+                HStack(spacing: 10) {
+                    Button {
+                        dismissKeyboard()
+                        showFilePicker = true
+                    } label: {
+                        Text("传送文件")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        dismissKeyboard()
+                        let txt = UIPasteboard.general.string ?? ""
+                        if txt.isEmpty {
+                            mgr.log("当前剪贴板无文本内容")
+                        } else {
+                            dispatchSend(urls: [], clip: txt)
+                        }
+                    } label: {
+                        Text("传送剪贴板")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+            // 进度条（支持中止）
+                if mgr.isTransferring {
+                    VStack(spacing: 4) {
+                        Text(mgr.progressLabel).font(.caption).lineLimit(1)
+                        ProgressView(value: mgr.progressValue)
+                        Button("中止传送", role: .destructive) { mgr.abortTransfer() }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding(8)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+                }
 
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 1. 同层局域网设备（仅未配对新设备）
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("同层局域网设备（点击填入）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // 1. 同层局域网设备（仅未配对新设备）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("同层局域网设备（点击填入）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
 
-                        VStack(spacing: 6) {
-                            if mgr.discoveredDevices.isEmpty {
-                                Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(8)
-                            } else {
-                                ForEach(mgr.discoveredDevices) { d in
-                                    Button {
-                                        dismissKeyboard()
-                                        guard !isInputsLocked else { return }
-                                        ipInput = d.ip
-                                    } label: {
-                                        HStack {
-                                            Text("\(d.name) (\(d.ip))")
-                                                .font(.footnote)
-                                            Spacer()
-                                            Text("填入")
-                                                .font(.caption)
-                                                .foregroundColor(.accentColor)
-                                        }
+                            VStack(spacing: 6) {
+                                if mgr.discoveredDevices.isEmpty {
+                                    Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(10)
                                         .background(Color(.secondarySystemBackground))
                                         .cornerRadius(8)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. 已配对 / 在线设备（最近连接排在首位，支持 [已连接] / [在线] / [离线] 三态）
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已配对 / 在线设备（最近连接排在首位）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        VStack(spacing: 6) {
-                            if mgr.savedPeers.isEmpty {
-                                Text("暂无已配对设备")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(8)
-                            } else {
-                                ForEach(mgr.savedPeers) { p in
-                                    let statusTag = p.connected ? "[已连接]" : (p.onlineInLan ? "[在线]" : "[离线]")
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("\(statusTag) \(p.name)")
-                                                .font(.footnote)
-                                                .lineLimit(1)
-                                            Text("(\(p.ip))")
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Button(p.connected ? "断开" : "连接") {
+                                } else {
+                                    ForEach(mgr.discoveredDevices) { d in
+                                        Button {
                                             dismissKeyboard()
-                                            if p.connected {
-                                                mgr.disconnectPeer(p.deviceId)
-                                            } else {
-                                                let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
-                                                mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
+                                            guard !isInputsLocked else { return }
+                                            ipInput = d.ip
+                                        } label: {
+                                            HStack {
+                                                Text("\(d.name) (\(d.ip))")
+                                                    .font(.footnote)
+                                                Spacer()
+                                                Text("填入")
+                                                    .font(.caption)
+                                                    .foregroundColor(.accentColor)
                                             }
+                                            .padding(10)
+                                            .background(Color(.secondarySystemBackground))
+                                            .cornerRadius(8)
                                         }
-                                        .buttonStyle(.bordered)
-
-                                        Button("删除", role: .destructive) {
-                                            dismissKeyboard()
-                                            peerToDelete = p
-                                        }
-                                        .buttonStyle(.borderless)
+                                        .buttonStyle(.plain)
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(8)
                                 }
                             }
+                        }
+
+                        // 2. 已配对 / 在线设备（最近连接排在首位，支持 [已连接] / [在线] / [离线] 三态）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已配对 / 在线设备（最近连接排在首位）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            VStack(spacing: 6) {
+                                if mgr.savedPeers.isEmpty {
+                                    Text("暂无已配对设备")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                } else {
+                                    ForEach(mgr.savedPeers) { p in
+                                        let statusTag = p.connected ? "[已连接]" : (p.onlineInLan ? "[在线]" : "[离线]")
+                                        HStack(spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(statusTag) \(p.name)")
+                                                    .font(.footnote)
+                                                    .lineLimit(1)
+                                                Text("(\(p.ip))")
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Button(p.connected ? "断开" : "连接") {
+                                                dismissKeyboard()
+                                                if p.connected {
+                                                    mgr.disconnectPeer(p.deviceId)
+                                                } else {
+                                                    let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
+                                                    mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+
+                                            Button("删除", role: .destructive) {
+                                                dismissKeyboard()
+                                                peerToDelete = p
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. 常驻日志框（左右留出空白边距，方便手指上下滑动整个区域）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("运行与接收日志（最新在首行）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                if mgr.logs.isEmpty {
+                                    Text("暂无日志")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
+                                        Text(line)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.systemGray6))
+                            .cornerRadius(8)
+                            .padding(.horizontal, 14) // 左右收窄留出手指滑动空白区
                         }
                     }
+                    .padding(.bottom, 12)
+                }
+            }
+            .padding(12)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                dismissKeyboard()
+            }
 
-                    // 3. 常驻日志框（左右留出空白边距，方便手指上下滑动整个区域）
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("运行与接收日志（最新在首行）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            if mgr.logs.isEmpty {
-                                Text("暂无日志")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            } else {
-                                ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
-                                    Text(line)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(Color(.systemGray6))
-                        .cornerRadius(8)
-                        .padding(.horizontal, 14) // 左右收窄留出手指滑动空白区
+            // 点击二维码后的全屏大图预览层（点击任意位置关闭）
+            if showZoomedQr, let qr = mgr.cachedQrImage {
+                ZStack {
+                    Color.black.opacity(0.85)
+                        .ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        Image(uiImage: qr)
+                            .resizable()
+                            .interpolation(.none)
+                            .scaledToFit()
+                            .frame(width: 280, height: 280)
+                            .padding(14)
+                            .background(Color.white)
+                            .cornerRadius(14)
+                        Text("本机固定配对码：【 \(mgr.identity.pairCode) 】\n点击任意位置关闭")
+                            .font(.subheadline)
+                            .multilineTextAlignment(.center)
+                            .foregroundColor(.white)
                     }
                 }
-                .padding(.bottom, 12)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    showZoomedQr = false
+                }
             }
-        }
-        .padding(12)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            dismissKeyboard()
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn
@@ -310,7 +342,7 @@ struct ContentView: View {
                 dispatchSend(urls: urls, clip: nil)
             }
         }
-        .sheet(isPresented: $showScanner) {
+        .fullScreenCover(isPresented: $showScanner) {
             QrScannerSheet { rawCode in
                 showScanner = false
                 if let info = mgr.decodeEncryptedQrPayload(rawCode) {
@@ -412,46 +444,80 @@ struct MultiFilePicker: UIViewControllerRepresentable {
 struct QrScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showPhotoPicker = false
-    @State private var statusHint = "将镜头对准对方屏幕上的 MFiles 二维码"
+    @State private var torchOn = false
+    @State private var statusHint = "将取景框对准 MFiles 二维码（支持双指缩放 / 点击对焦）"
     var onScanned: (String) -> Void
 
     var body: some View {
-        NavigationView {
-            ZStack {
-                CameraQrPreviewView { code in
-                    onScanned(code)
-                }
-                .ignoresSafeArea()
+        ZStack {
+            CameraQrPreviewView(torchOn: $torchOn) { code in
+                onScanned(code)
+            }
+            .ignoresSafeArea()
 
-                VStack {
-                    Spacer()
-                    Text(statusHint)
-                        .font(.footnote)
+            // 原生样式取景框遮罩
+            GeometryReader { geo in
+                let box = min(geo.size.width, geo.size.height) * 0.66
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                    RoundedRectangle(cornerRadius: 16)
+                        .frame(width: box, height: box)
+                        .blendMode(.destinationOut)
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(Color.green, lineWidth: 2.5)
+                        .frame(width: box, height: box)
+                }
+                .compositingGroup()
+                .allowsHitTesting(false)
+            }
+
+            VStack {
+                HStack {
+                    Button("取消") { dismiss() }
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.65))
+                        .background(Color.black.opacity(0.6))
                         .cornerRadius(8)
-                        .padding(.bottom, 20)
-                }
-            }
-            .navigationTitle("扫描设备二维码")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("相册") { showPhotoPicker = true }
-                }
-            }
-            .sheet(isPresented: $showPhotoPicker) {
-                PhotoQrPicker { image in
-                    if let text = detectQrInImage(image) {
-                        onScanned(text)
-                    } else {
-                        statusHint = "所选图片中未检测到有效二维码"
+                    Spacer()
+                    Button(torchOn ? "关灯" : "手电筒") {
+                        torchOn.toggle()
                     }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(8)
+                    Spacer()
+                    Button("相册") { showPhotoPicker = true }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(8)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+
+                Spacer()
+
+                Text(statusHint)
+                    .font(.footnote)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.65))
+                    .cornerRadius(8)
+                    .padding(.bottom, 34)
+            }
+        }
+        .sheet(isPresented: $showPhotoPicker) {
+            PhotoQrPicker { image in
+                if let text = detectQrInImage(image) {
+                    onScanned(text)
+                } else {
+                    statusHint = "所选图片中未检测到有效二维码"
                 }
             }
         }
@@ -466,6 +532,7 @@ struct QrScannerSheet: View {
 }
 
 struct CameraQrPreviewView: UIViewControllerRepresentable {
+    @Binding var torchOn: Bool
     var onFound: (String) -> Void
 
     func makeUIViewController(context: Context) -> ScannerVC {
@@ -474,13 +541,17 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {}
+    func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {
+        uiViewController.setTorch(enabled: torchOn)
+    }
 
     final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
         var onFound: ((String) -> Void)?
         private let session = AVCaptureSession()
+        private var videoDevice: AVCaptureDevice?
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var didEmit = false
+        private var baseZoom: CGFloat = 1.0
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -488,6 +559,7 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device),
                   session.canAddInput(input) else { return }
+            videoDevice = device
             session.addInput(input)
 
             let output = AVCaptureMetadataOutput()
@@ -502,8 +574,28 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
             view.layer.addSublayer(layer)
             previewLayer = layer
 
-            DispatchQueue.global(qos: .userInitiated).async {
-                self.session.startRunning()
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            view.addGestureRecognizer(pinch)
+
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            view.addGestureRecognizer(tap)
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if !didEmit && !session.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.session.startRunning()
+                }
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            if session.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.session.stopRunning()
+                }
             }
         }
 
@@ -512,13 +604,39 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
             previewLayer?.frame = view.bounds
         }
 
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            if session.isRunning {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    self.session.stopRunning()
-                }
+        func setTorch(enabled: Bool) {
+            guard let dev = videoDevice, dev.hasTorch else { return }
+            try? dev.lockForConfiguration()
+            dev.torchMode = enabled ? .on : .off
+            dev.unlockForConfiguration()
+        }
+
+        @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
+            guard let dev = videoDevice else { return }
+            if gr.state == .began {
+                baseZoom = dev.videoZoomFactor
             }
+            let maxZoom = min(dev.activeFormat.videoMaxZoomFactor, 6.0)
+            let desired = max(1.0, min(baseZoom * gr.scale, maxZoom))
+            try? dev.lockForConfiguration()
+            dev.videoZoomFactor = desired
+            dev.unlockForConfiguration()
+        }
+
+        @objc private func handleTap(_ gr: UITapGestureRecognizer) {
+            guard let dev = videoDevice, let layer = previewLayer else { return }
+            let pt = gr.location(in: view)
+            let devicePt = layer.captureDevicePointConverted(fromLayerPoint: pt)
+            try? dev.lockForConfiguration()
+            if dev.isFocusPointOfInterestSupported {
+                dev.focusPointOfInterest = devicePt
+                dev.focusMode = .autoFocus
+            }
+            if dev.isExposurePointOfInterestSupported {
+                dev.exposurePointOfInterest = devicePt
+                dev.exposureMode = .autoExpose
+            }
+            dev.unlockForConfiguration()
         }
 
         func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {

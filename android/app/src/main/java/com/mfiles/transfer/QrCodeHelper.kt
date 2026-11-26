@@ -5,10 +5,13 @@ import android.graphics.*
 import android.util.Base64
 import com.google.zxing.*
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.ByteArrayOutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
 
 data class QrDecodedPeer(
     val ip: String,
@@ -19,41 +22,65 @@ data class QrDecodedPeer(
 
 object QrCodeHelper {
 
-    fun buildEncryptedPayload(ip: String, port: Int, pairCode: String, deviceName: String, deviceId: String): String {
-        val ipB = ip.toByteArray(Charsets.UTF_8)
+    fun buildEncryptedPayload(ip: String, port: Int, pairCode: String, deviceName: String): String {
+        var shortName = deviceName
+        while (shortName.toByteArray(Charsets.UTF_8).size > 16) {
+            shortName = shortName.dropLast(1)
+        }
         val cdB = pairCode.toByteArray(Charsets.UTF_8)
-        val nmB = deviceName.toByteArray(Charsets.UTF_8)
-        val idB = deviceId.toByteArray(Charsets.UTF_8)
+        val nmB = shortName.toByteArray(Charsets.UTF_8)
 
         val plain = ByteArrayOutputStream().apply {
             write("MFQR".toByteArray(Charsets.UTF_8))
-            write(0x01)
-            write(ipB.size); write(ipB)
+            val addr = try { InetAddress.getByName(ip) } catch (_: Exception) { null }
+            if (addr is Inet4Address) {
+                write(0x02)
+                write(addr.address)
+            } else {
+                val ipB = ip.toByteArray(Charsets.UTF_8)
+                write(0x01)
+                write(ipB.size); write(ipB)
+            }
             write((port shr 8) and 0xFF); write(port and 0xFF)
             write(cdB.size); write(cdB)
             write(nmB.size); write(nmB)
-            write(idB.size); write(idB)
         }.toByteArray()
 
         val cipher = CryptoManager.encrypt(plain)
-        return "MFILES1:" + Base64.encodeToString(cipher, Base64.NO_WRAP)
+        return "MF2:" + Base64.encodeToString(cipher, Base64.NO_WRAP)
     }
 
     fun decodeEncryptedPayload(raw: String): QrDecodedPeer? {
         val trimmed = raw.trim()
-        if (!trimmed.startsWith("MFILES1:")) return null
+        val b64 = when {
+            trimmed.startsWith("MF2:") -> trimmed.removePrefix("MF2:")
+            trimmed.startsWith("MFILES1:") -> trimmed.removePrefix("MFILES1:")
+            else -> return null
+        }
         return try {
-            val cipher = Base64.decode(trimmed.removePrefix("MFILES1:"), Base64.DEFAULT)
+            val cipher = Base64.decode(b64, Base64.DEFAULT)
             val plain = CryptoManager.decrypt(cipher) ?: return null
-            if (plain.size < 10 ||
+            if (plain.size < 12 ||
                 plain[0] != 'M'.code.toByte() || plain[1] != 'F'.code.toByte() ||
-                plain[2] != 'Q'.code.toByte() || plain[3] != 'R'.code.toByte() || plain[4] != 0x01.toByte()) {
+                plain[2] != 'Q'.code.toByte() || plain[3] != 'R'.code.toByte()) {
                 return null
             }
+            val ver = plain[4].toInt() and 0xFF
             var pos = 5
-            val ipLen = plain[pos++].toInt() and 0xFF
-            if (pos + ipLen + 3 > plain.size) return null
-            val ip = String(plain, pos, ipLen, Charsets.UTF_8); pos += ipLen
+            val ip: String
+            if (ver == 0x02) {
+                if (pos + 4 > plain.size) return null
+                val rawIp = plain.copyOfRange(pos, pos + 4); pos += 4
+                ip = InetAddress.getByAddress(rawIp).hostAddress ?: ""
+            } else if (ver == 0x01) {
+                val ipLen = plain[pos++].toInt() and 0xFF
+                if (pos + ipLen > plain.size) return null
+                ip = String(plain, pos, ipLen, Charsets.UTF_8); pos += ipLen
+            } else {
+                return null
+            }
+
+            if (pos + 3 > plain.size) return null
             val port = ((plain[pos].toInt() and 0xFF) shl 8) or (plain[pos + 1].toInt() and 0xFF); pos += 2
             val cdLen = plain[pos++].toInt() and 0xFF
             if (pos + cdLen > plain.size) return null
@@ -74,8 +101,8 @@ object QrCodeHelper {
     fun generateQrBitmapWithIcon(context: Context, content: String, sizePx: Int): Bitmap? {
         return try {
             val hints = mapOf(
-                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.H,
-                EncodeHintType.MARGIN to 1,
+                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+                EncodeHintType.MARGIN to 0, // 零白边铺满控件，让点阵最大化
                 EncodeHintType.CHARACTER_SET to "UTF-8"
             )
             val matrix: BitMatrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
@@ -95,7 +122,7 @@ object QrCodeHelper {
             val iconDrawable = context.resources.getDrawable(R.mipmap.mfiles, context.theme)
             if (iconDrawable != null) {
                 val canvas = Canvas(bmp)
-                val iconSize = (w * 0.22f).toInt()
+                val iconSize = (w * 0.18f).toInt()
                 val pad = (w * 0.02f).toInt().coerceAtLeast(3)
                 val boxSize = iconSize + pad * 2
                 val left = (w - boxSize) / 2
@@ -103,7 +130,7 @@ object QrCodeHelper {
                 val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
                 canvas.drawRoundRect(
                     RectF(left.toFloat(), top.toFloat(), (left + boxSize).toFloat(), (top + boxSize).toFloat()),
-                    10f, 10f, bgPaint
+                    8f, 8f, bgPaint
                 )
                 iconDrawable.setBounds(left + pad, top + pad, left + pad + iconSize, top + pad + iconSize)
                 iconDrawable.draw(canvas)
@@ -115,8 +142,8 @@ object QrCodeHelper {
     }
 
     fun decodeFromBitmap(bitmap: Bitmap): String? {
-        val scaled = if (bitmap.width > 1200 || bitmap.height > 1200) {
-            val ratio = 1200f / maxOf(bitmap.width, bitmap.height)
+        val scaled = if (bitmap.width > 1280 || bitmap.height > 1280) {
+            val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
             Bitmap.createScaledBitmap(bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true)
         } else {
             bitmap
@@ -126,15 +153,23 @@ object QrCodeHelper {
         val pixels = IntArray(w * h)
         scaled.getPixels(pixels, 0, w, 0, 0, w, h)
         val source = RGBLuminanceSource(w, h, pixels)
-        val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
-        return try {
-            val hints = mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true
-            )
-            MultiFormatReader().decode(binaryBitmap, hints).text
-        } catch (_: Exception) {
-            null
-        }
+        val hints = mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true
+        )
+        val reader = MultiFormatReader()
+        // 1. 正常亮暗扫描
+        try {
+            return reader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text
+        } catch (_: Exception) {}
+        // 2. 全局直方图扫描（适应屏幕偏暗/反光）
+        try {
+            return reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints).text
+        } catch (_: Exception) {}
+        // 3. 反色扫描（兼容深色模式反色码）
+        try {
+            return reader.decode(BinaryBitmap(HybridBinarizer(source.invert())), hints).text
+        } catch (_: Exception) {}
+        return null
     }
 }

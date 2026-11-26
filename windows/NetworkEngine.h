@@ -31,6 +31,7 @@ struct PeerSession {
     uint64_t     recvTotalBytes = 0;
     uint64_t     recvDoneBytes = 0;
     uint64_t     recvStartTick = 0;
+    uint32_t     recvFileCount = 0;
 };
 
 struct PeerDisplayItem {
@@ -43,6 +44,7 @@ public:
     using NotifyCallback = std::function<void()>;
     using ClipboardCallback = std::function<void(const std::string& text)>;
     using AlertCallback = std::function<void(const std::wstring& msg)>;
+    using TrayNotifyCallback = std::function<void(const std::wstring& title, const std::wstring& msg)>;
 
     static NetworkEngine& Instance();
 
@@ -73,6 +75,7 @@ public:
     NotifyCallback    onLogsChanged;
     ClipboardCallback onClipboardReceived;
     AlertCallback     onAlert;
+    TrayNotifyCallback onTrayNotify;
 
 private:
     NetworkEngine() = default;

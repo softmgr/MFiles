@@ -93,9 +93,13 @@ final class TransferManager: ObservableObject {
 
     private func triggerHaptic() {
         DispatchQueue.main.async {
-            let generator = UIImpactFeedbackGenerator(style: .medium)
+            let generator = UIImpactFeedbackGenerator(style: .heavy)
             generator.prepare()
-            generator.impactOccurred()
+            if #available(iOS 13.0, *) {
+                generator.impactOccurred(intensity: 1.0)
+            } else {
+                generator.impactOccurred()
+            }
         }
     }
 
@@ -675,6 +679,7 @@ final class TransferManager: ObservableObject {
         sessionsLock.unlock()
 
         upsertSavedPeerTop(session.info)
+        triggerHaptic()
         log("已连接设备：\(session.info.name) (\(remoteIp))")
 
         var peerGracefulDisconnect = false
@@ -937,40 +942,48 @@ final class TransferManager: ObservableObject {
     }
 
     private func generateEncryptedQrImage(ip: String) -> UIImage? {
+        var shortName = identity.deviceName
+        while shortName.utf8.count > 16 {
+            shortName.removeLast()
+        }
+
         var plain = Data("MFQR".utf8)
-        plain.append(0x01)
-        let ipB = Data(ip.utf8)
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, ip, &addr4) == 1 {
+            plain.append(0x02)
+            withUnsafeBytes(of: &addr4.s_addr) { plain.append(contentsOf: $0) }
+        } else {
+            plain.append(0x01)
+            let ipB = Data(ip.utf8)
+            plain.append(UInt8(ipB.count)); plain.append(ipB)
+        }
         let cdB = Data(identity.pairCode.utf8)
-        let nmB = Data(identity.deviceName.utf8)
-        let idB = Data(identity.deviceId.utf8)
-   
-        plain.append(UInt8(ipB.count)); plain.append(ipB)
+        let nmB = Data(shortName.utf8)
         plain.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
         plain.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
         plain.append(UInt8(cdB.count)); plain.append(cdB)
         plain.append(UInt8(nmB.count)); plain.append(nmB)
-        plain.append(UInt8(idB.count)); plain.append(idB)
-   
+
         guard let cipher = CryptoManager.encrypt(plain) else { return nil }
-        let payload = "MFILES1:" + cipher.base64EncodedString()
-   
+        let payload = "MF2:" + cipher.base64EncodedString()
+
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(payload.utf8), forKey: "inputMessage")
-        filter.setValue("H", forKey: "inputCorrectionLevel")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
-   
-        let size: CGFloat = 240
+
+        let size: CGFloat = 320
         let scale = size / output.extent.size.width
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let ctx = CIContext()
         guard let cgImg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
         let baseQr = UIImage(cgImage: cgImg)
-   
+
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
         return renderer.image { _ in
             baseQr.draw(in: CGRect(x: 0, y: 0, width: size, height: size))
             if let appIcon = loadAppIconImage() {
-                let iconSize = size * 0.22
+                let iconSize = size * 0.18
                 let pad: CGFloat = 4
                 let box = CGRect(
                     x: (size - iconSize - pad * 2) / 2,
@@ -998,18 +1011,44 @@ final class TransferManager: ObservableObject {
    
     func decodeEncryptedQrPayload(_ raw: String) -> (ip: String, port: UInt16, pairCode: String, name: String)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("MFILES1:") else { return nil }
-        let b64 = String(trimmed.dropFirst("MFILES1:".count))
-        guard let cipher = Data(base64Encoded: b64),
-              let plain = CryptoManager.decrypt(cipher),
-              plain.count >= 10,
-              plain[0] == 0x4D, plain[1] == 0x46, plain[2] == 0x51, plain[3] == 0x52, plain[4] == 0x01 else {
+        let b64: String
+        if trimmed.hasPrefix("MF2:") {
+            b64 = String(trimmed.dropFirst(4))
+        } else if trimmed.hasPrefix("MFILES1:") {
+            b64 = String(trimmed.dropFirst(8))
+        } else {
             return nil
         }
+
+        guard let cipher = Data(base64Encoded: b64),
+              let plain = CryptoManager.decrypt(cipher),
+              plain.count >= 12,
+              plain[0] == 0x4D, plain[1] == 0x46, plain[2] == 0x51, plain[3] == 0x52 else {
+            return nil
+        }
+
+        let ver = plain[4]
         var pos = 5
-        let ipLen = Int(plain[pos]); pos += 1
-        guard pos + ipLen + 3 <= plain.count else { return nil }
-        let ip = String(data: plain.subdata(in: pos..<(pos + ipLen)), encoding: .utf8) ?? ""; pos += ipLen
+        var ip = ""
+        if ver == 0x02 {
+            guard pos + 4 <= plain.count else { return nil }
+            var addr4 = in_addr()
+            _ = withUnsafeMutableBytes(of: &addr4.s_addr) { dst in
+                plain.copyBytes(to: dst, from: pos..<(pos + 4))
+            }
+            pos += 4
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &addr4, &buf, socklen_t(INET_ADDRSTRLEN))
+            ip = String(cString: buf)
+        } else if ver == 0x01 {
+            let ipLen = Int(plain[pos]); pos += 1
+            guard pos + ipLen <= plain.count else { return nil }
+            ip = String(data: plain.subdata(in: pos..<(pos + ipLen)), encoding: .utf8) ?? ""; pos += ipLen
+        } else {
+            return nil
+        }
+
+        guard pos + 3 <= plain.count else { return nil }
         let port = (UInt16(plain[pos]) << 8) | UInt16(plain[pos + 1]); pos += 2
         let cdLen = Int(plain[pos]); pos += 1
         guard pos + cdLen <= plain.count else { return nil }
