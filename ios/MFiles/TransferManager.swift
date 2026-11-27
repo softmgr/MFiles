@@ -571,8 +571,8 @@ final class TransferManager: ObservableObject {
         let liveDisc = discoveryMap[lastId]
         discoveryLock.unlock()
 
-        let targetIp = liveDisc?.ip ?? peer.ip
-        let targetPort = (liveDisc?.port ?? peer.port) > 0 ? (liveDisc?.port ?? peer.port) : Constants.DEFAULT_PORT
+        let targetIp = liveDisc?.device.ip ?? peer.ip
+        let targetPort = (liveDisc?.device.port ?? peer.port) > 0 ? (liveDisc?.device.port ?? peer.port) : Constants.DEFAULT_PORT
         guard !targetIp.isEmpty else { return }
         connectToPeer(ip: targetIp, port: targetPort, pairCode: peer.pairCode, isAutoReconnect: true, isFreshPair: false)
     }

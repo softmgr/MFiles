@@ -1354,7 +1354,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     CryptoEngine::Instance().Init(MFilesConst::PSK_SECRET);
     AppConfig::Instance().Load();
 
-    g_hColorIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_MFILES));
+    g_hColorIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
     if (!g_hColorIcon) g_hColorIcon = LoadIconW(nullptr, IDI_APPLICATION);
     g_hGrayIcon  = CreateGrayscaleIcon(g_hColorIcon);
 

@@ -236,6 +236,7 @@ class TransferService : Service() {
                             discovered[devId] = DiscoveredDevice(devId, devName, ip, port, System.currentTimeMillis())
                             if (prev == null || prev.ip != ip || prev.name != devName || prev.port != port) {
                                 onDiscoveryUpdated?.invoke()
+                                onPeersUpdated?.invoke()
                             }
                             if (isReply == 0) {
                                 try {
@@ -295,6 +296,12 @@ class TransferService : Service() {
                                         } catch (_: Exception) {}
                                     }
                                 }
+                            } else {
+                                val lastActiveId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+                                    .getString("last_active_id", "").orEmpty()
+                                if (lastActiveId == devId && sessions[devId]?.alive != true) {
+                                    reconnectLastPeerIfNeeded()
+                                }
                             }
                         }
                     }
@@ -335,17 +342,15 @@ class TransferService : Service() {
                 if (expiredAny) {
                     onDiscoveryUpdated?.invoke()
                     onPeersUpdated?.invoke()
-                    val lastActiveId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
-                        .getString("last_active_id", "").orEmpty()
-                    if (lastActiveId == devId) {
-                        reconnectLastPeerIfNeeded()
-                    }
                 }
 
-                for (sess in sessions.values) {
+                for (sess in sessions.values.toList()) {
                     if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
+                        sessions.remove(sess.info.deviceId, sess)
+                        closeSession(sess)
                         log("设备 ${sess.info.name} 心跳超时，已断开")
-                        disconnectPeer(sess.info.deviceId)
+                        onPeersUpdated?.invoke()
+                        onDiscoveryUpdated?.invoke()
                     } else if (now - sess.lastSendMs >= Constants.HEARTBEAT_MS) {
                         sendEncryptedFrame(sess, byteArrayOf(0x08))
                     }

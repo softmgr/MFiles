@@ -31,7 +31,6 @@ public:
     void MarkPeerUnpaired(const std::string& deviceId);
     void ClearPeerUnpaired(const std::string& deviceId);
     std::wstring GetExeDir() const;
-    static const std::wstring& GetMFilesDataDir();
 
 private:
     AppConfig() = default;

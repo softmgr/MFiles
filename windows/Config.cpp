@@ -20,22 +20,14 @@ static std::string TrimCfgStr(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-AppConfig& AppConfig::Instance() {
-    static AppConfig inst;
-    return inst;
-}
-
-std::wstring AppConfig::GetExeDir() const {
-    wchar_t path[MAX_PATH] = { 0 };
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring s(path);
-    size_t pos = s.find_last_of(L"\\/");
-    return (pos != std::wstring::npos) ? s.substr(0, pos) : L".";
-}
-
-const std::wstring& AppConfig::GetMFilesDataDir() {
+static const std::wstring& GetMFilesDataDir() {
     static const std::wstring s_dataDir = []() -> std::wstring {
-        std::wstring exeDir = GetExeDir();
+        wchar_t buf[MAX_PATH] = { 0 };
+        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        std::wstring exeDir(buf);
+        size_t pos = exeDir.find_last_of(L"\\/");
+        exeDir = (pos != std::wstring::npos) ? exeDir.substr(0, pos) : L".";
+
         std::wstring probePath = exeDir + L"\\.mfiles_write_probe";
         HANDLE hProbe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -53,6 +45,19 @@ const std::wstring& AppConfig::GetMFilesDataDir() {
         return exeDir;
     }();
     return s_dataDir;
+}
+
+AppConfig& AppConfig::Instance() {
+    static AppConfig inst;
+    return inst;
+}
+
+std::wstring AppConfig::GetExeDir() const {
+    wchar_t path[MAX_PATH] = { 0 };
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring s(path);
+    size_t pos = s.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? s.substr(0, pos) : L".";
 }
 
 void AppConfig::Load() {
