@@ -69,8 +69,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 struct MFilesApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
-    @State private var bgTask: UIBackgroundTaskIdentifier = .invalid
-    @State private var bgEndWorkItem: DispatchWorkItem?
 
     init() {
         TransferManager.shared.start()
@@ -82,38 +80,13 @@ struct MFilesApp: App {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                bgEndWorkItem?.cancel()
-                bgEndWorkItem = nil
-                if bgTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                    bgTask = .invalid
-                }
                 AppDelegate.postPersistentStatusNotification()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     TransferManager.shared.onAppBecameActive()
                 }
             } else if phase == .background {
                 AppDelegate.postPersistentStatusNotification()
-                bgEndWorkItem?.cancel()
-
-                // 申请短暂后台窗口处理收尾，随后主动暂停后台网络循环并结束任务，让系统冻结而非强杀进程
-                bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesGracefulSuspend") {
-                    TransferManager.shared.onAppEnteredBackground()
-                    if bgTask != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTask)
-                        bgTask = .invalid
-                    }
-                }
-
-                let work = DispatchWorkItem {
-                    TransferManager.shared.onAppEnteredBackground()
-                    if bgTask != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTask)
-                        bgTask = .invalid
-                    }
-                }
-                bgEndWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: work)
+                TransferManager.shared.onAppEnteredBackground()
             }
         }
     }

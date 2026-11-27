@@ -44,6 +44,9 @@ final class TransferManager: ObservableObject {
         }
     }
     private var isInBackgroundSuspended = false
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var bgSuspendWorkItem: DispatchWorkItem?
+    private var heartbeatGen: Int = 0
     private var wakeResetWorkItem: DispatchWorkItem?
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
@@ -378,10 +381,13 @@ final class TransferManager: ObservableObject {
     }
 
     private func startHeartbeatTimer() {
-        DispatchQueue.global(qos: .background).async { [self] in
-            while self.running {
+        heartbeatGen += 1
+        let myGen = heartbeatGen
+        DispatchQueue.global(qos: .utility).async { [self] in
+            while self.running && self.heartbeatGen == myGen && !self.isInBackgroundSuspended {
                 Thread.sleep(forTimeInterval: 1.0)
-                if self.isInBackgroundSuspended { continue }
+                if !self.running || self.heartbeatGen != myGen || self.isInBackgroundSuspended { break }
+  
                 if self.udpFd >= 0 {
                     var pkt = Data("MFDP".utf8)
                     pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
@@ -575,6 +581,10 @@ final class TransferManager: ObservableObject {
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
+        bgSuspendWorkItem?.cancel()
+        bgSuspendWorkItem = nil
+        endBgTaskIfNeeded()
+
         UIApplication.shared.isIdleTimerDisabled = keepScreenOn
         if isInBackgroundSuspended {
             isInBackgroundSuspended = false
@@ -584,16 +594,46 @@ final class TransferManager: ObservableObject {
             if udpFd < 0 {
                 startUdpDiscovery()
             }
+            startHeartbeatTimer()
         }
         refreshLocalNetworkInfoIfNeeded()
         reconnectLastPeerIfNeeded()
     }
 
     func onAppEnteredBackground() {
-        guard !isTransferring else { return }
-        isInBackgroundSuspended = true
+        bgSuspendWorkItem?.cancel()
+        bgSuspendWorkItem = nil
+        endBgTaskIfNeeded()
 
-        // 关闭当前空闲连接与监听套接字，避免 iOS 挂起期间因持有活跃端口被系统杀死
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesGracefulSuspend") { [weak self] in
+            self?.performBackgroundSuspend()
+        }
+
+        // 若未在传输文件，仅给 3 秒宽限（兼容下拉控制中心/切出复制文本），随后立即释放端口并让系统安全冻结
+        if !isTransferring {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.isTransferring else { return }
+                self.performBackgroundSuspend()
+            }
+            bgSuspendWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        }
+    }
+
+    private func endBgTaskIfNeeded() {
+        if bgTask != .invalid {
+            let id = bgTask
+            bgTask = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    func performBackgroundSuspend() {
+        bgSuspendWorkItem?.cancel()
+        bgSuspendWorkItem = nil
+        isInBackgroundSuspended = true
+        heartbeatGen += 1
+
         sessionsLock.lock()
         let activeList = Array(sessions.values)
         sessions.removeAll()
@@ -614,7 +654,14 @@ final class TransferManager: ObservableObject {
             udpFd = -1
             Darwin.close(fdToClose)
         }
+
+        URLCache.shared.removeAllCachedResponses()
+        DispatchQueue.main.async {
+            self.cachedQrImage = nil
+            self.cachedQrKey = ""
+        }
         refreshDeviceListsUI()
+        endBgTaskIfNeeded()
     }
 
     func wakeScreenOnceOnReceive() {
@@ -957,7 +1004,12 @@ final class TransferManager: ObservableObject {
                 let finalName = session.savedFileName
                 session.savedFileName = ""
                 session.recvFileIdx = UInt32.max
-                DispatchQueue.main.async { self.isTransferring = false }
+                DispatchQueue.main.async {
+                    self.isTransferring = false
+                    if UIApplication.shared.applicationState == .background {
+                        self.performBackgroundSuspend()
+                    }
+                }
                 triggerHaptic()
                 wakeScreenOnceOnReceive()
                 if !finalName.isEmpty {
@@ -1142,7 +1194,12 @@ final class TransferManager: ObservableObject {
             var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
             self.appendU64BE(&endPkt, taskId)
             targets.forEach { _ = self.sendFrame(session: $0, plain: endPkt) }
-            DispatchQueue.main.async { self.isTransferring = false }
+            DispatchQueue.main.async {
+                self.isTransferring = false
+                if UIApplication.shared.applicationState == .background {
+                    self.performBackgroundSuspend()
+                }
+            }
             if !self.abortRequested {
                 self.triggerHaptic()
             }

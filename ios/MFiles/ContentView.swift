@@ -276,7 +276,7 @@ struct ContentView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            LazyVStack(alignment: .leading, spacing: 3) {
                                 if mgr.logs.isEmpty {
                                     Text("暂无日志")
                                         .font(.system(size: 11, design: .monospaced))
@@ -486,12 +486,25 @@ struct QrScannerSheet: View {
             }
 
             VStack {
+                Text(statusHint)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.65))
+                    .cornerRadius(8)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 20)
+
+                Spacer()
+
                 HStack {
                     Button("取消") { dismiss() }
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.6))
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.65))
                         .cornerRadius(8)
                     Spacer()
                     Button(torchOn ? "关灯" : "手电筒") {
@@ -499,31 +512,26 @@ struct QrScannerSheet: View {
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.6))
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.65))
                     .cornerRadius(8)
                     Spacer()
-                    Button("相册") { showPhotoPicker = true }
+                    Button("从照片选择") { showPhotoPicker = true }
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.6))
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.65))
                         .cornerRadius(8)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
-
-                Spacer()
-
-                Text(statusHint)
-                    .font(.footnote)
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.65))
-                    .cornerRadius(8)
-                    .padding(.bottom, 34)
+                .padding(.bottom, 34)
             }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = TransferManager.shared.keepScreenOn
         }
         .sheet(isPresented: $showPhotoPicker) {
             PhotoQrPicker { image in

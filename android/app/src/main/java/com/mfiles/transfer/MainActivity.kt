@@ -737,6 +737,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val textureView = TextureView(this).apply {
+            keepScreenOn = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -758,14 +759,35 @@ class MainActivity : ComponentActivity() {
         }
         rootFrame.addView(frameBox)
 
-        // 顶部操作栏：取消 + 手电筒 + 从相册选择
-        val topBar = LinearLayout(this).apply {
+        // 顶部提示文字（原在底部，现移至顶部）
+        val tvHint = TextView(this).apply {
+            text = if (withCamera) "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
+                   else "请点击右下角“从相册选择”选取二维码图片"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(28)
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+            }
+        }
+        rootFrame.addView(tvHint)
+
+        // 底部操作栏：取消 + 手电筒 + 从相册选择（原在顶部，现移至底部方便单手点击）
+        val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(16), dp(24), dp(16), dp(12))
+            setPadding(dp(16), dp(12), dp(16), dp(32))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
+                Gravity.BOTTOM
             )
         }
         val btnCancel = Button(this).apply {
@@ -786,31 +808,12 @@ class MainActivity : ComponentActivity() {
             text = "从相册选择"
             setOnClickListener { openSystemGalleryPicker() }
         }
-        topBar.addView(btnCancel)
-        topBar.addView(spacer1)
-        topBar.addView(btnTorch)
-        topBar.addView(spacer2)
-        topBar.addView(btnGallery)
-        rootFrame.addView(topBar)
-
-        // 底部提示文字
-        val tvHint = TextView(this).apply {
-            text = if (withCamera) "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
-                   else "请点击右上角“从相册选择”选取二维码图片"
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                bottomMargin = dp(40)
-            }
-        }
-        rootFrame.addView(tvHint)
+        bottomBar.addView(btnCancel)
+        bottomBar.addView(spacer1)
+        bottomBar.addView(btnTorch)
+        bottomBar.addView(spacer2)
+        bottomBar.addView(btnGallery)
+        rootFrame.addView(bottomBar)
 
         if (withCamera) {
             textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -831,6 +834,7 @@ class MainActivity : ComponentActivity() {
             activeScannerDialog = null
         }
         dlg.setContentView(rootFrame)
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         activeScannerDialog = dlg
         dlg.show()
     }
