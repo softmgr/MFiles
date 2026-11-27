@@ -52,7 +52,7 @@ jobs:
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Portal-Windows-x64-${{ matrix.flavor }}
+          name: MFiles-Windows-x64-${{ matrix.flavor }}
           path: windows/x64/Release/MFiles.exe
           if-no-files-found: error
 
@@ -83,16 +83,16 @@ jobs:
             PSK_VAL="$PSK_PUBLIC_VAL"
           fi
           gradle assembleDebug -PPSK_SECRET="$PSK_VAL"
-          mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
+          mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
+            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
           fi
       - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Portal-Android-APK-${{ matrix.flavor }}
-          path: android/app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
+          name: MFiles-Android-APK-${{ matrix.flavor }}
+          path: android/app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
           if-no-files-found: error
 
   build-ios:
@@ -134,10 +134,10 @@ jobs:
             CODE_SIGN_IDENTITY=""
           mkdir -p Payload
           cp -r build_ios/Build/Products/Release-iphoneos/MFiles.app Payload/
-          zip -r Portal-iOS-Unsigned-${{ matrix.flavor }}.ipa Payload
+          zip -r MFiles-Unsigned-${{ matrix.flavor }}.ipa Payload
       - name: Upload iOS Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Portal-iOS-Unsigned-IPA-${{ matrix.flavor }}
-          path: Portal-iOS-Unsigned-${{ matrix.flavor }}.ipa
+          name: MFiles-iOS-Unsigned-IPA-${{ matrix.flavor }}
+          path: MFiles-Unsigned-${{ matrix.flavor }}.ipa
           if-no-files-found: error
