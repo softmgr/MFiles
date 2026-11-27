@@ -489,22 +489,26 @@ namespace {
             }
             return;
         }
+        std::wstring winTitle = (snap.isSending ? L"传送门 - 正在发送至 " : L"传送门 - 正在接收自 ") +
+            Utf8ToWide(snap.peerName);
         if (!g_hProgressWnd || !IsWindow(g_hProgressWnd)) {
             UINT dpi = GetWindowDpiSafe(g_hMainWnd);
             DWORD style = WS_POPUP | WS_CAPTION | WS_VISIBLE;
             DWORD exStyle = WS_EX_TOPMOST;
-            RECT wrc = CalcWindowRectForClient(410, 138, style, exStyle, dpi);
+            RECT wrc = CalcWindowRectForClient(520, 138, style, exStyle, dpi);
             int w = wrc.right - wrc.left;
             int h = wrc.bottom - wrc.top;
             RECT wa{};
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-            g_hProgressWnd = CreateWindowExW(exStyle, L"MFilesProgressClass", L"传送门 - 文件传输",
+            g_hProgressWnd = CreateWindowExW(exStyle, L"MFilesProgressClass", winTitle.c_str(),
                 style, wa.right - w - DpiScale(20, dpi), wa.bottom - h - DpiScale(20, dpi), w, h,
                 g_hMainWnd, nullptr, g_hInst, nullptr);
+        } else {
+            SetWindowTextW(g_hProgressWnd, winTitle.c_str());
         }
-        std::wstring title = (snap.isSending ? L"正在发送至 " : L"正在接收自 ") +
-            Utf8ToWide(snap.peerName) + L"：" + Utf8ToWide(snap.currentFile);
-        SetWindowTextW(GetDlgItem(g_hProgressWnd, IDC_PROG_LABEL), title.c_str());
+
+        std::wstring fileLabel = snap.currentFile.empty() ? L"准备传输..." : Utf8ToWide(snap.currentFile);
+        SetWindowTextW(GetDlgItem(g_hProgressWnd, IDC_PROG_LABEL), fileLabel.c_str());
 
         int pct = (snap.totalBytes > 0) ? static_cast<int>((snap.transferredBytes * 100ULL) / snap.totalBytes) : 0;
         SendMessageW(GetDlgItem(g_hProgressWnd, IDC_PROG_BAR), PBM_SETPOS, pct, 0);
@@ -526,17 +530,17 @@ namespace {
             g_hProgFont = CreateDpiFont(dpi);
 
             CreateWindowExW(0, L"STATIC", L"准备传输...", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS,
-                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(382, dpi), DpiScale(22, dpi),
+                DpiScale(14, dpi), DpiScale(12, dpi), DpiScale(492, dpi), DpiScale(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PROG_LABEL), g_hInst, nullptr);
             HWND hBar = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                DpiScale(14, dpi), DpiScale(42, dpi), DpiScale(382, dpi), DpiScale(22, dpi),
+                DpiScale(14, dpi), DpiScale(42, dpi), DpiScale(492, dpi), DpiScale(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PROG_BAR), g_hInst, nullptr);
             SendMessageW(hBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             CreateWindowExW(0, L"STATIC", L"进度：0%", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(74, dpi), DpiScale(276, dpi), DpiScale(22, dpi),
+                DpiScale(14, dpi), DpiScale(74, dpi), DpiScale(492, dpi), DpiScale(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PROG_STAT), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"中止传送", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(306, dpi), DpiScale(96, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
+                DpiScale(416, dpi), DpiScale(98, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PROG_ABORT), g_hInst, nullptr);
             ApplyFontToChildren(hwnd, g_hProgFont);
             return 0;

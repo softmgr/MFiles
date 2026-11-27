@@ -2,6 +2,7 @@ package com.mfiles.transfer
 
 import android.app.*
 import android.content.*
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.*
@@ -79,6 +80,8 @@ class TransferService : Service() {
         var recvTaskId = 0L
         var recvFileIndex = -1
         var currentOutStream: OutputStream? = null
+        var currentTempUri: Uri? = null
+        var currentTempFile: File? = null
         var currentSavedName = ""
         var recvTotalBytes = 0L
         var recvDoneBytes = 0L
@@ -90,6 +93,7 @@ class TransferService : Service() {
         acquireMulticastLock()
         startForegroundNotification()
         startEngine()
+        ioPool.execute { cleanupResidualTempFiles() }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -454,7 +458,7 @@ class TransferService : Service() {
 
     private fun closeSession(sess: PeerSession) {
         sess.alive = false
-        try { sess.currentOutStream?.close() } catch (_: Exception) {}
+        finalizeOrDeleteDownload(sess, commit = false)
         try { sess.socket.close() } catch (_: Exception) {}
     }
 
@@ -671,15 +675,14 @@ class TransferService : Service() {
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
                 0x04 -> {
-                    try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
-                    tempSess.currentOutStream = null
-                    tempSess.currentSavedName = ""
+                    finalizeOrDeleteDownload(tempSess, commit = false)
                     tempSess.recvTaskId = bb.long
-                    bb.int // fileCount
+                    val fileCount = bb.int
                     tempSess.recvTotalBytes = bb.long
                     tempSess.recvDoneBytes = 0L
                     tempSess.recvFileIndex = -1
                     wakeScreenOnce()
+                    log("正在接收 ${tempSess.info.ip} 发送的 $fileCount 个文件 ...")
                 }
                 0x05 -> {
                     val taskId = bb.long
@@ -694,18 +697,11 @@ class TransferService : Service() {
                     if (taskId == tempSess.recvTaskId) {
                         if (fileIdx != tempSess.recvFileIndex || tempSess.currentOutStream == null) {
                             if (tempSess.currentOutStream != null) {
-                                try {
-                                    tempSess.currentOutStream?.flush()
-                                    tempSess.currentOutStream?.close()
-                                } catch (_: Exception) {}
-                                tempSess.currentOutStream = null
-                                if (tempSess.currentSavedName.isNotEmpty()) {
-                                    log("文件已保存至系统下载目录 Download/MFiles：${tempSess.currentSavedName}")
-                                }
+                                finalizeOrDeleteDownload(tempSess, commit = true)
                             }
                             tempSess.recvFileIndex = fileIdx
                             tempSess.currentSavedName = rawName.ifEmpty { "received_file.bin" }
-                            tempSess.currentOutStream = openDownloadOutputStream(tempSess.currentSavedName)
+                            tempSess.currentOutStream = openTempDownloadStream(tempSess, tempSess.currentSavedName)
                         }
                         if (chunk.isNotEmpty()) {
                             tempSess.currentOutStream?.write(chunk)
@@ -716,23 +712,13 @@ class TransferService : Service() {
                     }
                 }
                 0x06 -> {
-                    try { tempSess.currentOutStream?.flush(); tempSess.currentOutStream?.close() } catch (_: Exception) {}
-                    tempSess.currentOutStream = null
-                    val finalSavedName = tempSess.currentSavedName
-                    tempSess.currentSavedName = ""
-                    tempSess.recvFileIndex = -1
+                    finalizeOrDeleteDownload(tempSess, commit = true)
                     onProgressUpdated?.invoke(ProgressState(false))
                     triggerHaptic()
                     wakeScreenOnce()
-                    if (finalSavedName.isNotEmpty()) {
-                        log("文件已保存至系统下载目录 Download/MFiles：$finalSavedName")
-                    }
                 }
                 0x07 -> {
-                    try { tempSess.currentOutStream?.close() } catch (_: Exception) {}
-                    tempSess.currentOutStream = null
-                    tempSess.currentSavedName = ""
-                    tempSess.recvFileIndex = -1
+                    finalizeOrDeleteDownload(tempSess, commit = false)
                     onProgressUpdated?.invoke(ProgressState(false))
                     log("对方中止了文件传输")
                 }
@@ -758,18 +744,121 @@ class TransferService : Service() {
         onDiscoveryUpdated?.invoke()
     }
 
-    private fun openDownloadOutputStream(fileName: String): OutputStream? {
+    private fun cleanupResidualTempFiles() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME)
+                val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                val args = arrayOf("%.mfiles_part_tmp")
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    null
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        try { contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+                    }
+                }
+            }
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
+            if (dir.exists() && dir.isDirectory) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".mfiles_part_tmp")) {
+                        try { f.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun openTempDownloadStream(sess: PeerSession, finalFileName: String): OutputStream? {
+        val tempName = "$finalFileName.mfiles_part_tmp"
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.DISPLAY_NAME, tempName)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            sess.currentTempUri = uri
+            sess.currentTempFile = null
             contentResolver.openOutputStream(uri)
         } else {
+            @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
             dir.mkdirs()
-            FileOutputStream(File(dir, fileName))
+            val f = File(dir, tempName)
+            if (f.exists()) f.delete()
+            sess.currentTempUri = null
+            sess.currentTempFile = f
+            FileOutputStream(f)
+        }
+    }
+
+    private fun finalizeOrDeleteDownload(sess: PeerSession, commit: Boolean) {
+        try { sess.currentOutStream?.flush() } catch (_: Exception) {}
+        try { sess.currentOutStream?.close() } catch (_: Exception) {}
+        sess.currentOutStream = null
+
+        val uri = sess.currentTempUri
+        val file = sess.currentTempFile
+        val desiredName = sess.currentSavedName.ifEmpty { "received_file.bin" }
+        sess.currentTempUri = null
+        sess.currentTempFile = null
+        sess.currentSavedName = ""
+        sess.recvFileIndex = -1
+
+        if (!commit) {
+            if (uri != null) {
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            }
+            if (file != null) {
+                try { file.delete() } catch (_: Exception) {}
+            }
+            return
+        }
+
+        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val updateValues = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, desiredName)
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, updateValues, null, null)
+                var actualName = desiredName
+                contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        if (idx >= 0) actualName = c.getString(idx) ?: desiredName
+                    }
+                }
+                log("文件已保存至系统下载目录 Download/MFiles：$actualName")
+            } catch (_: Exception) {
+                log("文件已保存至系统下载目录 Download/MFiles：$desiredName")
+            }
+        } else if (file != null) {
+            @Suppress("DEPRECATION")
+            val dir = file.parentFile ?: File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
+            var target = File(dir, desiredName)
+            if (target.exists()) {
+                val dot = desiredName.lastIndexOf('.')
+                val stem = if (dot > 0) desiredName.substring(0, dot) else desiredName
+                val ext = if (dot > 0) desiredName.substring(dot) else ""
+                var idx = 1
+                while (target.exists()) {
+                    target = File(dir, "$stem ($idx)$ext")
+                    idx++
+                }
+            }
+            val finalFile = if (file.renameTo(target)) target else file
+            MediaScannerConnection.scanFile(this, arrayOf(finalFile.absolutePath), null, null)
+            log("文件已保存至系统下载目录 Download/MFiles：${finalFile.name}")
         }
     }
 

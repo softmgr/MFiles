@@ -62,6 +62,7 @@ final class TransferManager: ObservableObject {
         var recvTaskId: UInt64 = 0
         var recvFileIdx: UInt32 = UInt32.max
         var fileHandle: FileHandle?
+        var tempFileUrl: URL?
         var savedFileName = ""
         var recvTotal: UInt64 = 0
         var recvDone: UInt64 = 0
@@ -130,6 +131,14 @@ final class TransferManager: ObservableObject {
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
+        DispatchQueue.global(qos: .background).async {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            if let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
+                for item in items where item.pathExtension == "mfiles_part_tmp" {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }
         refreshLocalNetworkInfoIfNeeded()
         log("服务已启动，本机固定配对码：\(identity.pairCode)")
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
@@ -957,12 +966,18 @@ final class TransferManager: ObservableObject {
             } else if cmd == 0x04, pkt.count >= 21 {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
+                if let oldTmp = session.tempFileUrl {
+                    try? FileManager.default.removeItem(at: oldTmp)
+                    session.tempFileUrl = nil
+                }
                 session.savedFileName = ""
                 session.recvTaskId = readU64BE(pkt, 1)
+                let fileCount = readU32BE(pkt, 9)
                 session.recvTotal = readU64BE(pkt, 13)
                 session.recvDone = 0
                 session.recvFileIdx = UInt32.max
                 wakeScreenOnceOnReceive()
+                log("正在接收 \(session.info.ip) 发送的 \(fileCount) 个文件 ...")
             } else if cmd == 0x05, pkt.count >= 31 {
                 let taskId = readU64BE(pkt, 1)
                 let fileIdx = UInt32(readU32BE(pkt, 9))
@@ -977,15 +992,25 @@ final class TransferManager: ObservableObject {
                         try? oldFh.synchronize()
                         try? oldFh.close()
                         session.fileHandle = nil
-                        if !session.savedFileName.isEmpty {
-                            log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(session.savedFileName)")
+                        if let tmpUrl = session.tempFileUrl {
+                            let finalUrl = uniqueSaveUrl(baseName: session.savedFileName.isEmpty ? "received.bin" : session.savedFileName)
+                            do {
+                                try FileManager.default.moveItem(at: tmpUrl, to: finalUrl)
+                                log("文件已保存至“文件”（我的iPhone/MFiles）：\(finalUrl.lastPathComponent)")
+                            } catch {
+                                try? FileManager.default.removeItem(at: tmpUrl)
+                            }
+                            session.tempFileUrl = nil
                         }
                     }
                     session.recvFileIdx = fileIdx
-                    let dstUrl = uniqueSaveUrl(baseName: baseName)
-                    session.savedFileName = dstUrl.lastPathComponent
-                    FileManager.default.createFile(atPath: dstUrl.path, contents: nil)
-                    session.fileHandle = try? FileHandle(forWritingTo: dstUrl)
+                    let targetFinalUrl = uniqueSaveUrl(baseName: baseName)
+                    session.savedFileName = targetFinalUrl.lastPathComponent
+                    let tmpUrl = targetFinalUrl.appendingPathExtension("mfiles_part_tmp")
+                    try? FileManager.default.removeItem(at: tmpUrl)
+                    session.tempFileUrl = tmpUrl
+                    FileManager.default.createFile(atPath: tmpUrl.path, contents: nil)
+                    session.fileHandle = try? FileHandle(forWritingTo: tmpUrl)
                 }
                 if !chunk.isEmpty {
                     session.fileHandle?.write(chunk)
@@ -1001,9 +1026,20 @@ final class TransferManager: ObservableObject {
                 try? session.fileHandle?.synchronize()
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
-                let finalName = session.savedFileName
+                let fallbackName = session.savedFileName
                 session.savedFileName = ""
                 session.recvFileIdx = UInt32.max
+                var committedName = fallbackName
+                if let tmpUrl = session.tempFileUrl {
+                    let finalUrl = uniqueSaveUrl(baseName: fallbackName.isEmpty ? "received.bin" : fallbackName)
+                    do {
+                        try FileManager.default.moveItem(at: tmpUrl, to: finalUrl)
+                        committedName = finalUrl.lastPathComponent
+                    } catch {
+                        try? FileManager.default.removeItem(at: tmpUrl)
+                    }
+                    session.tempFileUrl = nil
+                }
                 DispatchQueue.main.async {
                     self.isTransferring = false
                     if UIApplication.shared.applicationState == .background {
@@ -1012,12 +1048,16 @@ final class TransferManager: ObservableObject {
                 }
                 triggerHaptic()
                 wakeScreenOnceOnReceive()
-                if !finalName.isEmpty {
-                    log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(finalName)")
+                if !committedName.isEmpty {
+                    log("文件已保存至“文件”（我的iPhone/MFiles）：\(committedName)")
                 }
             } else if cmd == 0x07 {
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
+                if let tmpUrl = session.tempFileUrl {
+                    try? FileManager.default.removeItem(at: tmpUrl)
+                    session.tempFileUrl = nil
+                }
                 session.savedFileName = ""
                 session.recvFileIdx = UInt32.max
                 DispatchQueue.main.async { self.isTransferring = false }
@@ -1044,6 +1084,10 @@ final class TransferManager: ObservableObject {
         discoveryLock.unlock()
 
         try? session.fileHandle?.close()
+        if let leftoverTmp = session.tempFileUrl {
+            try? FileManager.default.removeItem(at: leftoverTmp)
+            session.tempFileUrl = nil
+        }
         Darwin.close(fd)
         if wasActive {
             if peerUnpaired {
@@ -1059,11 +1103,11 @@ final class TransferManager: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
         var clean = baseName.isEmpty ? "received.bin" : baseName
-        // iOS “文件”App 会自动隐藏以 "." 开头的文件导致无法查看或删除，自动转为 "_." 前缀
+        // iOS “文件” 会自动隐藏以 "." 开头的文件导致无法查看或删除，自动转为 "_." 前缀
         if clean.hasPrefix(".") {
             let trimmed = String(clean.drop(while: { $0 == "." }))
             clean = trimmed.isEmpty ? "dotfile.bin" : "_.\(trimmed)"
-            log("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在“文件”App中查看")
+            log("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在“文件”中查看")
         }
         var url = docs.appendingPathComponent(clean)
         var idx = 1

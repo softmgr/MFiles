@@ -130,6 +130,20 @@ bool NetworkEngine::Start(uint16_t port) {
 
     AppendLog(L"服务已启动，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
 
+    std::thread([]() {
+        std::wstring saveDir = AppConfig::Instance().GetSaveDir();
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW((saveDir + L"\\*.mfiles_part_tmp").c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    DeleteFileW((saveDir + L"\\" + fd.cFileName).c_str());
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+    }).detach();
+
     std::thread(&NetworkEngine::AcceptLoop, this).detach();
     std::thread(&NetworkEngine::DiscoveryRecvLoop, this).detach();
     std::thread(&NetworkEngine::DiscoverySendLoop, this).detach();
@@ -597,6 +611,8 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 session->recvDoneBytes  = 0;
                 session->recvFileIndex  = UINT32_MAX;
                 session->recvStartTick  = GetTickCount64();
+                AppendLog(L"正在接收 " + Utf8ToWide(session->info.ip) + L" 发送的 " +
+                    std::to_wstring(session->recvFileCount) + L" 个文件 ...");
 
                 MutexGuard plk(progressMutex_);
                 progress_ = { true, false, session->info.name, "", 0, session->recvTotalBytes, 0.0 };
@@ -616,15 +632,17 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
 
                     if (fileIndex != session->recvFileIndex || session->hWriteFile == INVALID_HANDLE_VALUE) {
                         if (session->hWriteFile != INVALID_HANDLE_VALUE) {
-                            std::wstring prevSavedPath = session->currentWritePath;
                             CloseSessionFile(*session, false);
+                            std::wstring prevSavedPath = session->currentWritePath;
+                            session->currentWritePath.clear();
                             if (!prevSavedPath.empty()) {
                                 AppendLog(L"文件接收完成：" + prevSavedPath);
                             }
                         }
                         session->recvFileIndex = fileIndex;
                         std::wstring wName = Utf8ToWide(utf8Name);
-                        session->currentWritePath = BuildUniqueSavePath(wName);
+                        std::wstring finalPath = BuildUniqueSavePath(wName);
+                        session->currentWritePath = finalPath + L".mfiles_part_tmp";
                         session->hWriteFile = CreateFileW(
                             session->currentWritePath.c_str(),
                             GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -653,9 +671,10 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 }
             }
         } else if (cmd == PacketCmd::TaskEnd) {
-            std::wstring savedPath = session->currentWritePath;
             uint32_t fileCount = session->recvFileCount;
             CloseSessionFile(*session, false);
+            std::wstring savedPath = session->currentWritePath;
+            session->currentWritePath.clear();
             {
                 MutexGuard plk(progressMutex_);
                 progress_.active = false;
@@ -721,10 +740,25 @@ void NetworkEngine::CloseSessionFile(PeerSession& session, bool deletePartial) {
         CloseHandle(session.hWriteFile);
         session.hWriteFile = INVALID_HANDLE_VALUE;
     }
-    if (deletePartial && !session.currentWritePath.empty()) {
-        DeleteFileW(session.currentWritePath.c_str());
+    if (!session.currentWritePath.empty()) {
+        if (deletePartial) {
+            DeleteFileW(session.currentWritePath.c_str());
+            session.currentWritePath.clear();
+        } else {
+            const std::wstring suffix = L".mfiles_part_tmp";
+            if (session.currentWritePath.size() > suffix.size() &&
+                session.currentWritePath.compare(session.currentWritePath.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                std::wstring finalPath = session.currentWritePath.substr(0, session.currentWritePath.size() - suffix.size());
+                if (GetFileAttributesW(finalPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    size_t slash = finalPath.find_last_of(L"\\/");
+                    std::wstring base = (slash != std::wstring::npos) ? finalPath.substr(slash + 1) : finalPath;
+                    finalPath = BuildUniqueSavePath(base);
+                }
+                MoveFileExW(session.currentWritePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                session.currentWritePath = finalPath;
+            }
+        }
     }
-    session.currentWritePath.clear();
     session.recvFileIndex = UINT32_MAX;
 }
 

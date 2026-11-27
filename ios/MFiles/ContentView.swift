@@ -499,29 +499,46 @@ struct QrScannerSheet: View {
 
                 Spacer()
 
-                HStack {
-                    Button("取消") { dismiss() }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.65))
-                        .cornerRadius(8)
-                    Spacer()
-                    Button(torchOn ? "关灯" : "手电筒") {
-                        torchOn.toggle()
+                HStack(spacing: 0) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("取消")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .frame(width: 104, height: 38)
+                            .foregroundColor(.white)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(8)
                     }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.65))
-                    .cornerRadius(8)
+
                     Spacer()
-                    Button("从照片选择") { showPhotoPicker = true }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.65))
-                        .cornerRadius(8)
+
+                    Button {
+                        torchOn.toggle()
+                    } label: {
+                        Text(torchOn ? "关灯" : "手电筒")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .frame(width: 104, height: 38)
+                            .foregroundColor(.white)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(8)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
+                        Text("从照片选择")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .frame(width: 104, height: 38)
+                            .foregroundColor(.white)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(8)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 34)
