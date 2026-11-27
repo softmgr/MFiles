@@ -1169,17 +1169,23 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
 
             HANDLE hFile = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                 OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-            if (hFile == INVALID_HANDLE_VALUE) continue;
+            if (hFile == INVALID_HANDLE_VALUE) {
+                AppendLog(L"无法读取文件（已跳过）：" + wBaseName);
+                continue;
+            }
 
             LARGE_INTEGER fSize{};
             GetFileSizeEx(hFile, &fSize);
             uint64_t fileSize = static_cast<uint64_t>(fSize.QuadPart);
             uint64_t offset = 0;
+            bool fileOk = true;
 
             do {
                 if (abortRequested_) break;
                 DWORD bytesRead = 0;
                 if (!ReadFile(hFile, readBuf.data(), static_cast<DWORD>(readBuf.size()), &bytesRead, nullptr)) {
+                    fileOk = false;
+                    AppendLog(L"读取文件失败（已跳过）：" + wBaseName);
                     break;
                 }
                 std::vector<uint8_t> chunkPkt;
@@ -1195,7 +1201,14 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
                     chunkPkt.insert(chunkPkt.end(), readBuf.begin(), readBuf.begin() + bytesRead);
                 }
 
-                for (auto& t : targets) SendEncryptedFrame(*t, chunkPkt);
+                bool anySent = false;
+                for (auto& t : targets) {
+                    if (SendEncryptedFrame(*t, chunkPkt)) anySent = true;
+                }
+                if (!anySent) {
+                    fileOk = false;
+                    break;
+                }
                 offset += bytesRead;
                 sentBytes += bytesRead;
 
@@ -1213,7 +1226,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             } while (offset < fileSize);
 
             CloseHandle(hFile);
-            if (!abortRequested_) {
+            if (fileOk && !abortRequested_) {
                 AppendLog(L"已发送文件：" + wBaseName);
             }
         }

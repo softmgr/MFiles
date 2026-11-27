@@ -854,10 +854,10 @@ class TransferService : Service() {
                         onProgressUpdated?.invoke(ProgressState(true, true, "发送：${entry.name}", pct))
                         if (n <= 0) break
                     }
-                }
-                if (!abortRequested.get()) {
-                    log("已发送文件：${entry.name}")
-                }
+                    if (!abortRequested.get()) {
+                        log("已发送文件：${entry.name}")
+                    }
+                } ?: log("无法读取文件（已跳过）：${entry.name}")
             }
 
             val endCmd: Byte = if (abortRequested.get()) 0x07 else 0x06

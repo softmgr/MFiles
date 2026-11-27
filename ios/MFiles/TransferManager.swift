@@ -1085,13 +1085,25 @@ final class TransferManager: ObservableObject {
             var sentBytes: UInt64 = 0
             for (idx, u) in urls.enumerated() {
                 if self.abortRequested { break }
-                guard let fh = try? FileHandle(forReadingFrom: u) else { continue }
+                guard let fh = try? FileHandle(forReadingFrom: u) else {
+                    self.log("无法读取文件（已跳过）：\(u.lastPathComponent)")
+                    continue
+                }
                 let fileSize = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? UInt64) ?? 0
                 let nameBytes = Data(u.lastPathComponent.utf8)
                 var offset: UInt64 = 0
+                var fileOk = true
 
                 while !self.abortRequested {
-                    let chunk = fh.readData(ofLength: Constants.FILE_CHUNK_SIZE)
+                    let chunk: Data
+                    do {
+                        chunk = (try fh.read(upToCount: Constants.FILE_CHUNK_SIZE)) ?? Data()
+                    } catch {
+                        fileOk = false
+                        self.log("读取文件失败（已跳过）：\(u.lastPathComponent)")
+                        break
+                    }
+
                     var pkt = Data([0x05])
                     self.appendU64BE(&pkt, taskId)
                     self.appendU32BE(&pkt, UInt32(idx))
@@ -1102,7 +1114,14 @@ final class TransferManager: ObservableObject {
                     self.appendU64BE(&pkt, offset)
                     pkt.append(chunk)
 
-                    targets.forEach { _ = self.sendFrame(session: $0, plain: pkt) }
+                    var anySent = false
+                    for t in targets {
+                        if self.sendFrame(session: t, plain: pkt) { anySent = true }
+                    }
+                    if !anySent {
+                        fileOk = false
+                        break
+                    }
                     offset += UInt64(chunk.count)
                     sentBytes += UInt64(chunk.count)
 
@@ -1115,7 +1134,7 @@ final class TransferManager: ObservableObject {
                     if chunk.isEmpty { break }
                 }
                 try? fh.close()
-                if !self.abortRequested {
+                if fileOk && !self.abortRequested {
                     self.log("已发送文件：\(u.lastPathComponent)")
                 }
             }
