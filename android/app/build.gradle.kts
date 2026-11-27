@@ -1,8 +1,20 @@
 // android/app/build.gradle.kts
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val rootVersionFile = rootProject.file("../version.txt")
+val verProps = Properties().apply {
+    if (rootVersionFile.exists()) {
+        rootVersionFile.inputStream().use { load(it) }
+    }
+}
+val appVersionName: String = verProps.getProperty("VERSION_NAME", "1.0.0").trim()
+val appVersionCode: Int = verProps.getProperty("VERSION_CODE", "1").trim().toIntOrNull() ?: 1
+val pskSecretValue: String = (project.findProperty("PSK_SECRET") as String?) ?: "ChuanSongMen-Public-Release-Key-2026"
 
 android {
     namespace = "com.mfiles.transfer"
@@ -12,8 +24,13 @@ android {
         applicationId = "com.mfiles.transfer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "PSK_SECRET", "\"$pskSecretValue\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {

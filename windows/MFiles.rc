@@ -2,33 +2,34 @@
 #pragma code_page(65001)
 #include <windows.h>
 #include "resource.h"
+#include "version.h"
 
-IDI_MFILES ICON "MFiles.ico"
+IDI_APPICON ICON "MFiles.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
- FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x0L
- FILEOS 0x40004L
- FILETYPE 0x1L
- FILESUBTYPE 0x0L
+FILEVERSION     MFILES_VERSION_NUM
+PRODUCTVERSION  MFILES_VERSION_NUM
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "MFiles"
-            VALUE "FileDescription", "MFiles 跨路由局域网文件与剪贴板互通"
-            VALUE "FileVersion", "1.0.0.0"
-            VALUE "InternalName", "MFiles"
+            VALUE "CompanyName",      "Portal"
+            VALUE "FileDescription",  "传送门 跨路由局域网文件与剪贴板互通"
+            VALUE "FileVersion",      MFILES_VERSION_STR
+            VALUE "InternalName",     "Portal"
             VALUE "OriginalFilename", "MFiles.exe"
-            VALUE "ProductName", "MFiles"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductName",      "传送门"
+            VALUE "ProductVersion",   MFILES_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x804, 1200
+        VALUE "Translation", 0x0804, 1200
     END
 END

@@ -5,7 +5,7 @@ enum Constants {
     // ================= 维护修改区（修改后重新编译即可） =================
     static let DEFAULT_PORT: UInt16       = 9527
     static let DISCOVERY_UDP_PORT: UInt16 = 9528
-    static let PSK_SECRET: String         = "HVrfQdreyxHPPZEEA8xOiIilGr29q35L3pbW"
+    static let PSK_SECRET: String         = (Bundle.main.object(forInfoDictionaryKey: "MFILES_PSK_SECRET") as? String) ?? "ChuanSongMen-Public-Release-Key-2026"
     // ===================================================================
 
     static let FRAME_MAGIC: UInt16        = 0x4D46

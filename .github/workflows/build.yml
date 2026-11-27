@@ -8,20 +8,60 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [internal, public]
     steps:
       - uses: actions/checkout@v4
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
-      - name: Build Win64 Standalone EXE
-        run: msbuild windows/MFiles.vcxproj /p:Configuration=Release /p:Platform=x64
+      - name: Inject Version and PSK
+        shell: pwsh
+        env:
+          PSK_INTERNAL_VAL: ${{ secrets.PSK_INTERNAL || 'ChuanSongMen-Internal-Test-Key-2026' }}
+          PSK_PUBLIC_VAL: ${{ secrets.PSK_PUBLIC || 'ChuanSongMen-Public-Release-Key-2026' }}
+        run: |
+          $verMap = @{}
+          Get-Content version.txt | ForEach-Object {
+            if ($_ -match '^\s*([^#=]+?)\s*=\s*(.+?)\s*$') {
+              $verMap[$matches[1]] = $matches[2]
+            }
+          }
+          $verName = $verMap['VERSION_NAME']
+          $verCode = $verMap['VERSION_CODE']
+          $parts = $verName.Split('.')
+          $v1 = if ($parts.Count -ge 1) { $parts[0] } else { '1' }
+          $v2 = if ($parts.Count -ge 2) { $parts[1] } else { '0' }
+          $v3 = if ($parts.Count -ge 3) { $parts[2] } else { '0' }
+          $verNum = "$v1,$v2,$v3,$verCode"
+
+          @"
+          #pragma once
+          #define MFILES_VERSION_STR "$verName"
+          #define MFILES_VERSION_NUM $verNum
+          "@ | Set-Content -Path windows\version.h -Encoding UTF8
+
+          $psk = if ("${{ matrix.flavor }}" -eq "internal") { $env:PSK_INTERNAL_VAL } else { $env:PSK_PUBLIC_VAL }
+          @"
+          #pragma once
+          #define MFILES_PSK_SECRET "$psk"
+          "@ | Set-Content -Path windows\build_secrets.h -Encoding UTF8
+      - name: Build Windows Release x64
+        run: msbuild windows/MFiles.vcxproj /p:Configuration=Release /p:Platform=x64 /m
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MFiles-Windows-x64
+          name: Portal-Windows-x64-${{ matrix.flavor }}
           path: windows/x64/Release/MFiles.exe
+          if-no-files-found: error
 
   build-android:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [internal, public]
     steps:
       - uses: actions/checkout@v4
       - name: Setup JDK 17
@@ -33,49 +73,71 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
       - name: Build Android APK
         working-directory: android
+        env:
+          PSK_INTERNAL_VAL: ${{ secrets.PSK_INTERNAL || 'ChuanSongMen-Internal-Test-Key-2026' }}
+          PSK_PUBLIC_VAL: ${{ secrets.PSK_PUBLIC || 'ChuanSongMen-Public-Release-Key-2026' }}
         run: |
-          gradle assembleDebug
-          mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/MFiles-debug.apk
+          if [ "${{ matrix.flavor }}" = "internal" ]; then
+            PSK_VAL="$PSK_INTERNAL_VAL"
+          else
+            PSK_VAL="$PSK_PUBLIC_VAL"
+          fi
+          gradle assembleDebug -PPSK_SECRET="$PSK_VAL"
+          mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/MFiles-debug.apk
+            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
           fi
       - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MFiles-Android-APK
-          path: android/app/build/outputs/apk/debug/MFiles-debug.apk
+          name: Portal-Android-APK-${{ matrix.flavor }}
+          path: android/app/build/outputs/apk/debug/Portal-${{ matrix.flavor }}.apk
           if-no-files-found: error
 
   build-ios:
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [internal, public]
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen & Generate Project
-        working-directory: ios
+      - name: Inject Version and PSK into Info.plist
+        env:
+          PSK_INTERNAL_VAL: ${{ secrets.PSK_INTERNAL || 'ChuanSongMen-Internal-Test-Key-2026' }}
+          PSK_PUBLIC_VAL: ${{ secrets.PSK_PUBLIC || 'ChuanSongMen-Public-Release-Key-2026' }}
+        run: |
+          VER_NAME=$(grep '^VERSION_NAME=' version.txt | cut -d'=' -f2 | tr -d '\r')
+          VER_CODE=$(grep '^VERSION_CODE=' version.txt | cut -d'=' -f2 | tr -d '\r')
+          if [ "${{ matrix.flavor }}" = "internal" ]; then
+            PSK_VAL="$PSK_INTERNAL_VAL"
+          else
+            PSK_VAL="$PSK_PUBLIC_VAL"
+          fi
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER_NAME" ios/MFiles/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER_CODE" ios/MFiles/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :MFILES_PSK_SECRET $PSK_VAL" ios/MFiles/Info.plist
+      - name: Install XcodeGen and Generate Project
         run: |
           brew install xcodegen
-          xcodegen generate
-      - name: Build Unsigned iOS App
-        working-directory: ios
+          cd ios && xcodegen generate
+      - name: Build Unsigned IPA
         run: |
-          xcodebuild -project MFiles.xcodeproj \
+          xcodebuild -project ios/MFiles.xcodeproj \
             -scheme MFiles \
             -configuration Release \
             -sdk iphoneos \
-            CONFIGURATION_BUILD_DIR=build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build_ios \
             CODE_SIGNING_ALLOWED=NO \
-            build
-      - name: Package Unsigned IPA for SideStore
-        working-directory: ios/build
-        run: |
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
           mkdir -p Payload
-          cp -rp MFiles.app Payload/
-          zip -r MFiles-iOS.ipa Payload
-      - name: Upload iOS IPA Artifact
+          cp -r build_ios/Build/Products/Release-iphoneos/MFiles.app Payload/
+          zip -r Portal-iOS-Unsigned-${{ matrix.flavor }}.ipa Payload
+      - name: Upload iOS Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MFiles-iOS-Unsigned-IPA
-          path: ios/build/MFiles-iOS.ipa
+          name: Portal-iOS-Unsigned-IPA-${{ matrix.flavor }}
+          path: Portal-iOS-Unsigned-${{ matrix.flavor }}.ipa
+          if-no-files-found: error

@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>MFiles</string>
+    <string>传送门</string>
     <key>CFBundleDisplayName</key>
-    <string>MFiles</string>
+    <string>传送门</string>
     <key>CFBundleExecutable</key>
     <string>MFiles</string>
     <key>CFBundlePackageType</key>
@@ -15,9 +15,11 @@
     <key>CFBundleIdentifier</key>
     <string>com.mfiles.transfer</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.0.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>MFILES_PSK_SECRET</key>
+    <string>ChuanSongMen-Public-Release-Key-2026</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>UIFileSharingEnabled</key>
@@ -25,11 +27,11 @@
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MFiles 跨路由局域网文件与剪贴板互通，用于发现周边设备并安全传输文件与剪贴板内容。</string>
+    <string>传送门 跨路由局域网文件与剪贴板互通，用于发现周边设备并安全传输文件与剪贴板内容。</string>
     <key>NSCameraUsageDescription</key>
-    <string>用于扫描 MFiles 设备二维码进行快速配对连接</string>
+    <string>用于扫描 传送门 设备二维码进行快速配对连接</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>用于从相册中选择 MFiles 设备二维码图片进行扫码连接</string>
+    <string>用于从相册中选择 传送门 设备二维码图片进行扫码连接</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

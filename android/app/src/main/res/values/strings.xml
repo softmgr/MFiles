@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MFiles</string>
-    <string name="app_description">MFiles 跨路由局域网文件与剪贴板互通，支持多端安全高速传输文件与同步剪贴板。</string>
+    <string name="app_name">传送门</string>
+    <string name="app_description">传送门 跨路由局域网文件与剪贴板互通，支持多端安全高速传输文件与同步剪贴板。</string>
 </resources>

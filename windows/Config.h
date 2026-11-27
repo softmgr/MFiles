@@ -30,10 +30,12 @@ public:
     bool IsPeerUnpaired(const std::string& deviceId) const;
     void MarkPeerUnpaired(const std::string& deviceId);
     void ClearPeerUnpaired(const std::string& deviceId);
+    std::wstring GetExeDir() const;
+    static const std::wstring& GetMFilesDataDir();
 
 private:
     AppConfig() = default;
-    std::wstring GetExeDir() const;
+
     std::wstring saveDir_;
     uint16_t listenPort_ = 9527;
     bool autoSendClipboard_ = false;

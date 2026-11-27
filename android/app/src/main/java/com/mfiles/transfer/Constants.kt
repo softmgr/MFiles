@@ -4,7 +4,7 @@ object Constants {
     // ================= 维护修改区（修改后重新编译即可） =================
     const val DEFAULT_PORT: Int       = 9527
     const val DISCOVERY_UDP_PORT: Int = 9528
-    const val PSK_SECRET: String      = "HVrfQdreyxHPPZEEA8xOiIilGr29q35L3pbW"
+    const val PSK_SECRET: String      = BuildConfig.PSK_SECRET
     // ===================================================================
 
     const val FRAME_MAGIC: Int        = 0x4D46

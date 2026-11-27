@@ -1,12 +1,13 @@
 // Constants.h
 #pragma once
 #include <cstdint>
+#include "build_secrets.h"
 
 namespace MFilesConst {
     // ================= 维护修改区（修改后重新编译即可） =================
     constexpr uint16_t DEFAULT_PORT       = 9527;   // 默认 TCP 监听与连接端口
     constexpr uint16_t DISCOVERY_UDP_PORT = 9528;   // 同层局域网 UDP 发现广播端口
-    constexpr const char* PSK_SECRET      = "HVrfQdreyxHPPZEEA8xOiIilGr29q35L3pbW"; // 加密共享密钥
+    constexpr const char* PSK_SECRET      = MFILES_PSK_SECRET; // 加密共享密钥
     // ===================================================================
 
     constexpr uint16_t FRAME_MAGIC        = 0x4D46; // "MF"

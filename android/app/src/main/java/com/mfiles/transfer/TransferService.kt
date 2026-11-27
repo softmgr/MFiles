@@ -122,11 +122,11 @@ class TransferService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
-                NotificationChannel(channelId, "MFiles 传输服务", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(channelId, "传送门 传输服务", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val notif = Notification.Builder(this, channelId)
-            .setContentTitle("MFiles 跨路由传输运行中")
+            .setContentTitle("传送门 跨路由传输运行中")
             .setContentText("本机固定配对码：${identity.pairCode} | 端口：${Constants.DEFAULT_PORT}")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .build()
@@ -140,7 +140,7 @@ class TransferService : Service() {
         val line = "[$ts] $msg"
         synchronized(serviceLogs) {
             serviceLogs.addFirst(line)
-            while (serviceLogs.size > 200) serviceLogs.removeLast()
+            while (serviceLogs.size > 1000) serviceLogs.removeLast()
         }
         onLog?.invoke(line)
     }
@@ -197,6 +197,7 @@ class TransferService : Service() {
                     bind(InetSocketAddress(Constants.DEFAULT_PORT))
                 }
                 log("服务已启动，本机固定配对码：${identity.pairCode}")
+                reconnectLastPeerIfNeeded()
                 while (running.get()) {
                     val cs = serverSocket?.accept() ?: break
                     val remoteIp = (cs.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
@@ -334,6 +335,11 @@ class TransferService : Service() {
                 if (expiredAny) {
                     onDiscoveryUpdated?.invoke()
                     onPeersUpdated?.invoke()
+                    val lastActiveId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+                        .getString("last_active_id", "").orEmpty()
+                    if (lastActiveId == devId) {
+                        reconnectLastPeerIfNeeded()
+                    }
                 }
 
                 for (sess in sessions.values) {
@@ -386,6 +392,7 @@ class TransferService : Service() {
             discovered[deviceId]?.let { oldDisc ->
                 discovered[deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
             }
+            triggerHaptic()
             log("已主动断开设备：${it.info.name}")
         }
         onPeersUpdated?.invoke()
@@ -613,10 +620,6 @@ class TransferService : Service() {
                 0x08 -> {} // Heartbeat
                 0x09 -> {
                     peerGracefulDisconnect = true
-                    val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
-                    if (prefs.getString("last_active_id", "") == tempSess.info.deviceId) {
-                        prefs.edit().remove("last_active_id").apply()
-                    }
                     break
                 }
                 0x0A -> {
@@ -629,7 +632,7 @@ class TransferService : Service() {
                     val bytes = ByteArray(len).also { bb.get(it) }
                     val text = String(bytes, Charsets.UTF_8)
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("MFiles", text))
+                    cm.setPrimaryClip(ClipData.newPlainText("传送门", text))
                     triggerHaptic()
                     val charCount = text.codePointCount(0, text.length)
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")

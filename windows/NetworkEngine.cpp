@@ -78,7 +78,7 @@ void NetworkEngine::AppendLog(const std::wstring& msg) {
     {
         MutexGuard lk(logMutex_);
         logs_.push_front(std::wstring(ts) + msg);
-        while (logs_.size() > 200) logs_.pop_back();
+        while (logs_.size() > 1000) logs_.pop_back();
     }
     if (onLogsChanged) onLogsChanged();
 }
@@ -765,7 +765,19 @@ void NetworkEngine::HeartbeatLoop() {
         }
         for (auto& sess : snapshot) {
             if (now - sess->lastRecvMs > static_cast<uint64_t>(MFilesConst::RECV_TIMEOUT_SEC) * 1000ULL) {
-                DisconnectPeer(sess->info.deviceId);
+                {
+                    MutexGuard lk(sessionsMutex_);
+                    auto it = sessions_.find(sess->info.deviceId);
+                    if (it != sessions_.end() && it->second == sess) {
+                        sessions_.erase(it);
+                    }
+                }
+                sess->alive = false;
+                closesocket(sess->sock);
+                CloseSessionFile(*sess, true);
+                AppendLog(L"设备心跳超时已断开：" + Utf8ToWide(sess->info.name));
+                if (onPeersChanged) onPeersChanged();
+                if (onDiscoveryChanged) onDiscoveryChanged();
                 continue;
             }
             if (now - sess->lastSendMs >= static_cast<uint64_t>(MFilesConst::HEARTBEAT_SEC) * 1000ULL) {

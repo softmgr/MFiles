@@ -455,7 +455,7 @@ struct QrScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showPhotoPicker = false
     @State private var torchOn = false
-    @State private var statusHint = "将取景框对准 MFiles 二维码（支持双指缩放 / 点击对焦）"
+    @State private var statusHint = "将取景框对准 传送门 二维码（支持双指缩放 / 点击对焦）"
     var onScanned: (String) -> Void
 
     var body: some View {

@@ -33,9 +33,31 @@ std::wstring AppConfig::GetExeDir() const {
     return (pos != std::wstring::npos) ? s.substr(0, pos) : L".";
 }
 
+const std::wstring& AppConfig::GetMFilesDataDir() {
+    static const std::wstring s_dataDir = []() -> std::wstring {
+        std::wstring exeDir = GetExeDir();
+        std::wstring probePath = exeDir + L"\\.mfiles_write_probe";
+        HANDLE hProbe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE) {
+            CloseHandle(hProbe);
+            return exeDir;
+        }
+
+        wchar_t appData[MAX_PATH] = { 0 };
+        if (GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) > 0 && wcslen(appData) > 0) {
+            std::wstring fallback = std::wstring(appData) + L"\\MFiles";
+            CreateDirectoryW(fallback.c_str(), nullptr);
+            return fallback;
+        }
+        return exeDir;
+    }();
+    return s_dataDir;
+}
+
 void AppConfig::Load() {
     std::lock_guard<std::mutex> lk(g_cfgMutex);
-    std::wstring iniPath = GetExeDir() + L"\\config.ini";
+    std::wstring iniPath = GetMFilesDataDir() + L"\\config.ini";
     wchar_t dirBuf[MAX_PATH] = { 0 };
     GetPrivateProfileStringW(L"General", L"SaveDir", L"", dirBuf, MAX_PATH, iniPath.c_str());
     saveDir_ = dirBuf;
@@ -44,7 +66,7 @@ void AppConfig::Load() {
         if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desktop))) {
             saveDir_ = std::wstring(desktop) + L"\\MFiles";
         } else {
-            saveDir_ = GetExeDir() + L"\\RecvFiles";
+            saveDir_ = GetMFilesDataDir() + L"\\RecvFiles";
         }
     }
     CreateDirectoryW(saveDir_.c_str(), nullptr);
@@ -57,7 +79,7 @@ void AppConfig::Load() {
 
     // 加载已配对设备 peers.dat
     savedPeers_.clear();
-    std::wstring peersPath = GetExeDir() + L"\\peers.dat";
+    std::wstring peersPath = GetMFilesDataDir() + L"\\peers.dat";
     std::ifstream ifs(peersPath, std::ios::binary);
     std::string line;
     while (std::getline(ifs, line)) {
@@ -92,7 +114,7 @@ void AppConfig::Load() {
     }
 
     unpairedPeers_.clear();
-    std::wstring unpairedPath = GetExeDir() + L"\\unpaired.dat";
+    std::wstring unpairedPath = GetMFilesDataDir() + L"\\unpaired.dat";
     std::ifstream uifs(unpairedPath, std::ios::binary);
     while (std::getline(uifs, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -104,20 +126,20 @@ void AppConfig::Load() {
 }
 
 void AppConfig::Save() {
-    std::wstring iniPath = GetExeDir() + L"\\config.ini";
+    std::wstring iniPath = GetMFilesDataDir() + L"\\config.ini";
     WritePrivateProfileStringW(L"General", L"SaveDir", saveDir_.c_str(), iniPath.c_str());
     wchar_t portBuf[16] = { 0 };
     wsprintfW(portBuf, L"%u", listenPort_);
     WritePrivateProfileStringW(L"General", L"Port", portBuf, iniPath.c_str());
     WritePrivateProfileStringW(L"General", L"AutoSendClipboard", autoSendClipboard_ ? L"1" : L"0", iniPath.c_str());
 
-    std::wstring peersPath = GetExeDir() + L"\\peers.dat";
+    std::wstring peersPath = GetMFilesDataDir() + L"\\peers.dat";
     std::ofstream ofs(peersPath, std::ios::binary | std::ios::trunc);
     for (const auto& p : savedPeers_) {
         ofs << p.deviceId << '\t' << p.name << '\t' << p.ip << '\t' << p.port << '\t' << p.pairCode << "\r\n";
     }
 
-    std::wstring unpairedPath = GetExeDir() + L"\\unpaired.dat";
+    std::wstring unpairedPath = GetMFilesDataDir() + L"\\unpaired.dat";
     std::ofstream uofs(unpairedPath, std::ios::binary | std::ios::trunc);
     for (const auto& uid : unpairedPeers_) {
         uofs << uid << "\r\n";

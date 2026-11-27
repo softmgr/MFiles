@@ -1,3 +1,3 @@
 // resource.h
 #pragma once
-#define IDI_MFILES 101
+#define IDI_APPICON 101

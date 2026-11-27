@@ -91,7 +91,7 @@ final class TransferManager: ObservableObject {
         DispatchQueue.main.async {
             // 新日志始终插入第 1 行
             self.logs.insert(line, at: 0)
-            if self.logs.count > 200 { self.logs.removeLast() }
+            if self.logs.count > 1000 { self.logs.removeLast() }
         }
     }
 
@@ -115,6 +115,9 @@ final class TransferManager: ObservableObject {
         startHeartbeatTimer()
         refreshLocalNetworkInfoIfNeeded()
         log("服务已启动，本机固定配对码：\(identity.pairCode)")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
+            self.reconnectLastPeerIfNeeded()
+        }
     }
 
     private func startTcpServer() {
@@ -284,6 +287,10 @@ final class TransferManager: ObservableObject {
                 self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
                 self.discoveryLock.unlock()
                 self.refreshDeviceListsUI()
+
+                if UserDefaults.standard.string(forKey: self.lastActivePeerIdKey) == devId {
+                    self.reconnectLastPeerIfNeeded()
+                }
 
                 // 上线自动补发解除配对通知
                 if self.unpairedPeerIds.contains(devId) {
@@ -547,29 +554,27 @@ final class TransferManager: ObservableObject {
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
         refreshLocalNetworkInfoIfNeeded()
-        let now = Date()
+        reconnectLastPeerIfNeeded()
+    }
+
+    func reconnectLastPeerIfNeeded() {
+        guard let lastId = UserDefaults.standard.string(forKey: lastActivePeerIdKey),
+              !lastId.isEmpty else { return }
+
         sessionsLock.lock()
-        let currentSessions = Array(sessions.values)
+        let alreadyConnected = (sessions[lastId]?.alive == true)
         sessionsLock.unlock()
+        if alreadyConnected { return }
 
-        // 1. 清理后台休眠期间已超过心跳时间的僵尸连接
-        for s in currentSessions {
-            if now.timeIntervalSince(s.lastRecv) > Constants.HEARTBEAT_SEC + 1.5 {
-                dropDeadSession(s.info.deviceId, reason: "后台休眠断线")
-            }
-        }
+        guard let peer = savedPeers.first(where: { $0.deviceId == lastId }) else { return }
+        discoveryLock.lock()
+        let liveDisc = discoveryMap[lastId]
+        discoveryLock.unlock()
 
-        // 2. 若上次有未手动断开的设备且当前不在线，立即自动重连
-        if let lastId = UserDefaults.standard.string(forKey: lastActivePeerIdKey),
-           !lastId.isEmpty {
-            sessionsLock.lock()
-            let alreadyAlive = sessions[lastId]?.alive ?? false
-            sessionsLock.unlock()
-
-            if !alreadyAlive, let target = savedPeers.first(where: { $0.deviceId == lastId }) {
-                connectToPeer(ip: target.ip, port: target.port, pairCode: target.pairCode, isAutoReconnect: true)
-            }
-        }
+        let targetIp = liveDisc?.ip ?? peer.ip
+        let targetPort = (liveDisc?.port ?? peer.port) > 0 ? (liveDisc?.port ?? peer.port) : Constants.DEFAULT_PORT
+        guard !targetIp.isEmpty else { return }
+        connectToPeer(ip: targetIp, port: targetPort, pairCode: peer.pairCode, isAutoReconnect: true, isFreshPair: false)
     }
 
     private func sendAll(fd: Int32, data: Data) -> Bool {
@@ -805,9 +810,6 @@ final class TransferManager: ObservableObject {
             } else if cmd == 0x09 {
                 // 对方主动点击了“断开”，清除本机的自动重连标记
                 peerGracefulDisconnect = true
-                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == session.info.deviceId {
-                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
-                }
                 break
             } else if cmd == 0x0A {
                 peerUnpaired = true

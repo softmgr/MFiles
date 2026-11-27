@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <VersionHelpers.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -271,10 +272,10 @@ namespace {
         std::wstring codeW = Utf8ToWide(NetworkEngine::Instance().GetIdentity().pairCode);
         std::wstring tip;
         if (peers.empty()) {
-            tip = L"MFiles 本机配对码：" + codeW;
+            tip = L"传送门 本机配对码：" + codeW;
             g_nid.hIcon = g_hGrayIcon ? g_hGrayIcon : g_hColorIcon;
         } else {
-            tip = L"MFiles 本机配对码：" + codeW + L"（已连接 " + std::to_wstring(peers.size()) + L" 台）";
+            tip = L"传送门 本机配对码：" + codeW + L"（已连接 " + std::to_wstring(peers.size()) + L" 台）";
             g_nid.hIcon = g_hColorIcon;
         }
         g_nid.uFlags = NIF_ICON | NIF_TIP;
@@ -396,7 +397,7 @@ namespace {
                     }
                 }
                 if (selectedIds.empty()) {
-                    ShowForegroundMessageBox(hwnd, L"请至少选择一台接收设备。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"请至少选择一台接收设备。", L"传送门", MB_ICONINFORMATION);
                     return 0;
                 }
                 if (g_pendingSend.type == PendingActionType::SendFiles) {
@@ -440,7 +441,7 @@ namespace {
         if (files.empty()) return;
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
-            ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
+            ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"传送门", MB_ICONINFORMATION);
             return;
         }
         if (peers.size() == 1) {
@@ -458,7 +459,7 @@ namespace {
         auto peers = NetworkEngine::Instance().GetConnectedPeers();
         if (peers.empty()) {
             if (showNoPeerAlert) {
-                ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
+                ShowForegroundMessageBox(g_hMainWnd, BuildNoPeerPromptWithLocalInfo(), L"传送门", MB_ICONINFORMATION);
             }
             return;
         }
@@ -497,7 +498,7 @@ namespace {
             int h = wrc.bottom - wrc.top;
             RECT wa{};
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-            g_hProgressWnd = CreateWindowExW(exStyle, L"MFilesProgressClass", L"MFiles 文件传输",
+            g_hProgressWnd = CreateWindowExW(exStyle, L"MFilesProgressClass", L"传送门 - 文件传输",
                 style, wa.right - w - DpiScale(20, dpi), wa.bottom - h - DpiScale(20, dpi), w, h,
                 g_hMainWnd, nullptr, g_hInst, nullptr);
         }
@@ -702,6 +703,45 @@ namespace {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
+    bool IsVistaAndAbove() {
+        return IsWindowsVistaOrGreater();
+    }
+
+    bool IsWin7AndAbove() {
+        return IsWindows7OrGreater();
+    }
+
+    void EnableAdminDragDrop(HWND hwnd) {
+        if (!hwnd) return;
+        DragAcceptFiles(hwnd, TRUE);
+        if (IsVistaAndAbove()) {
+            constexpr UINT WM_COPYGLOBALDATA = 0x0049;
+            HMODULE hDll = ::GetModuleHandleW(L"user32.dll");
+            if (hDll) {
+                if (IsWin7AndAbove()) {
+                    using MESSAGEFILTERFUNCEX = BOOL(WINAPI *)(HWND hWnd, UINT message, DWORD action, VOID * pChangeFilterStruct);
+                    const auto funcEx = reinterpret_cast<MESSAGEFILTERFUNCEX>(::GetProcAddress(hDll, "ChangeWindowMessageFilterEx"));
+                    if (funcEx) {
+                        constexpr DWORD kMsgFltAllow = 1; // MSGFLT_ALLOW
+                        funcEx(hwnd, WM_COPYDATA, kMsgFltAllow, nullptr);
+                        if (funcEx(hwnd, WM_DROPFILES, kMsgFltAllow, nullptr)) {
+                            funcEx(hwnd, WM_COPYGLOBALDATA, kMsgFltAllow, nullptr);
+                        }
+                    }
+                } else {
+                    using MESSAGEFILTERFUNC = BOOL(WINAPI *)(UINT message, DWORD dwFlag);
+                    const auto func = reinterpret_cast<MESSAGEFILTERFUNC>(::GetProcAddress(hDll, "ChangeWindowMessageFilter"));
+                    if (func) {
+                        func(WM_COPYDATA, MSGFLT_ADD);
+                        if (func(WM_DROPFILES, MSGFLT_ADD)) {
+                            func(WM_COPYGLOBALDATA, MSGFLT_ADD);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void ShowTrayContextMenu(HWND hwnd);
 
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -788,13 +828,7 @@ namespace {
             RefreshConnectWindowLists(hwnd);
             RefreshConnectLogs(hwnd);
 
-            DragAcceptFiles(hwnd, TRUE);
-            using ChangeWindowMessageFilterExFn = BOOL(WINAPI*)(HWND, UINT, DWORD, PVOID);
-            if (auto pFilterEx = reinterpret_cast<ChangeWindowMessageFilterExFn>(
-                GetProcAddress(GetModuleHandleW(L"user32.dll"), "ChangeWindowMessageFilterEx"))) {
-                pFilterEx(hwnd, WM_DROPFILES, 1 /*MSGFLT_ALLOW*/, nullptr);
-                pFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, 1 /*MSGFLT_ALLOW*/, nullptr);
-            }
+            EnableAdminDragDrop(hwnd);
             return 0;
         }
         case WM_ACTIVATE:
@@ -847,7 +881,7 @@ namespace {
                 std::string ip = WideToUtf8(ipW);
                 std::string pairCode = WideToUtf8(codeW);
                 if (ip.empty() || pairCode.empty()) {
-                    ShowForegroundMessageBox(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"传送门", MB_ICONINFORMATION);
                     return 0;
                 }
                 NetworkEngine::Instance().ConnectToPeer(ip, MFilesConst::DEFAULT_PORT, pairCode);
@@ -856,7 +890,7 @@ namespace {
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
                     const auto& p = g_uiMergedPeers[sel].info;
                     if (p.connected) {
-                        ShowForegroundMessageBox(hwnd, L"该设备当前已处于连接状态。", L"MFiles", MB_ICONINFORMATION);
+                        ShowForegroundMessageBox(hwnd, L"该设备当前已处于连接状态。", L"传送门", MB_ICONINFORMATION);
                     } else {
                         uint16_t targetPort = (p.port > 0) ? p.port : MFilesConst::DEFAULT_PORT;
                         NetworkEngine::Instance().ConnectToPeer(p.ip, targetPort, p.pairCode);
@@ -872,7 +906,7 @@ namespace {
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
                     const auto& p = g_uiMergedPeers[sel].info;
                     std::wstring confirmMsg = L"确定要解除并删除与 “" + Utf8ToWide(p.name) + L"” 的配对吗？\n删除后双方均会解除配对，下次连接需重新输入6位配对码。";
-                    if (ShowForegroundMessageBox(hwnd, confirmMsg, L"MFiles 确认删除", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                    if (ShowForegroundMessageBox(hwnd, confirmMsg, L"传送门 确认删除", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                         NetworkEngine::Instance().UnpairPeer(p.deviceId);
                         RefreshConnectWindowLists(hwnd);
                     }
@@ -1018,12 +1052,12 @@ namespace {
                 GetWindowTextW(GetDlgItem(hwnd, IDC_SET_PORT), portW, 16);
                 int port = _wtoi(portW);
                 if (wcslen(dir) == 0 || port <= 0 || port > 65535) {
-                    ShowForegroundMessageBox(hwnd, L"请输入有效的保存目录和端口号（1~65535）。", L"MFiles", MB_ICONWARNING);
+                    ShowForegroundMessageBox(hwnd, L"请输入有效的保存目录和端口号（1~65535）。", L"传送门", MB_ICONWARNING);
                     return 0;
                 }
                 DWORD dirAttr = GetFileAttributesW(dir);
                 if (dirAttr == INVALID_FILE_ATTRIBUTES || (dirAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                    ShowForegroundMessageBox(hwnd, L"文件保存目录不存在，请重新选择或输入已存在的有效文件夹路径。", L"MFiles", MB_ICONWARNING);
+                    ShowForegroundMessageBox(hwnd, L"文件保存目录不存在，请重新选择或输入已存在的有效文件夹路径。", L"传送门", MB_ICONWARNING);
                     SetFocus(GetDlgItem(hwnd, IDC_SET_DIR));
                     return 0;
                 }
@@ -1035,7 +1069,7 @@ namespace {
                 AppConfig::Instance().SetAutoStartEnabled(autoStart);
                 AppConfig::Instance().Save();
                 if (!NetworkEngine::Instance().RestartListener(static_cast<uint16_t>(port))) {
-                    ShowForegroundMessageBox(hwnd, L"新端口绑定失败，可能已被占用。", L"MFiles", MB_ICONWARNING);
+                    ShowForegroundMessageBox(hwnd, L"新端口绑定失败，可能已被占用。", L"传送门", MB_ICONWARNING);
                 }
                 DestroyWindow(hwnd);
             } else if (id == IDCANCEL) {
@@ -1095,7 +1129,11 @@ namespace {
         std::vector<wchar_t> fileBuf(65536, L'\0');
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = hwnd;
+        HWND ownerWnd = ResolveForegroundDialogOwner(hwnd);
+        if (ownerWnd && IsWindow(ownerWnd)) {
+            SetForegroundWindow(ownerWnd);
+        }
+        ofn.hwndOwner = ownerWnd;
         ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
         ofn.lpstrFile = fileBuf.data();
         ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
@@ -1179,7 +1217,7 @@ namespace {
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
                     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                    g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"MFiles - 连接与设备管理",
+                    g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"传送门 - 连接与设备管理",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                     RefreshConnectHeaderAndQr(g_hConnectWnd);
@@ -1193,12 +1231,12 @@ namespace {
             } else if (id == IDM_SEND_CLIP) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (peers.empty()) {
-                    ShowForegroundMessageBox(hwnd, BuildNoPeerPromptWithLocalInfo(), L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, BuildNoPeerPromptWithLocalInfo(), L"传送门", MB_ICONINFORMATION);
                     return 0;
                 }
                 std::string clip;
                 if (!GetClipboardUtf8Text(hwnd, clip) || clip.empty()) {
-                    ShowForegroundMessageBox(hwnd, L"当前剪贴板中没有文本内容。", L"MFiles", MB_ICONINFORMATION);
+                    ShowForegroundMessageBox(hwnd, L"当前剪贴板中没有文本内容。", L"传送门", MB_ICONINFORMATION);
                 } else {
                     g_lastKnownClipNorm = NormalizeClipText(clip);
                     DispatchClipboardWithTargetCheck(clip, true);
@@ -1214,7 +1252,7 @@ namespace {
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
                     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                    g_hSettingsWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesSettingsClass", L"MFiles 设置",
+                    g_hSettingsWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesSettingsClass", L"传送门 - 设置",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                 } else {
@@ -1223,8 +1261,8 @@ namespace {
             } else if (id == IDM_EXIT) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (!peers.empty()) {
-                    std::wstring warn = L"当前仍有 " + std::to_wstring(peers.size()) + L" 台设备处于连接状态，确定要退出 MFiles 吗？";
-                    if (ShowForegroundMessageBox(hwnd, warn.c_str(), L"MFiles 退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                    std::wstring warn = L"当前仍有 " + std::to_wstring(peers.size()) + L" 台设备处于连接状态，确定要退出 传送门 吗？";
+                    if (ShowForegroundMessageBox(hwnd, warn.c_str(), L"传送门 退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
                         return 0;
                     }
                 }
@@ -1276,7 +1314,7 @@ namespace {
         case WM_SHOW_ALERT: {
             auto* pMsg = reinterpret_cast<std::wstring*>(lParam);
             if (pMsg) {
-                ShowForegroundMessageBox(g_hConnectWnd ? g_hConnectWnd : hwnd, pMsg->c_str(), L"MFiles 提示", MB_ICONWARNING);
+                ShowForegroundMessageBox(g_hConnectWnd ? g_hConnectWnd : hwnd, pMsg->c_str(), L"传送门 提示", MB_ICONWARNING);
                 delete pMsg;
             }
             return 0;
@@ -1337,7 +1375,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     regClass(L"MFilesTargetSelectClass", TargetSelectProc);
     regClass(L"MFilesProgressClass", ProgressWndProc);
 
-    g_hMainWnd = CreateWindowExW(0, L"MFilesMainClass", L"MFiles", WS_OVERLAPPEDWINDOW,
+    g_hMainWnd = CreateWindowExW(0, L"MFilesMainClass", L"传送门", WS_OVERLAPPEDWINDOW,
         0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
 
     bool isSilent = HasSilentArg();
@@ -1348,7 +1386,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = isSilent ? (g_hGrayIcon ? g_hGrayIcon : g_hColorIcon) : g_hColorIcon;
-    wcscpy_s(g_nid.szTip, L"MFiles");
+    wcscpy_s(g_nid.szTip, L"传送门");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
     auto& net = NetworkEngine::Instance();
@@ -1369,9 +1407,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
 
     if (!net.Start(AppConfig::Instance().GetListenPort())) {
-        ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"MFiles", MB_ICONERROR);
+        ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"传送门", MB_ICONERROR);
     } else if (!isSilent) {
-        ShowTrayBalloon(L"MFiles 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
+        ShowTrayBalloon(L"传送门 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
         SetTimer(g_hMainWnd, 9001, 60, nullptr);
     } else {
         UpdateTrayAppearance();

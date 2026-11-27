@@ -448,7 +448,7 @@ class MainActivity : ComponentActivity() {
         }
         if (logLines.firstOrNull() == line) return
         logLines.addFirst(line)
-        while (logLines.size > 200) logLines.removeLast()
+        while (logLines.size > 1000) logLines.removeLast()
         tvLogs.text = logLines.joinToString("\n")
     }
 
@@ -779,7 +779,7 @@ class MainActivity : ComponentActivity() {
 
         // 底部提示文字
         val tvHint = TextView(this).apply {
-            text = if (withCamera) "将取景框对准 MFiles 二维码（支持双指缩放 / 点击屏幕对焦）"
+            text = if (withCamera) "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
                    else "请点击右上角“从相册选择”选取二维码图片"
             textSize = 13f
             setTextColor(Color.WHITE)
@@ -838,6 +838,8 @@ class MainActivity : ComponentActivity() {
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             val maxZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceIn(1f, 6f)
             val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val choices = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
@@ -936,6 +938,8 @@ class MainActivity : ComponentActivity() {
 
                                     // 绑定双指缩放与点击重新对焦
                                     var currentZoom = 1.0f
+                                    var currentCrop: Rect? = activeArray
+
                                     val scaleDetector = ScaleGestureDetector(this@MainActivity,
                                         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                                             override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -945,26 +949,64 @@ class MainActivity : ComponentActivity() {
                                                 val cropH = (activeArray.height() / currentZoom).toInt()
                                                 val left = (activeArray.width() - cropW) / 2
                                                 val top = (activeArray.height() - cropH) / 2
-                                                reqBuilder.set(CaptureRequest.SCALER_CROP_REGION,
-                                                    Rect(left, top, left + cropW, top + cropH))
+                                                val rect = Rect(left, top, left + cropW, top + cropH)
+                                                currentCrop = rect
+                                                reqBuilder.set(CaptureRequest.SCALER_CROP_REGION, rect)
                                                 try {
                                                     session.setRepeatingRequest(reqBuilder.build(), null, handler)
                                                 } catch (_: Exception) {}
                                                 return true
                                             }
                                         })
+
                                     val tapDetector = GestureDetector(this@MainActivity,
                                         object : GestureDetector.SimpleOnGestureListener() {
                                             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                                                reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                                                val crop = currentCrop ?: return false
+                                                // 将屏幕点击坐标还原为裁切后的预览归一化坐标
+                                                val nx = (((e.x - viewW / 2f) / scaleX + viewW / 2f) / viewW).coerceIn(0f, 1f)
+                                                val ny = (((e.y - viewH / 2f) / scaleY + viewH / 2f) / viewH).coerceIn(0f, 1f)
+                                                val (sx, sy) = when (sensorOrientation) {
+                                                    90 -> Pair(ny, 1f - nx)
+                                                    270 -> Pair(1f - ny, nx)
+                                                    180 -> Pair(1f - nx, 1f - ny)
+                                                    else -> Pair(nx, ny)
+                                                }
+                                                val cx = crop.left + (sx * crop.width()).toInt()
+                                                val cy = crop.top + (sy * crop.height()).toInt()
+                                                val half = (minOf(crop.width(), crop.height()) * 0.08f).toInt().coerceAtLeast(60)
+                                                val focusRect = Rect(
+                                                    (cx - half).coerceIn(crop.left, crop.right - 1),
+                                                    (cy - half).coerceIn(crop.top, crop.bottom - 1),
+                                                    (cx + half).coerceIn(crop.left + 1, crop.right),
+                                                    (cy + half).coerceIn(crop.top + 1, crop.bottom)
+                                                )
+                                                val meterRegion = android.hardware.camera2.params.MeteringRectangle(
+                                                    focusRect,
+                                                    android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+                                                )
                                                 try {
+                                                    // 先取消上一次 AF 锁定，再设置新对焦区域并触发单次精准对焦
+                                                    reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
                                                     session.capture(reqBuilder.build(), null, handler)
+
+                                                    if (maxAfRegions > 0) {
+                                                        reqBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meterRegion))
+                                                    }
+                                                    if (maxAeRegions > 0) {
+                                                        reqBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meterRegion))
+                                                    }
+                                                    reqBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                                                    reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                                                    session.capture(reqBuilder.build(), null, handler)
+
                                                     reqBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                                                     session.setRepeatingRequest(reqBuilder.build(), null, handler)
                                                 } catch (_: Exception) {}
                                                 return true
                                             }
                                         })
+
                                     textureView.setOnTouchListener { _, event ->
                                         scaleDetector.onTouchEvent(event)
                                         tapDetector.onTouchEvent(event)
