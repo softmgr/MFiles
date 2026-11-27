@@ -59,6 +59,10 @@ class TransferService : Service() {
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
     private val abortRequested = AtomicBoolean(false)
+    @Volatile private var activeSendTaskId = 0L
+    private val activeSendTargetIds = ConcurrentHashMap.newKeySet<String>()
+    private val abortedSendTargetIds = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var peerAbortedSend = false
     private val connectingEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val lastUnpairPushMs = ConcurrentHashMap<String, Long>()
 
@@ -74,6 +78,8 @@ class TransferService : Service() {
         val outStream: DataOutputStream = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
     ) {
         val sendLock = Any()
+        val recvLock = Any()
+        @Volatile var abortedRecvTaskId = 0L
         @Volatile var alive = true
         @Volatile var lastSendMs = System.currentTimeMillis()
         @Volatile var lastRecvMs = System.currentTimeMillis()
@@ -458,7 +464,10 @@ class TransferService : Service() {
 
     private fun closeSession(sess: PeerSession) {
         sess.alive = false
-        finalizeOrDeleteDownload(sess, commit = false)
+        synchronized(sess.recvLock) {
+            finalizeOrDeleteDownload(sess, commit = false)
+            sess.recvTaskId = 0L
+        }
         try { sess.socket.close() } catch (_: Exception) {}
     }
 
@@ -675,14 +684,17 @@ class TransferService : Service() {
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
                 0x04 -> {
-                    finalizeOrDeleteDownload(tempSess, commit = false)
-                    tempSess.recvTaskId = bb.long
-                    val fileCount = bb.int
-                    tempSess.recvTotalBytes = bb.long
-                    tempSess.recvDoneBytes = 0L
-                    tempSess.recvFileIndex = -1
-                    wakeScreenOnce()
-                    log("正在接收 ${tempSess.info.ip} 发送的 $fileCount 个文件 ...")
+                    synchronized(tempSess.recvLock) {
+                        tempSess.abortedRecvTaskId = 0L
+                        finalizeOrDeleteDownload(tempSess, commit = false)
+                        tempSess.recvTaskId = bb.long
+                        val fileCount = bb.int
+                        tempSess.recvTotalBytes = bb.long
+                        tempSess.recvDoneBytes = 0L
+                        tempSess.recvFileIndex = -1
+                        wakeScreenOnce()
+                        log("正在接收 ${tempSess.info.ip} 发送的 $fileCount 个文件 ...")
+                    }
                 }
                 0x05 -> {
                     val taskId = bb.long
@@ -694,7 +706,13 @@ class TransferService : Service() {
                     bb.long // offset
                     val chunk = ByteArray(bb.remaining()).also { bb.get(it) }
 
-                    if (taskId == tempSess.recvTaskId) {
+                    var updatedPct = -1
+                    var curName = ""
+                    synchronized(tempSess.recvLock) {
+                        if ((taskId != 0L && taskId == tempSess.abortedRecvTaskId) ||
+                            tempSess.recvTaskId == 0L || taskId != tempSess.recvTaskId) {
+                            return@synchronized
+                        }
                         if (fileIdx != tempSess.recvFileIndex || tempSess.currentOutStream == null) {
                             if (tempSess.currentOutStream != null) {
                                 finalizeOrDeleteDownload(tempSess, commit = true)
@@ -707,20 +725,59 @@ class TransferService : Service() {
                             tempSess.currentOutStream?.write(chunk)
                         }
                         tempSess.recvDoneBytes += chunk.size
-                        val pct = if (tempSess.recvTotalBytes > 0) ((tempSess.recvDoneBytes * 100) / tempSess.recvTotalBytes).toInt() else 100
-                        onProgressUpdated?.invoke(ProgressState(true, false, "接收：${tempSess.currentSavedName}", pct))
+                        updatedPct = if (tempSess.recvTotalBytes > 0) ((tempSess.recvDoneBytes * 100) / tempSess.recvTotalBytes).toInt() else 100
+                        curName = tempSess.currentSavedName
+                    }
+                    if (updatedPct >= 0) {
+                        onProgressUpdated?.invoke(ProgressState(true, false, "接收：$curName", updatedPct))
                     }
                 }
                 0x06 -> {
-                    finalizeOrDeleteDownload(tempSess, commit = true)
-                    onProgressUpdated?.invoke(ProgressState(false))
-                    triggerHaptic()
-                    wakeScreenOnce()
+                    val pktTaskId = if (bb.remaining() >= 8) bb.long else 0L
+                    var committed = false
+                    synchronized(tempSess.recvLock) {
+                        if ((pktTaskId != 0L && pktTaskId == tempSess.abortedRecvTaskId) || tempSess.recvTaskId == 0L) {
+                            // 接收端已主动中止，忽略迟到的完成包
+                        } else {
+                            finalizeOrDeleteDownload(tempSess, commit = true)
+                            tempSess.recvTaskId = 0L
+                            committed = true
+                        }
+                    }
+                    if (committed) {
+                        onProgressUpdated?.invoke(ProgressState(false))
+                        triggerHaptic()
+                        wakeScreenOnce()
+                    }
                 }
                 0x07 -> {
-                    finalizeOrDeleteDownload(tempSess, commit = false)
-                    onProgressUpdated?.invoke(ProgressState(false))
-                    log("对方中止了文件传输")
+                    val pktTaskId = if (bb.remaining() >= 8) bb.long else 0L
+                    val curSendId = activeSendTaskId
+                    if (curSendId != 0L && (pktTaskId == curSendId || pktTaskId == 0L)) {
+                        abortedSendTargetIds.add(tempSess.info.deviceId)
+                        if (abortedSendTargetIds.containsAll(activeSendTargetIds)) {
+                            peerAbortedSend = true
+                            abortRequested.set(true)
+                        } else {
+                            log("${tempSess.info.name} 中止了接收")
+                        }
+                    } else {
+                        var shouldNotify = false
+                        synchronized(tempSess.recvLock) {
+                            if (pktTaskId == 0L || pktTaskId != tempSess.abortedRecvTaskId) {
+                                if (pktTaskId != 0L) {
+                                    tempSess.abortedRecvTaskId = pktTaskId
+                                }
+                                finalizeOrDeleteDownload(tempSess, commit = false)
+                                tempSess.recvTaskId = 0L
+                                shouldNotify = true
+                            }
+                        }
+                        if (shouldNotify) {
+                            onProgressUpdated?.invoke(ProgressState(false))
+                            log("对方中止了文件传输")
+                        }
+                    }
                 }
             }
         }
@@ -908,6 +965,12 @@ class TransferService : Service() {
             val totalBytes = entries.sumOf { it.size }
             val taskId = System.currentTimeMillis()
 
+            activeSendTaskId = taskId
+            activeSendTargetIds.clear()
+            activeSendTargetIds.addAll(targets.map { it.info.deviceId })
+            abortedSendTargetIds.clear()
+            peerAbortedSend = false
+
             val targetLabel = if (targets.size == 1) targets[0].info.ip else "${targets.size} 台设备"
             log("开始向 $targetLabel 发送 ${entries.size} 个文件")
 
@@ -936,7 +999,11 @@ class TransferService : Service() {
                             putLong(offset)
                             if (readLen > 0) put(buf, 0, readLen)
                         }.array()
-                        targets.forEach { sendEncryptedFrame(it, pkt) }
+                        targets.forEach {
+                            if (!abortedSendTargetIds.contains(it.info.deviceId)) {
+                                sendEncryptedFrame(it, pkt)
+                            }
+                        }
                         offset += readLen
                         sentBytes += readLen
                         val pct = if (totalBytes > 0) ((sentBytes * 100) / totalBytes).toInt() else 100
@@ -954,12 +1021,48 @@ class TransferService : Service() {
             targets.forEach { sendEncryptedFrame(it, endPkt) }
             onProgressUpdated?.invoke(ProgressState(false))
             if (!abortRequested.get()) triggerHaptic()
-            log(if (abortRequested.get()) "已中止发送" else "文件发送完成（共 ${entries.size} 个）")
+            activeSendTaskId = 0L
+            activeSendTargetIds.clear()
+            abortedSendTargetIds.clear()
+            if (abortRequested.get()) {
+                log(if (peerAbortedSend) "对方中止了文件传输" else "已中止发送")
+            } else {
+                log("文件发送完成（共 ${entries.size} 个）")
+            }
         }
     }
 
     fun abortTransfer() {
         abortRequested.set(true)
+
+        val abortedRecvs = mutableListOf<Pair<PeerSession, Long>>()
+        for (sess in sessions.values) {
+            synchronized(sess.recvLock) {
+                if (sess.recvTaskId != 0L || sess.currentOutStream != null || sess.currentTempUri != null || sess.currentTempFile != null) {
+                    val tid = sess.recvTaskId
+                    if (tid != 0L) {
+                        sess.abortedRecvTaskId = tid
+                    }
+                    sess.recvTaskId = 0L
+                    finalizeOrDeleteDownload(sess, commit = false)
+                    abortedRecvs.add(sess to tid)
+                }
+            }
+        }
+
+        if (abortedRecvs.isNotEmpty()) {
+            ioPool.execute {
+                for ((sess, tid) in abortedRecvs) {
+                    val abortPkt = ByteBuffer.allocate(9).apply {
+                        put(0x07)
+                        putLong(tid)
+                    }.array()
+                    sendEncryptedFrame(sess, abortPkt)
+                }
+            }
+            onProgressUpdated?.invoke(ProgressState(false))
+            log("已中止文件接收")
+        }
     }
 
     fun getConnectedPeers(): List<PeerInfo> = sessions.values.filter { it.alive }.map { it.info }

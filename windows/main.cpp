@@ -548,8 +548,10 @@ namespace {
         case WM_COMMAND:
             if (LOWORD(wParam) == IDC_PROG_ABORT) {
                 NetworkEngine::Instance().AbortCurrentTransfer();
-                EnableWindow(GetDlgItem(hwnd, IDC_PROG_ABORT), FALSE);
-                SetWindowTextW(GetDlgItem(hwnd, IDC_PROG_LABEL), L"正在中止传送...");
+                if (IsWindow(hwnd)) {
+                    EnableWindow(GetDlgItem(hwnd, IDC_PROG_ABORT), FALSE);
+                    SetWindowTextW(GetDlgItem(hwnd, IDC_PROG_LABEL), L"正在中止传送...");
+                }
             }
             return 0;
         case WM_DESTROY:

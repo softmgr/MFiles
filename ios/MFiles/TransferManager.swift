@@ -56,6 +56,8 @@ final class TransferManager: ObservableObject {
         let fd: Int32
         var info: PeerInfo
         let sendLock = NSLock()
+        let recvLock = NSLock()
+        var abortedRecvTaskId: UInt64 = 0
         var alive = true
         var lastSend = Date()
         var lastRecv = Date()
@@ -87,6 +89,11 @@ final class TransferManager: ObservableObject {
     private var udpFd: Int32 = -1
     private var running = false
     private var abortRequested = false
+    private var activeSendTaskId: UInt64 = 0
+    private var activeSendTargetIds: Set<String> = []
+    private var abortedSendTargetIds: Set<String> = []
+    private var peerAbortedSend = false
+    private let sendAbortLock = NSLock()
     private var lastClipboardText = ""
 
     private let savedPeersKey = "mfiles_saved_peers"
@@ -964,6 +971,8 @@ final class TransferManager: ObservableObject {
                     log("已接收来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
                 }
             } else if cmd == 0x04, pkt.count >= 21 {
+                session.recvLock.lock()
+                session.abortedRecvTaskId = 0
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
                 if let oldTmp = session.tempFileUrl {
@@ -976,17 +985,24 @@ final class TransferManager: ObservableObject {
                 session.recvTotal = readU64BE(pkt, 13)
                 session.recvDone = 0
                 session.recvFileIdx = UInt32.max
+                session.recvLock.unlock()
                 wakeScreenOnceOnReceive()
                 log("正在接收 \(session.info.ip) 发送的 \(fileCount) 个文件 ...")
             } else if cmd == 0x05, pkt.count >= 31 {
                 let taskId = readU64BE(pkt, 1)
                 let fileIdx = UInt32(readU32BE(pkt, 9))
                 let nameLen = Int((UInt16(pkt[13]) << 8) | UInt16(pkt[14]))
-                guard 15 + nameLen + 16 <= pkt.count, taskId == session.recvTaskId else { continue }
+                guard 15 + nameLen + 16 <= pkt.count else { continue }
                 let rawName = String(data: pkt.subdata(in: 15..<(15 + nameLen)), encoding: .utf8) ?? "received.bin"
                 let baseName = (rawName as NSString).lastPathComponent
                 let chunk = pkt.subdata(in: (15 + nameLen + 16)..<pkt.count)
 
+                session.recvLock.lock()
+                if (taskId != 0 && taskId == session.abortedRecvTaskId) ||
+                    session.recvTaskId == 0 || taskId != session.recvTaskId {
+                    session.recvLock.unlock()
+                    continue
+                }
                 if fileIdx != session.recvFileIdx || session.fileHandle == nil {
                     if let oldFh = session.fileHandle {
                         try? oldFh.synchronize()
@@ -1017,18 +1033,28 @@ final class TransferManager: ObservableObject {
                 }
                 session.recvDone += UInt64(chunk.count)
                 let pct = session.recvTotal > 0 ? Double(session.recvDone) / Double(session.recvTotal) : 1.0
+                let curName = session.savedFileName
+                session.recvLock.unlock()
+
                 DispatchQueue.main.async {
                     self.isTransferring = true
-                    self.progressLabel = "正在接收：\(session.savedFileName)"
+                    self.progressLabel = "正在接收：\(curName)"
                     self.progressValue = pct
                 }
             } else if cmd == 0x06 {
+                let pktTaskId = pkt.count >= 9 ? readU64BE(pkt, 1) : 0
+                session.recvLock.lock()
+                if (pktTaskId != 0 && pktTaskId == session.abortedRecvTaskId) || session.recvTaskId == 0 {
+                    session.recvLock.unlock()
+                    continue
+                }
                 try? session.fileHandle?.synchronize()
                 try? session.fileHandle?.close()
                 session.fileHandle = nil
                 let fallbackName = session.savedFileName
                 session.savedFileName = ""
                 session.recvFileIdx = UInt32.max
+                session.recvTaskId = 0
                 var committedName = fallbackName
                 if let tmpUrl = session.tempFileUrl {
                     let finalUrl = uniqueSaveUrl(baseName: fallbackName.isEmpty ? "received.bin" : fallbackName)
@@ -1040,6 +1066,7 @@ final class TransferManager: ObservableObject {
                     }
                     session.tempFileUrl = nil
                 }
+                session.recvLock.unlock()
                 DispatchQueue.main.async {
                     self.isTransferring = false
                     if UIApplication.shared.applicationState == .background {
@@ -1052,16 +1079,54 @@ final class TransferManager: ObservableObject {
                     log("文件已保存至“文件”（我的iPhone/MFiles）：\(committedName)")
                 }
             } else if cmd == 0x07 {
-                try? session.fileHandle?.close()
-                session.fileHandle = nil
-                if let tmpUrl = session.tempFileUrl {
-                    try? FileManager.default.removeItem(at: tmpUrl)
-                    session.tempFileUrl = nil
+                let pktTaskId = pkt.count >= 9 ? readU64BE(pkt, 1) : 0
+                sendAbortLock.lock()
+                let curSendId = activeSendTaskId
+                let isOurSend = (curSendId != 0 && (pktTaskId == curSendId || pktTaskId == 0))
+                var allTargetsAborted = false
+                if isOurSend {
+                    abortedSendTargetIds.insert(session.info.deviceId)
+                    allTargetsAborted = activeSendTargetIds.isSubset(of: abortedSendTargetIds)
+                    if allTargetsAborted {
+                        peerAbortedSend = true
+                    }
                 }
-                session.savedFileName = ""
-                session.recvFileIdx = UInt32.max
-                DispatchQueue.main.async { self.isTransferring = false }
-                log("对方中止了文件传输")
+                sendAbortLock.unlock()
+
+                if isOurSend {
+                    if allTargetsAborted {
+                        abortRequested = true
+                    } else {
+                        log("\(session.info.name) 中止了接收")
+                    }
+                } else {
+                    session.recvLock.lock()
+                    let alreadyAborted = (pktTaskId != 0 && pktTaskId == session.abortedRecvTaskId)
+                    if !alreadyAborted {
+                        if pktTaskId != 0 {
+                            session.abortedRecvTaskId = pktTaskId
+                        }
+                        try? session.fileHandle?.close()
+                        session.fileHandle = nil
+                        if let tmpUrl = session.tempFileUrl {
+                            try? FileManager.default.removeItem(at: tmpUrl)
+                            session.tempFileUrl = nil
+                        }
+                        session.savedFileName = ""
+                        session.recvFileIdx = UInt32.max
+                        session.recvTaskId = 0
+                    }
+                    session.recvLock.unlock()
+                    if !alreadyAborted {
+                        DispatchQueue.main.async {
+                            self.isTransferring = false
+                            if UIApplication.shared.applicationState == .background {
+                                self.performBackgroundSuspend()
+                            }
+                        }
+                        log("对方中止了文件传输")
+                    }
+                }
             }
         }
 
@@ -1083,11 +1148,16 @@ final class TransferManager: ObservableObject {
         }
         discoveryLock.unlock()
 
+        session.recvLock.lock()
         try? session.fileHandle?.close()
+        session.fileHandle = nil
         if let leftoverTmp = session.tempFileUrl {
             try? FileManager.default.removeItem(at: leftoverTmp)
             session.tempFileUrl = nil
         }
+        session.recvTaskId = 0
+        session.recvLock.unlock()
+
         Darwin.close(fd)
         if wasActive {
             if peerUnpaired {
@@ -1169,6 +1239,13 @@ final class TransferManager: ObservableObject {
             }
             let taskId = UInt64(Date().timeIntervalSince1970 * 1000)
 
+            self.sendAbortLock.lock()
+            self.activeSendTaskId = taskId
+            self.activeSendTargetIds = Set(targets.map { $0.info.deviceId })
+            self.abortedSendTargetIds.removeAll()
+            self.peerAbortedSend = false
+            self.sendAbortLock.unlock()
+
             let targetLabel = targets.count == 1 ? targets[0].info.ip : "\(targets.count) 台设备"
             self.log("开始向 \(targetLabel) 发送 \(urls.count) 个文件")
 
@@ -1212,7 +1289,10 @@ final class TransferManager: ObservableObject {
 
                     var anySent = false
                     for t in targets {
-                        if self.sendFrame(session: t, plain: pkt) { anySent = true }
+                        self.sendAbortLock.lock()
+                        let skipped = self.abortedSendTargetIds.contains(t.info.deviceId)
+                        self.sendAbortLock.unlock()
+                        if !skipped && self.sendFrame(session: t, plain: pkt) { anySent = true }
                     }
                     if !anySent {
                         fileOk = false
@@ -1237,7 +1317,22 @@ final class TransferManager: ObservableObject {
 
             var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
             self.appendU64BE(&endPkt, taskId)
-            targets.forEach { _ = self.sendFrame(session: $0, plain: endPkt) }
+            for t in targets {
+                self.sendAbortLock.lock()
+                let skipped = self.abortedSendTargetIds.contains(t.info.deviceId)
+                self.sendAbortLock.unlock()
+                if !skipped {
+                    _ = self.sendFrame(session: t, plain: endPkt)
+                }
+            }
+
+            self.sendAbortLock.lock()
+            let wasPeerAborted = self.peerAbortedSend
+            self.activeSendTaskId = 0
+            self.activeSendTargetIds.removeAll()
+            self.abortedSendTargetIds.removeAll()
+            self.sendAbortLock.unlock()
+
             DispatchQueue.main.async {
                 self.isTransferring = false
                 if UIApplication.shared.applicationState == .background {
@@ -1247,11 +1342,60 @@ final class TransferManager: ObservableObject {
             if !self.abortRequested {
                 self.triggerHaptic()
             }
-            self.log(self.abortRequested ? "已中止发送" : "文件发送完成（共 \(urls.count) 个）")
+            if self.abortRequested {
+                self.log(wasPeerAborted ? "对方中止了文件传输" : "已中止发送")
+            } else {
+                self.log("文件发送完成（共 \(urls.count) 个）")
+            }
         }
     }
 
-    func abortTransfer() { abortRequested = true }
+    func abortTransfer() {
+        abortRequested = true
+
+        sessionsLock.lock()
+        let allSessions = Array(sessions.values)
+        sessionsLock.unlock()
+
+        var abortedRecvs: [(Session, UInt64)] = []
+        for s in allSessions {
+            s.recvLock.lock()
+            if s.recvTaskId != 0 || s.fileHandle != nil || s.tempFileUrl != nil {
+                let tid = s.recvTaskId
+                if tid != 0 {
+                    s.abortedRecvTaskId = tid
+                }
+                s.recvTaskId = 0
+                try? s.fileHandle?.close()
+                s.fileHandle = nil
+                if let tmpUrl = s.tempFileUrl {
+                    try? FileManager.default.removeItem(at: tmpUrl)
+                    s.tempFileUrl = nil
+                }
+                s.savedFileName = ""
+                s.recvFileIdx = UInt32.max
+                abortedRecvs.append((s, tid))
+            }
+            s.recvLock.unlock()
+        }
+
+        if !abortedRecvs.isEmpty {
+            DispatchQueue.global(qos: .userInitiated).async {
+                for (s, tid) in abortedRecvs {
+                    var pkt = Data([0x07])
+                    self.appendU64BE(&pkt, tid)
+                    _ = self.sendFrame(session: s, plain: pkt)
+                }
+            }
+            DispatchQueue.main.async {
+                self.isTransferring = false
+                if UIApplication.shared.applicationState == .background {
+                    self.performBackgroundSuspend()
+                }
+            }
+            log("已中止文件接收")
+        }
+    }
 
     func getLocalIPAddresses() -> [String] {
         var ips: [String] = []

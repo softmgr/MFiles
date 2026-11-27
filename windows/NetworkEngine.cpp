@@ -13,6 +13,12 @@
 #pragma comment(lib, "iphlpapi.lib")
 
 using MutexGuard = std::lock_guard<std::mutex>;
+static std::mutex g_recvFileMutex;
+static std::map<std::string, uint64_t> g_abortedRecvTaskIds;
+static std::mutex g_sendAbortMutex;
+static std::set<std::string> g_activeSendTargets;
+static std::set<std::string> g_abortedSendTargets;
+static std::atomic<bool> g_peerAbortedSend{ false };
 
 static std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -604,18 +610,26 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
         } else if (cmd == PacketCmd::TaskBegin) {
             if (pkt.size() >= 21) {
-                CloseSessionFile(*session, true);
-                session->recvTaskId     = ReadU64BE(&pkt[1]);
-                session->recvFileCount  = ReadU32BE(&pkt[9]);
-                session->recvTotalBytes = ReadU64BE(&pkt[13]);
-                session->recvDoneBytes  = 0;
-                session->recvFileIndex  = UINT32_MAX;
-                session->recvStartTick  = GetTickCount64();
+                uint64_t newTaskId = ReadU64BE(&pkt[1]);
+                uint32_t fileCount = ReadU32BE(&pkt[9]);
+                uint64_t totalBytes = ReadU64BE(&pkt[13]);
+                {
+                    MutexGuard rlk(g_recvFileMutex);
+                    g_abortedRecvTaskIds.erase(session->info.deviceId);
+                    CloseSessionFile(*session, true);
+                    session->recvTaskId     = newTaskId;
+                    session->recvFileCount  = fileCount;
+                    session->recvTotalBytes = totalBytes;
+                    session->recvDoneBytes  = 0;
+                    session->recvFileIndex  = UINT32_MAX;
+                    session->recvStartTick  = GetTickCount64();
+                }
+
                 AppendLog(L"正在接收 " + Utf8ToWide(session->info.ip) + L" 发送的 " +
-                    std::to_wstring(session->recvFileCount) + L" 个文件 ...");
+                    std::to_wstring(fileCount) + L" 个文件 ...");
 
                 MutexGuard plk(progressMutex_);
-                progress_ = { true, false, session->info.name, "", 0, session->recvTotalBytes, 0.0 };
+                progress_ = { true, false, session->info.name, "", 0, totalBytes, 0.0 };
                 if (onProgressChanged) onProgressChanged();
             }
         } else if (cmd == PacketCmd::FileChunk) {
@@ -623,84 +637,161 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 uint64_t taskId    = ReadU64BE(&pkt[1]);
                 uint32_t fileIndex = ReadU32BE(&pkt[9]);
                 uint16_t nameLen   = ReadU16BE(&pkt[13]);
-                if (15 + nameLen + 16 <= pkt.size() && taskId == session->recvTaskId) {
+                if (15 + nameLen + 16 <= pkt.size()) {
                     std::string utf8Name(reinterpret_cast<char*>(&pkt[15]), nameLen);
                     size_t metaEnd = 15 + nameLen;
                     uint64_t offset = ReadU64BE(&pkt[metaEnd + 8]);
                     const uint8_t* chunkPtr = &pkt[metaEnd + 16];
                     size_t chunkLen = pkt.size() - (metaEnd + 16);
 
-                    if (fileIndex != session->recvFileIndex || session->hWriteFile == INVALID_HANDLE_VALUE) {
-                        if (session->hWriteFile != INVALID_HANDLE_VALUE) {
-                            CloseSessionFile(*session, false);
-                            std::wstring prevSavedPath = session->currentWritePath;
-                            session->currentWritePath.clear();
-                            if (!prevSavedPath.empty()) {
-                                AppendLog(L"文件接收完成：" + prevSavedPath);
-                            }
+                    bool wroteChunk = false;
+                    uint64_t curDone = 0;
+                    uint64_t curTotal = 0;
+                    uint64_t startTick = 0;
+                    {
+                        MutexGuard rlk(g_recvFileMutex);
+                        auto ait = g_abortedRecvTaskIds.find(session->info.deviceId);
+                        if ((ait != g_abortedRecvTaskIds.end() && ait->second == taskId) ||
+                            session->recvTaskId == 0 || taskId != session->recvTaskId) {
+                            continue;
                         }
-                        session->recvFileIndex = fileIndex;
-                        std::wstring wName = Utf8ToWide(utf8Name);
-                        std::wstring finalPath = BuildUniqueSavePath(wName);
-                        session->currentWritePath = finalPath + L".mfiles_part_tmp";
-                        session->hWriteFile = CreateFileW(
-                            session->currentWritePath.c_str(),
-                            GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    }
-                    if (session->hWriteFile != INVALID_HANDLE_VALUE && chunkLen > 0) {
-                        LARGE_INTEGER li{};
-                        li.QuadPart = static_cast<LONGLONG>(offset);
-                        SetFilePointerEx(session->hWriteFile, li, nullptr, FILE_BEGIN);
-                        DWORD written = 0;
-                        WriteFile(session->hWriteFile, chunkPtr, static_cast<DWORD>(chunkLen), &written, nullptr);
-                    }
-                    session->recvDoneBytes += chunkLen;
-                    double elapsed = (GetTickCount64() - session->recvStartTick) / 1000.0;
-                    double speed = (elapsed > 0.05) ? (session->recvDoneBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
 
-                    MutexGuard plk(progressMutex_);
-                    progress_.active = true;
-                    progress_.isSending = false;
-                    progress_.peerName = session->info.name;
-                    progress_.currentFile = utf8Name;
-                    progress_.transferredBytes = session->recvDoneBytes;
-                    progress_.totalBytes = session->recvTotalBytes;
-                    progress_.speedMBps = speed;
-                    if (onProgressChanged) onProgressChanged();
+                        if (fileIndex != session->recvFileIndex || session->hWriteFile == INVALID_HANDLE_VALUE) {
+                            if (session->hWriteFile != INVALID_HANDLE_VALUE) {
+                                CloseSessionFile(*session, false);
+                                std::wstring prevSavedPath = session->currentWritePath;
+                                session->currentWritePath.clear();
+                                if (!prevSavedPath.empty()) {
+                                    AppendLog(L"文件接收完成：" + prevSavedPath);
+                                }
+                            }
+                            session->recvFileIndex = fileIndex;
+                            std::wstring wName = Utf8ToWide(utf8Name);
+                            std::wstring finalPath = BuildUniqueSavePath(wName);
+                            session->currentWritePath = finalPath + L".mfiles_part_tmp";
+                            session->hWriteFile = CreateFileW(
+                                session->currentWritePath.c_str(),
+                                GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        }
+                        if (session->hWriteFile != INVALID_HANDLE_VALUE && chunkLen > 0) {
+                            LARGE_INTEGER li{};
+                            li.QuadPart = static_cast<LONGLONG>(offset);
+                            SetFilePointerEx(session->hWriteFile, li, nullptr, FILE_BEGIN);
+                            DWORD written = 0;
+                            WriteFile(session->hWriteFile, chunkPtr, static_cast<DWORD>(chunkLen), &written, nullptr);
+                        }
+                        session->recvDoneBytes += chunkLen;
+                        curDone = session->recvDoneBytes;
+                        curTotal = session->recvTotalBytes;
+                        startTick = session->recvStartTick;
+                        wroteChunk = true;
+                    }
+
+                    if (wroteChunk) {
+                        double elapsed = (GetTickCount64() - startTick) / 1000.0;
+                        double speed = (elapsed > 0.05) ? (curDone / (1024.0 * 1024.0) / elapsed) : 0.0;
+
+                        MutexGuard plk(progressMutex_);
+                        progress_.active = true;
+                        progress_.isSending = false;
+                        progress_.peerName = session->info.name;
+                        progress_.currentFile = utf8Name;
+                        progress_.transferredBytes = curDone;
+                        progress_.totalBytes = curTotal;
+                        progress_.speedMBps = speed;
+                        if (onProgressChanged) onProgressChanged();
+                    }
                 }
             }
         } else if (cmd == PacketCmd::TaskEnd) {
-            uint32_t fileCount = session->recvFileCount;
-            CloseSessionFile(*session, false);
-            std::wstring savedPath = session->currentWritePath;
-            session->currentWritePath.clear();
+            uint64_t pktTaskId = (pkt.size() >= 9) ? ReadU64BE(&pkt[1]) : 0;
+            std::wstring savedPath;
+            uint32_t fileCount = 0;
+            bool committed = false;
             {
-                MutexGuard plk(progressMutex_);
-                progress_.active = false;
+                MutexGuard rlk(g_recvFileMutex);
+                auto ait = g_abortedRecvTaskIds.find(session->info.deviceId);
+                if ((ait != g_abortedRecvTaskIds.end() && ait->second == pktTaskId) ||
+                    session->recvTaskId == 0) {
+                    continue;
+                }
+                fileCount = session->recvFileCount;
+                CloseSessionFile(*session, false);
+                savedPath = session->currentWritePath;
+                session->currentWritePath.clear();
+                session->recvTaskId = 0;
+                committed = true;
             }
-            AppendLog(L"文件接收完成：" + savedPath);
-            if (onProgressChanged) onProgressChanged();
-            if (onTrayNotify) {
-                size_t slash = savedPath.find_last_of(L"\\/");
-                std::wstring fileName = (slash != std::wstring::npos) ? savedPath.substr(slash + 1) : savedPath;
-                std::wstring detail = (fileCount > 1)
-                    ? (L"已接收 " + std::to_wstring(fileCount) + L" 个文件，最后文件：" + fileName)
-                    : (L"已保存文件：" + fileName);
-                onTrayNotify(L"文件接收完成（来自 " + Utf8ToWide(session->info.name) + L"）", detail);
+            if (committed) {
+                {
+                    MutexGuard plk(progressMutex_);
+                    progress_.active = false;
+                }
+                AppendLog(L"文件接收完成：" + savedPath);
+                if (onProgressChanged) onProgressChanged();
+                if (onTrayNotify) {
+                    size_t slash = savedPath.find_last_of(L"\\/");
+                    std::wstring fileName = (slash != std::wstring::npos) ? savedPath.substr(slash + 1) : savedPath;
+                    std::wstring detail = (fileCount > 1)
+                        ? (L"已接收 " + std::to_wstring(fileCount) + L" 个文件，最后文件：" + fileName)
+                        : (L"已保存文件：" + fileName);
+                    onTrayNotify(L"文件接收完成（来自 " + Utf8ToWide(session->info.name) + L"）", detail);
+                }
             }
         } else if (cmd == PacketCmd::TaskAbort) {
-            CloseSessionFile(*session, true);
-            {
-                MutexGuard plk(progressMutex_);
-                progress_.active = false;
+            uint64_t pktTaskId = (pkt.size() >= 9) ? ReadU64BE(&pkt[1]) : 0;
+            uint64_t curSendTask = activeTaskId_.load();
+            if (curSendTask != 0 && (pktTaskId == curSendTask || pktTaskId == 0)) {
+                bool allAborted = true;
+                {
+                    MutexGuard salk(g_sendAbortMutex);
+                    g_abortedSendTargets.insert(session->info.deviceId);
+                    for (const auto& tid : g_activeSendTargets) {
+                        if (!g_abortedSendTargets.count(tid)) {
+                            allAborted = false;
+                            break;
+                        }
+                    }
+                }
+                if (allAborted) {
+                    g_peerAbortedSend = true;
+                    abortRequested_ = true;
+                } else {
+                    AppendLog(Utf8ToWide(session->info.name) + L" 中止了接收");
+                }
+            } else {
+                bool shouldLog = false;
+                {
+                    MutexGuard rlk(g_recvFileMutex);
+                    auto ait = g_abortedRecvTaskIds.find(session->info.deviceId);
+                    if (ait == g_abortedRecvTaskIds.end() || ait->second != pktTaskId) {
+                        if (pktTaskId != 0) {
+                            g_abortedRecvTaskIds[session->info.deviceId] = pktTaskId;
+                        }
+                        CloseSessionFile(*session, true);
+                        session->recvTaskId = 0;
+                        shouldLog = true;
+                    }
+                }
+                if (shouldLog) {
+                    {
+                        MutexGuard plk(progressMutex_);
+                        progress_.active = false;
+                    }
+                    AppendLog(L"对方中止了文件传输");
+                    if (onProgressChanged) onProgressChanged();
+                }
             }
-            AppendLog(L"对方中止了文件传输");
-            if (onProgressChanged) onProgressChanged();
         }
     }
 
-    CloseSessionFile(*session, true);
+    {
+        MutexGuard rlk(g_recvFileMutex);
+        CloseSessionFile(*session, true);
+        session->recvTaskId = 0;
+        g_abortedRecvTaskIds.erase(session->info.deviceId);
+    }
     bool wasActive = false;
     {
         MutexGuard lk(sessionsMutex_);
@@ -1174,6 +1265,13 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
 
         uint64_t taskId = GetTickCount64();
         activeTaskId_ = taskId;
+        g_peerAbortedSend = false;
+        {
+            MutexGuard salk(g_sendAbortMutex);
+            g_activeSendTargets.clear();
+            g_abortedSendTargets.clear();
+            for (const auto& t : targets) g_activeSendTargets.insert(t->info.deviceId);
+        }
         std::string targetLabel = (targets.size() == 1) ? targets[0]->info.ip : (std::to_string(targets.size()) + " 台设备");
         AppendLog(L"开始向 " + Utf8ToWide(targetLabel) + L" 发送 " + std::to_wstring(filePaths.size()) + L" 个文件");
 
@@ -1237,7 +1335,12 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
 
                 bool anySent = false;
                 for (auto& t : targets) {
-                    if (SendEncryptedFrame(*t, chunkPkt)) anySent = true;
+                    bool skipTarget = false;
+                    {
+                        MutexGuard salk(g_sendAbortMutex);
+                        skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
+                    }
+                    if (!skipTarget && SendEncryptedFrame(*t, chunkPkt)) anySent = true;
                 }
                 if (!anySent) {
                     fileOk = false;
@@ -1268,19 +1371,72 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         std::vector<uint8_t> endPkt;
         endPkt.push_back(static_cast<uint8_t>(abortRequested_ ? PacketCmd::TaskAbort : PacketCmd::TaskEnd));
         WriteU64BE(endPkt, taskId);
-        for (auto& t : targets) SendEncryptedFrame(*t, endPkt);
+        for (auto& t : targets) {
+            bool skipTarget = false;
+            {
+                MutexGuard salk(g_sendAbortMutex);
+                skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
+            }
+            if (!skipTarget) SendEncryptedFrame(*t, endPkt);
+        }
+
+        activeTaskId_ = 0;
+        {
+            MutexGuard salk(g_sendAbortMutex);
+            g_activeSendTargets.clear();
+            g_abortedSendTargets.clear();
+        }
 
         {
             MutexGuard plk(progressMutex_);
             progress_.active = false;
         }
-        AppendLog(abortRequested_ ? L"已中止文件发送" : L"文件发送完成");
+        if (abortRequested_) {
+            AppendLog(g_peerAbortedSend.load() ? L"对方中止了文件传输" : L"已中止文件发送");
+        } else {
+            AppendLog(L"文件发送完成");
+        }
         if (onProgressChanged) onProgressChanged();
     }).detach();
 }
 
 void NetworkEngine::AbortCurrentTransfer() {
     abortRequested_ = true;
+
+    std::vector<std::pair<std::shared_ptr<PeerSession>, uint64_t>> recvToAbort;
+    {
+        MutexGuard slk(sessionsMutex_);
+        MutexGuard rlk(g_recvFileMutex);
+        for (auto& kv : sessions_) {
+            auto& sess = kv.second;
+            if (sess && sess->alive && (sess->recvTaskId != 0 || sess->hWriteFile != INVALID_HANDLE_VALUE)) {
+                uint64_t tid = sess->recvTaskId;
+                if (tid != 0) {
+                    g_abortedRecvTaskIds[sess->info.deviceId] = tid;
+                }
+                CloseSessionFile(*sess, true);
+                sess->recvTaskId = 0;
+                recvToAbort.emplace_back(sess, tid);
+            }
+        }
+    }
+
+    if (!recvToAbort.empty()) {
+        for (auto& item : recvToAbort) {
+            std::vector<uint8_t> abortPkt;
+            abortPkt.push_back(static_cast<uint8_t>(PacketCmd::TaskAbort));
+            WriteU64BE(abortPkt, item.second);
+            SendEncryptedFrame(*item.first, abortPkt);
+        }
+        {
+            MutexGuard plk(progressMutex_);
+            if (!progress_.isSending) {
+                progress_.active = false;
+            }
+        }
+        AppendLog(L"已中止文件接收");
+        if (onProgressChanged) onProgressChanged();
+    }
 }
 
 ProgressSnapshot NetworkEngine::GetProgress() const {
