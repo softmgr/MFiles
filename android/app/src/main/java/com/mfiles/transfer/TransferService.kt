@@ -665,6 +665,10 @@ class TransferService : Service() {
                 0x08 -> {} // Heartbeat
                 0x09 -> {
                     peerGracefulDisconnect = true
+                    val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+                    if (prefs.getString("last_active_id", "") == tempSess.info.deviceId) {
+                        prefs.edit().remove("last_active_id").apply()
+                    }
                     break
                 }
                 0x0A -> {

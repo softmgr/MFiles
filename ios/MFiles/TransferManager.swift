@@ -947,6 +947,9 @@ final class TransferManager: ObservableObject {
             } else if cmd == 0x09 {
                 // 对方主动点击了“断开”，清除本机的自动重连标记
                 peerGracefulDisconnect = true
+                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == session.info.deviceId {
+                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+                }
                 break
             } else if cmd == 0x0A {
                 peerUnpaired = true
