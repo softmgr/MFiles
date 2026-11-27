@@ -125,10 +125,21 @@ class TransferService : Service() {
                 NotificationChannel(channelId, "传送门 传输服务", NotificationManager.IMPORTANCE_LOW)
             )
         }
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            101,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("传送门 跨路由传输运行中")
             .setContentText("本机固定配对码：${identity.pairCode} | 端口：${Constants.DEFAULT_PORT}")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
             .build()
         startForeground(101, notif)
     }
@@ -162,6 +173,22 @@ class TransferService : Service() {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(45L)
             }
+        } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenOnce() {
+        try {
+            val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("keep_screen_on", false)) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "MFiles:ReceiveWakeLock"
+            )
+            wl.acquire(3000L)
         } catch (_: Exception) {}
     }
 
@@ -355,7 +382,7 @@ class TransferService : Service() {
                         sendEncryptedFrame(sess, byteArrayOf(0x08))
                     }
                 }
-                Thread.sleep(1000)
+                Thread.sleep(if (sessions.isEmpty()) 2500L else 1000L)
             }
         }
     }
@@ -639,6 +666,7 @@ class TransferService : Service() {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("传送门", text))
                     triggerHaptic()
+                    wakeScreenOnce()
                     val charCount = text.codePointCount(0, text.length)
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
@@ -651,6 +679,7 @@ class TransferService : Service() {
                     tempSess.recvTotalBytes = bb.long
                     tempSess.recvDoneBytes = 0L
                     tempSess.recvFileIndex = -1
+                    wakeScreenOnce()
                 }
                 0x05 -> {
                     val taskId = bb.long
@@ -694,6 +723,7 @@ class TransferService : Service() {
                     tempSess.recvFileIndex = -1
                     onProgressUpdated?.invoke(ProgressState(false))
                     triggerHaptic()
+                    wakeScreenOnce()
                     if (finalSavedName.isNotEmpty()) {
                         log("文件已保存至系统下载目录 Download/MFiles：$finalSavedName")
                     }

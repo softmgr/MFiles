@@ -128,6 +128,12 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
+        val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+        keepScreenOn = prefs.getBoolean("keep_screen_on", false)
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
         buildUI()
         val intent = Intent(this, TransferService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
@@ -210,23 +216,26 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                qrSize
             )
         }
         btnScan = ImageButton(this).apply {
             setImageResource(R.drawable.btn_scan)
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            setPadding(dp(4), 0, dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 gravity = Gravity.END
-                bottomMargin = dp(10)
             }
             contentDescription = "扫描二维码"
             setOnClickListener { startQrScanFlow() }
         }
 
-        // iOS 风格左右滑块开关（42dp × 24dp，重写 onMeasure 精确固定尺寸，永不超出屏幕）
+        val rightSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
+        }
+
+        // iOS 风格左右滑块开关（42dp × 24dp，启动时自动同步 keepScreenOn 状态）
         val keepRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -247,7 +256,10 @@ class MainActivity : ComponentActivity() {
         val switchTrackDrawable = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
             cornerRadius = dp(12).toFloat()
-            setColor(if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            setColor(
+                if (keepScreenOn) 0xFF34C759.toInt()
+                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            )
         }
         val switchThumbDrawable = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.OVAL
@@ -260,12 +272,15 @@ class MainActivity : ComponentActivity() {
         }
         val switchThumb = View(this).apply {
             background = switchThumbDrawable
+            translationX = if (keepScreenOn) dp(18).toFloat() else 0f
             layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
         }
         switchContainer.addView(switchThumb)
 
         val toggleKeepAction = View.OnClickListener {
             keepScreenOn = !keepScreenOn
+            getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+                .edit().putBoolean("keep_screen_on", keepScreenOn).apply()
             switchTrackDrawable.setColor(
                 if (keepScreenOn) 0xFF34C759.toInt()
                 else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
@@ -284,6 +299,7 @@ class MainActivity : ComponentActivity() {
         keepRow.addView(switchContainer)
 
         rightCol.addView(btnScan)
+        rightCol.addView(rightSpacer)
         rightCol.addView(keepRow)
         topCard.addView(rightCol)
         root.addView(topCard)

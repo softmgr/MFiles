@@ -9,7 +9,6 @@ struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
     @State private var ipInput = ""
     @State private var codeInput = ""
-    @State private var keepScreenOn = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showScanner = false
@@ -48,7 +47,7 @@ struct ContentView: View {
         ZStack {
             VStack(spacing: 10) {
                 // 顶部信息卡片：左侧放大版二维码（点击全屏放大）+ 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
-                HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
                             .resizable()
@@ -69,9 +68,9 @@ struct ContentView: View {
                             .font(.headline)
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
 
-                    VStack(alignment: .trailing, spacing: 12) {
+                    VStack(alignment: .trailing, spacing: 0) {
                         Button {
                             dismissKeyboard()
                             showScanner = true
@@ -80,19 +79,23 @@ struct ContentView: View {
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: 28, height: 28)
-                                .padding(4)
+                                .padding(.horizontal, 4)
+                                .padding(.bottom, 4)
                         }
+
+                        Spacer()
 
                         HStack(spacing: 4) {
                             Text("常亮")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Toggle("保持屏幕常亮", isOn: $keepScreenOn)
+                            Toggle("保持屏幕常亮", isOn: $mgr.keepScreenOn)
                                 .toggleStyle(.switch)
                                 .labelsHidden()
                                 .scaleEffect(0.82)
                         }
                     }
+                    .frame(height: 92)
                 }
                 .padding(10)
                 .background(Color(.secondarySystemBackground))
@@ -128,7 +131,7 @@ struct ContentView: View {
                     .disabled(isInputsLocked)
                 }
 
-            // 操作按钮栏（左右各占屏幕一半宽度）
+                // 操作按钮栏（左右各占屏幕一半宽度）
                 HStack(spacing: 10) {
                     Button {
                         dismissKeyboard()
@@ -156,7 +159,7 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                 }
 
-            // 进度条（支持中止）
+                // 进度条（支持中止）
                 if mgr.isTransferring {
                     VStack(spacing: 4) {
                         Text(mgr.progressLabel).font(.caption).lineLimit(1)
@@ -169,7 +172,7 @@ struct ContentView: View {
                     .cornerRadius(8)
                 }
 
-            // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
+                // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         // 1. 同层局域网设备（仅未配对新设备）
@@ -328,11 +331,11 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = keepScreenOn
+            UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn
             mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
         }
-        .onChange(of: keepScreenOn) { newVal in
+        .onChange(of: mgr.keepScreenOn) { newVal in
             UIApplication.shared.isIdleTimerDisabled = newVal
         }
         .onChange(of: mgr.savedPeers) { _ in

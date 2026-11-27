@@ -1098,25 +1098,26 @@ namespace {
             L"（已连接 " + std::to_wstring(g_menuConnectedPeers.size()) + L" 台）";
         AppendMenuW(hMenu, MF_STRING | MF_DISABLED, 0, header.c_str());
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_CONNECT, L"连接与设备管理...");
+        AppendMenuW(hMenu, MF_STRING, IDM_CONNECT, L"连接与设备管理(&C)...");
 
         if (!g_menuConnectedPeers.empty()) {
             HMENU hDisconnSub = CreatePopupMenu();
             for (size_t i = 0; i < g_menuConnectedPeers.size(); ++i) {
-                std::wstring label = L"断开 " + Utf8ToWide(g_menuConnectedPeers[i].name + " (" + g_menuConnectedPeers[i].ip + ")");
+                std::wstring prefix = (i < 9) ? (L"(&" + std::to_wstring(i + 1) + L") ") : L"";
+                std::wstring label = L"断开 " + prefix + Utf8ToWide(g_menuConnectedPeers[i].name + " (" + g_menuConnectedPeers[i].ip + ")");
                 AppendMenuW(hDisconnSub, MF_STRING, IDM_DISCONNECT_BASE + i, label.c_str());
             }
-            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDisconnSub), L"手动断开连接");
+            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDisconnSub), L"手动断开连接(&D)");
         }
 
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_SEND_FILES, L"传送文件...");
-        AppendMenuW(hMenu, MF_STRING, IDM_SEND_CLIP, L"传送剪贴板");
+        AppendMenuW(hMenu, MF_STRING, IDM_SEND_FILES, L"传送文件(&F)...");
+        AppendMenuW(hMenu, MF_STRING, IDM_SEND_CLIP, L"传送剪贴板(&V)");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_OPEN_RECV_DIR, L"打开接收目录");
-        AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"设置...");
+        AppendMenuW(hMenu, MF_STRING, IDM_OPEN_RECV_DIR, L"打开接收目录(&O)");
+        AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"设置(&S)...");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出应用");
+        AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出应用(&X)");
 
         POINT pt{};
         GetCursorPos(&pt);

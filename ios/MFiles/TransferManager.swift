@@ -34,6 +34,17 @@ final class TransferManager: ObservableObject {
     @Published var progressLabel = ""
     @Published var progressValue: Double = 0.0
     @Published var peerConnectedTick: Int = 0
+    private let keepScreenOnKey = "mfiles_keep_screen_on"
+    @Published var keepScreenOn: Bool = UserDefaults.standard.bool(forKey: "mfiles_keep_screen_on") {
+        didSet {
+            UserDefaults.standard.set(keepScreenOn, forKey: keepScreenOnKey)
+            DispatchQueue.main.async {
+                UIApplication.shared.isIdleTimerDisabled = self.keepScreenOn
+            }
+        }
+    }
+    private var isInBackgroundSuspended = false
+    private var wakeResetWorkItem: DispatchWorkItem?
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
     private var cachedQrKey: String = ""
@@ -109,6 +120,9 @@ final class TransferManager: ObservableObject {
 
     func start() {
         guard !running else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = self.keepScreenOn
+        }
         running = true
         startTcpServer()
         startUdpDiscovery()
@@ -553,8 +567,58 @@ final class TransferManager: ObservableObject {
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
+        UIApplication.shared.isIdleTimerDisabled = keepScreenOn
+        if isInBackgroundSuspended {
+            isInBackgroundSuspended = false
+            if tcpListenFd < 0 {
+                startTcpServer()
+            }
+            if udpFd < 0 {
+                startUdpDiscovery()
+            }
+        }
         refreshLocalNetworkInfoIfNeeded()
         reconnectLastPeerIfNeeded()
+    }
+
+    func onAppEnteredBackground() {
+        guard !isTransferring else { return }
+        isInBackgroundSuspended = true
+
+        // 关闭当前空闲连接与监听套接字，避免 iOS 挂起期间因持有活跃端口被系统杀死
+        sessionsLock.lock()
+        let activeList = Array(sessions.values)
+        sessions.removeAll()
+        sessionsLock.unlock()
+        for s in activeList {
+            s.alive = false
+            try? s.fileHandle?.close()
+            Darwin.close(s.fd)
+        }
+
+        if tcpListenFd >= 0 {
+            Darwin.close(tcpListenFd)
+            tcpListenFd = -1
+        }
+        if udpFd >= 0 {
+            Darwin.close(udpFd)
+            udpFd = -1
+        }
+        refreshDeviceListsUI()
+    }
+
+    func wakeScreenOnceOnReceive() {
+        DispatchQueue.main.async {
+            guard !self.keepScreenOn else { return }
+            self.wakeResetWorkItem?.cancel()
+            UIApplication.shared.isIdleTimerDisabled = true
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.keepScreenOn else { return }
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            self.wakeResetWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
+        }
     }
 
     func reconnectLastPeerIfNeeded() {
@@ -830,6 +894,7 @@ final class TransferManager: ObservableObject {
                         UIPasteboard.general.string = text
                     }
                     triggerHaptic()
+                    wakeScreenOnceOnReceive()
                     log("已接收来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
                 }
             } else if cmd == 0x04, pkt.count >= 21 {
@@ -840,6 +905,7 @@ final class TransferManager: ObservableObject {
                 session.recvTotal = readU64BE(pkt, 13)
                 session.recvDone = 0
                 session.recvFileIdx = UInt32.max
+                wakeScreenOnceOnReceive()
             } else if cmd == 0x05, pkt.count >= 31 {
                 let taskId = readU64BE(pkt, 1)
                 let fileIdx = UInt32(readU32BE(pkt, 9))
@@ -883,6 +949,7 @@ final class TransferManager: ObservableObject {
                 session.recvFileIdx = UInt32.max
                 DispatchQueue.main.async { self.isTransferring = false }
                 triggerHaptic()
+                wakeScreenOnceOnReceive()
                 if !finalName.isEmpty {
                     log("文件已保存至“文件”App（我的 iPhone/MFiles）：\(finalName)")
                 }
