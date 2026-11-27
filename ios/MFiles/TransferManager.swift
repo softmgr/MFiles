@@ -279,6 +279,12 @@ final class TransferManager: ObservableObject {
                         recvfrom(fd, &buf, buf.count, 0, $0, &fromLen)
                     }
                 }
+                if n < 0 {
+                    if !self.running || self.udpFd != fd || errno == EBADF || errno == ENOTSOCK {
+                        break
+                    }
+                    continue
+                }
                 guard n >= 8, buf[0] == 0x4D, buf[1] == 0x46, buf[2] == 0x44, buf[3] == 0x50 else { continue }
                 let port = (UInt16(buf[4]) << 8) | UInt16(buf[5])
                 var pos = 6
@@ -375,6 +381,7 @@ final class TransferManager: ObservableObject {
         DispatchQueue.global(qos: .background).async { [self] in
             while self.running {
                 Thread.sleep(forTimeInterval: 1.0)
+                if self.isInBackgroundSuspended { continue }
                 if self.udpFd >= 0 {
                     var pkt = Data("MFDP".utf8)
                     pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
@@ -560,6 +567,7 @@ final class TransferManager: ObservableObject {
             }
             discoveryLock.unlock()
 
+            triggerHaptic()
             log("已主动断开设备：\(s.info.name)")
         }
         refreshDeviceListsUI()
@@ -570,7 +578,7 @@ final class TransferManager: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = keepScreenOn
         if isInBackgroundSuspended {
             isInBackgroundSuspended = false
-            if tcpListenFd < 0 {
+            if listenFd < 0 {
                 startTcpServer()
             }
             if udpFd < 0 {
@@ -596,13 +604,15 @@ final class TransferManager: ObservableObject {
             Darwin.close(s.fd)
         }
 
-        if tcpListenFd >= 0 {
-            Darwin.close(tcpListenFd)
-            tcpListenFd = -1
+        if listenFd >= 0 {
+            let fdToClose = listenFd
+            listenFd = -1
+            Darwin.close(fdToClose)
         }
         if udpFd >= 0 {
-            Darwin.close(udpFd)
+            let fdToClose = udpFd
             udpFd = -1
+            Darwin.close(fdToClose)
         }
         refreshDeviceListsUI()
     }
