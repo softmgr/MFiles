@@ -134,7 +134,7 @@ jobs:
             CODE_SIGN_IDENTITY=""
           mkdir -p Payload
           cp -r build_ios/Build/Products/Release-iphoneos/MFiles.app Payload/
-          zip -r MFiles-Unsigned-${{ matrix.flavor }}.ipa Payload
+          zip -9 -r MFiles-Unsigned-${{ matrix.flavor }}.ipa Payload
       - name: Upload iOS Artifact
         uses: actions/upload-artifact@v4
         with:

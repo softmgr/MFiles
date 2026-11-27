@@ -54,7 +54,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         DispatchQueue.main.async {
-            TransferManager.shared.onAppBecameActive()
+            if UIApplication.shared.applicationState == .active {
+                TransferManager.shared.onAppBecameActive()
+            }
         }
         completionHandler()
     }

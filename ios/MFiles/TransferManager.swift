@@ -47,6 +47,7 @@ final class TransferManager: ObservableObject {
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var bgSuspendWorkItem: DispatchWorkItem?
     private var heartbeatGen: Int = 0
+    private let lifecycleLock = NSRecursiveLock()
     private var wakeResetWorkItem: DispatchWorkItem?
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
@@ -597,6 +598,7 @@ final class TransferManager: ObservableObject {
 
     /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
+        lifecycleLock.lock()
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
         endBgTaskIfNeeded()
@@ -612,11 +614,14 @@ final class TransferManager: ObservableObject {
             }
             startHeartbeatTimer()
         }
+        lifecycleLock.unlock()
+
         refreshLocalNetworkInfoIfNeeded()
         reconnectLastPeerIfNeeded()
     }
 
     func onAppEnteredBackground() {
+        lifecycleLock.lock()
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
         endBgTaskIfNeeded()
@@ -634,6 +639,7 @@ final class TransferManager: ObservableObject {
             bgSuspendWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
         }
+        lifecycleLock.unlock()
     }
 
     private func endBgTaskIfNeeded() {
@@ -645,8 +651,14 @@ final class TransferManager: ObservableObject {
     }
 
     func performBackgroundSuspend() {
+        lifecycleLock.lock()
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
+        if isInBackgroundSuspended {
+            endBgTaskIfNeeded()
+            lifecycleLock.unlock()
+            return
+        }
         isInBackgroundSuspended = true
         heartbeatGen += 1
 
@@ -670,14 +682,11 @@ final class TransferManager: ObservableObject {
             udpFd = -1
             Darwin.close(fdToClose)
         }
+        endBgTaskIfNeeded()
+        lifecycleLock.unlock()
 
         URLCache.shared.removeAllCachedResponses()
-        DispatchQueue.main.async {
-            self.cachedQrImage = nil
-            self.cachedQrKey = ""
-        }
         refreshDeviceListsUI()
-        endBgTaskIfNeeded()
     }
 
     func wakeScreenOnceOnReceive() {
@@ -1470,7 +1479,7 @@ final class TransferManager: ObservableObject {
         let size: CGFloat = 320
         let scale = size / output.extent.size.width
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let ctx = CIContext()
+        let ctx = CIContext(options: [.useSoftwareRenderer: true])
         guard let cgImg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
         let baseQr = UIImage(cgImage: cgImg)
 
@@ -1494,14 +1503,26 @@ final class TransferManager: ObservableObject {
     }
    
     private func loadAppIconImage() -> UIImage? {
+        if let customLogo = UIImage(named: "QrLogo") {
+            return customLogo
+        }
+        var rawIcon: UIImage?
         if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
            let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
            let files = primary["CFBundleIconFiles"] as? [String],
-           let last = files.last,
-           let img = UIImage(named: last) {
-            return img
+           let last = files.last {
+            rawIcon = UIImage(named: last)
         }
-        return UIImage(named: "AppIcon")
+        if rawIcon == nil {
+            rawIcon = UIImage(named: "AppIcon")
+        }
+        guard let icon = rawIcon else { return nil }
+        let renderer = UIGraphicsImageRenderer(size: icon.size)
+        return renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: icon.size)
+            UIBezierPath(roundedRect: rect, cornerRadius: icon.size.width * 0.225).addClip()
+            icon.draw(in: rect)
+        }
     }
    
     func decodeEncryptedQrPayload(_ raw: String) -> (ip: String, port: UInt16, pairCode: String, name: String)? {
