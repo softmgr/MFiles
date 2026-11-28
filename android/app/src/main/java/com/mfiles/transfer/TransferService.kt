@@ -101,6 +101,8 @@ class TransferService : Service() {
     ) {
         val sendLock = Any()
         val recvLock = Any()
+        @Volatile var localGracefulDisconnect = false
+        @Volatile var superseded = false
         @Volatile var abortedRecvTaskId = 0L
         @Volatile var alive = true
         @Volatile var lastSendMs = System.currentTimeMillis()
@@ -531,6 +533,7 @@ class TransferService : Service() {
         }
         val target = sessions.remove(deviceId)
         if (target != null) {
+            target.localGracefulDisconnect = true
             discovered[deviceId] = DiscoveredDevice(
                 deviceId, target.info.name, target.info.ip, target.info.port, System.currentTimeMillis()
             )
@@ -751,7 +754,10 @@ class TransferService : Service() {
         getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
             .edit().putString("last_active_id", tempSess.info.deviceId).apply()
 
-        sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
+        sessions.put(tempSess.info.deviceId, tempSess)?.let {
+            it.superseded = true
+            closeSession(it)
+        }
         discovered[tempSess.info.deviceId] = DiscoveredDevice(
             tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis()
         )
@@ -895,22 +901,29 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
-        if (peerGracefulDisconnect && !peerUnpaired) {
-            discovered[tempSess.info.deviceId] = DiscoveredDevice(
-                tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, System.currentTimeMillis()
-            )
+        if (!tempSess.superseded) {
+            val isGraceful = (peerGracefulDisconnect || tempSess.localGracefulDisconnect) && !peerUnpaired
+            if (isGraceful) {
+                discovered[tempSess.info.deviceId] = DiscoveredDevice(
+                    tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, System.currentTimeMillis()
+                )
+            } else {
+                discovered.remove(tempSess.info.deviceId)
+            }
+            closeSession(tempSess)
+            if (!tempSess.localGracefulDisconnect) {
+                val discLog = when {
+                    peerUnpaired -> "对方已解除配对：${tempSess.info.name}"
+                    peerGracefulDisconnect -> "对方已主动断开连接：${tempSess.info.name}"
+                    else -> "设备已断开：${tempSess.info.name}"
+                }
+                log(discLog)
+            }
+            onPeersUpdated?.invoke()
+            onDiscoveryUpdated?.invoke()
         } else {
-            discovered.remove(tempSess.info.deviceId)
+            closeSession(tempSess)
         }
-        closeSession(tempSess)
-        val discLog = when {
-            peerUnpaired -> "对方已解除配对：${tempSess.info.name}"
-            peerGracefulDisconnect -> "对方已主动断开连接：${tempSess.info.name}"
-            else -> "设备已断开：${tempSess.info.name}"
-        }
-        log(discLog)
-        onPeersUpdated?.invoke()
-        onDiscoveryUpdated?.invoke()
     }
 
     private fun cleanupResidualTempFiles() {
