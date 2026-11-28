@@ -591,7 +591,8 @@ namespace {
         g_lastConnectDlgIpJoined = ipJoined;
 
         auto id = NetworkEngine::Instance().GetIdentity();
-        SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_IP), (L"本机 IP：" + Utf8ToWide(ipJoined)).c_str());
+        // <设备名>：<IP>
+        SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_IP), (Utf8ToWide(GetLocalDeviceIdentity().deviceName) + L"：" + Utf8ToWide(ipJoined)).c_str());
         std::wstring codeLine = L"监听端口：" + std::to_wstring(AppConfig::Instance().GetListenPort()) +
             L"    本机固定配对码：" + Utf8ToWide(id.pairCode);
         SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_CODE), codeLine.c_str());

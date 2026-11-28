@@ -263,13 +263,10 @@ void NetworkEngine::DisconnectPeer(const std::string& deviceId) {
         closesocket(sessRef.sock);
         CloseSessionFile(sessRef, true);
 
-        // 若该设备此前在局域网在线表中，刷新其时间戳使其直接显示为 [在线]
+        // 主动断开后直接写入在线发现缓存，使列表立即平滑显示为 [在线]
         {
             MutexGuard dlk(discoveryMutex_);
-            auto dit = discovered_.find(cleanId);
-            if (dit != discovered_.end()) {
-                dit->second.lastSeenTick = GetTickCount64();
-            }
+            discovered_[cleanId] = { cleanId, sessRef.info.name, sessRef.info.ip, sessRef.info.port, GetTickCount64() };
         }
         AppendLog(L"已主动断开设备：" + Utf8ToWide(sessRef.info.name));
     }
@@ -460,6 +457,12 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         AppConfig::Instance().ClearPeerUnpaired(peerId);
         session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
+        {
+            MutexGuard dlk(discoveryMutex_);
+            discovered_[session->info.deviceId] = {
+                session->info.deviceId, session->info.name, remoteIp, session->info.port, GetTickCount64()
+            };
+        }
     } else {
         // 被动接收方等待 AuthReq
         std::vector<uint8_t> req;
@@ -556,6 +559,12 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         std::string storedCode = !peerOwnCode.empty() ? peerOwnCode : (alreadyPaired ? saved.pairCode : "");
         session->info = { peerId, peerName, remoteIp, peerPort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
+        {
+            MutexGuard dlk(discoveryMutex_);
+            discovered_[session->info.deviceId] = {
+                session->info.deviceId, session->info.name, remoteIp, session->info.port, GetTickCount64()
+            };
+        }
     }
 
     // 注册活跃会话（若同一设备已有旧连接则替换）
@@ -803,14 +812,11 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     }
     {
         MutexGuard dlk(discoveryMutex_);
-        if (peerUnpaired || peerGracefulDisconnect) {
-            // 对端主动点按“断开”且仍在局域网内：保留并刷新时间戳，立即平滑显示为 [在线]
-            auto dit = discovered_.find(session->info.deviceId);
-            if (dit != discovered_.end()) {
-                dit->second.lastSeenTick = GetTickCount64();
-            }
+        if (peerGracefulDisconnect && !peerUnpaired) {
+            discovered_[session->info.deviceId] = {
+                session->info.deviceId, session->info.name, session->info.ip, session->info.port, GetTickCount64()
+            };
         } else {
-            // 对端进程被强杀或网络异常中断：立即清除发现缓存，直接显示为 [离线]
             discovered_.erase(session->info.deviceId);
         }
     }

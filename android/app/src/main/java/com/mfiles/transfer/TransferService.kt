@@ -195,6 +195,66 @@ class TransferService : Service() {
 
     fun getServiceLogs(): List<String> = synchronized(serviceLogs) { serviceLogs.toList() }
 
+    fun sanitizeDeviceName(raw: String): String {
+        val sb = StringBuilder()
+        var i = 0
+        var count = 0
+        while (i < raw.length && count < 20) {
+            val cp = raw.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (!Character.isISOControl(cp) && cp != 0x2028 && cp != 0x2029 && cp != 0xFFFC && cp != 0xFFFD) {
+                sb.appendCodePoint(cp)
+                count++
+            }
+            i += charCount
+        }
+        return sb.toString()
+    }
+
+    fun getDeviceName(): String {
+        val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+        val saved = prefs.getString("custom_device_name", null)
+        if (saved != null) {
+            val cleaned = sanitizeDeviceName(saved).trim()
+            if (cleaned.isNotEmpty()) return cleaned
+        }
+        val fallback = sanitizeDeviceName(identity.deviceName.trim())
+        return fallback.ifEmpty { "Android" }
+    }
+
+    fun setDeviceName(raw: String): String {
+        val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+        val cleaned = sanitizeDeviceName(raw).trim()
+        val finalName = if (cleaned.isEmpty()) {
+            prefs.edit().remove("custom_device_name").apply()
+            getDeviceName()
+        } else {
+            prefs.edit().putString("custom_device_name", cleaned).apply()
+            cleaned
+        }
+        lastBroadcastSentMs = 0L
+        ioPool.execute {
+            try {
+                val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
+                val nameBytes = finalName.toByteArray(Charsets.UTF_8)
+                val out = ByteArrayOutputStream().apply {
+                    write("MFDP".toByteArray(Charsets.UTF_8))
+                    write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                    write(Constants.DEFAULT_PORT and 0xFF)
+                    write(idBytes.size); write(idBytes)
+                    write(nameBytes.size); write(nameBytes)
+                    write(0x00)
+                }.toByteArray()
+                for (bAddr in getAllBroadcastAddresses()) {
+                    try {
+                        udpSocket?.send(DatagramPacket(out, out.size, bAddr, Constants.DISCOVERY_UDP_PORT))
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
+        return finalName
+    }
+
     private fun triggerHaptic() {
         try {
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -305,7 +365,7 @@ class TransferService : Service() {
                             if (isReply == 0) {
                                 try {
                                     val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-                                    val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                                    val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                                     val reply = ByteArrayOutputStream().apply {
                                         write("MFDP".toByteArray(Charsets.UTF_8))
                                         write((Constants.DEFAULT_PORT shr 8) and 0xFF)
@@ -330,7 +390,7 @@ class TransferService : Service() {
                                             val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
                                             val tmp = PeerSession(s, PeerInfo(devId, devName, ip, targetPort, ""))
                                             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-                                            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                                            val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                                             val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
                                             val req = ByteArrayOutputStream().apply {
                                                 write(0x01)
@@ -386,7 +446,7 @@ class TransferService : Service() {
                     lastBroadcastSentMs = now
                     try {
                         val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
-                        val nameBytes = identity.deviceName.toByteArray(Charsets.UTF_8)
+                        val nameBytes = getDeviceName().toByteArray(Charsets.UTF_8)
                         val out = ByteArrayOutputStream().apply {
                             write("MFDP".toByteArray(Charsets.UTF_8))
                             write((Constants.DEFAULT_PORT shr 8) and 0xFF)
@@ -471,9 +531,9 @@ class TransferService : Service() {
         }
         val target = sessions.remove(deviceId)
         if (target != null) {
-            discovered[deviceId]?.let { oldDisc ->
-                discovered[deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
-            }
+            discovered[deviceId] = DiscoveredDevice(
+                deviceId, target.info.name, target.info.ip, target.info.port, System.currentTimeMillis()
+            )
             triggerHaptic()
             log("已主动断开设备：${target.info.name}")
             ioPool.execute {
@@ -554,7 +614,7 @@ class TransferService : Service() {
         if (isOutbound) {
             val isReconnect = !isFreshPair && getSavedPeers().any { it.ip == remoteIp }
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-            val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+            val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
             val cdB = expectedCode.toByteArray(Charsets.UTF_8)
             val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
             val req = ByteArrayOutputStream().apply {
@@ -629,7 +689,7 @@ class TransferService : Service() {
 
             fun sendAck(st: Int) {
                 val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-                val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                 val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
                 val ack = ByteArrayOutputStream().apply {
                     write(0x02)
@@ -692,6 +752,9 @@ class TransferService : Service() {
             .edit().putString("last_active_id", tempSess.info.deviceId).apply()
 
         sessions.put(tempSess.info.deviceId, tempSess)?.let { closeSession(it) }
+        discovered[tempSess.info.deviceId] = DiscoveredDevice(
+            tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis()
+        )
         triggerHaptic()
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
         onPeerConnected?.invoke()
@@ -832,10 +895,10 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
-        if (peerGracefulDisconnect) {
-            discovered[tempSess.info.deviceId]?.let { oldDisc ->
-                discovered[tempSess.info.deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
-            }
+        if (peerGracefulDisconnect && !peerUnpaired) {
+            discovered[tempSess.info.deviceId] = DiscoveredDevice(
+                tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, System.currentTimeMillis()
+            )
         } else {
             discovered.remove(tempSess.info.deviceId)
         }
@@ -1241,7 +1304,7 @@ class TransferService : Service() {
                     val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
                     val tmp = PeerSession(s, savedCopy)
                     val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
-                    val nmB = identity.deviceName.toByteArray(Charsets.UTF_8)
+                    val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                     val cdB = savedCopy.pairCode.toByteArray(Charsets.UTF_8)
                     val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
                     val req = ByteArrayOutputStream().apply {

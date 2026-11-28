@@ -35,7 +35,9 @@ class MainActivity : ComponentActivity() {
     private var bound = false
 
     private lateinit var ivQrCode: ImageView
-    private lateinit var tvHeader: TextView
+    private lateinit var etDeviceName: EditText
+    private lateinit var tvLocalIp: TextView
+    private lateinit var tvPairCode: TextView
     private lateinit var btnScan: ImageButton
     private var keepScreenOn = false
     private lateinit var etIp: EditText
@@ -224,11 +226,76 @@ class MainActivity : ComponentActivity() {
         }
         topCard.addView(ivQrCode)
 
-        tvHeader = TextView(this).apply {
-            textSize = 13f
+        val headerInfoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        topCard.addView(tvHeader)
+        etDeviceName = EditText(this).apply {
+            background = null
+            setPadding(0, 0, 0, dp(2))
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (night) Color.WHITE else Color.BLACK)
+            hint = "设备名称"
+            isSingleLine = true
+            maxLines = 1
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            filters = arrayOf(android.text.InputFilter { source, start, end, dest, dstart, dend ->
+                val cleanSrc = StringBuilder()
+                var i = start
+                while (i < end) {
+                    val cp = Character.codePointAt(source, i)
+                    val cc = Character.charCount(cp)
+                    if (!Character.isISOControl(cp) && cp != 0x2028 && cp != 0x2029 && cp != 0xFFFC && cp != 0xFFFD) {
+                        cleanSrc.appendCodePoint(cp)
+                    }
+                    i += cc
+                }
+                val prefixLen = Character.codePointCount(dest, 0, dstart)
+                val suffixLen = Character.codePointCount(dest, dend, dest.length)
+                val avail = 20 - (prefixLen + suffixLen)
+                if (avail <= 0) return@InputFilter ""
+                val srcStr = cleanSrc.toString()
+                val srcCount = srcStr.codePointCount(0, srcStr.length)
+                if (srcCount <= avail) return@InputFilter srcStr
+                val endIdx = srcStr.offsetByCodePoints(0, avail)
+                srcStr.substring(0, endIdx)
+            })
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                    v.clearFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(v.windowToken, 0)
+                    true
+                } else false
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) {
+                    val svc = service ?: return@setOnFocusChangeListener
+                    val savedName = svc.setDeviceName(text.toString())
+                    if (text.toString() != savedName) {
+                        setText(savedName)
+                    }
+                    cachedQrKey = ""
+                    refreshLocalIpAndQrIfNeeded()
+                }
+            }
+        }
+        tvLocalIp = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(secondaryTextColor)
+            maxLines = 2
+            setPadding(0, dp(1), 0, dp(3))
+        }
+        tvPairCode = TextView(this).apply {
+            textSize = 15.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (night) Color.WHITE else Color.BLACK)
+        }
+        headerInfoCol.addView(etDeviceName)
+        headerInfoCol.addView(tvLocalIp)
+        headerInfoCol.addView(tvPairCode)
+        topCard.addView(headerInfoCol)
 
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -529,19 +596,20 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshLocalIpAndQrIfNeeded() {
         val svc = service ?: return
+        val currentName = svc.getDeviceName()
+        if (!etDeviceName.hasFocus() && etDeviceName.text.toString() != currentName) {
+            etDeviceName.setText(currentName)
+        }
+        tvPairCode.text = "配对码：${svc.identity.pairCode}"
+
         val ipList = svc.getLocalIpAddresses()
         val joined = ipList.joinToString("\n").ifEmpty { "未连接 Wi-Fi" }
         val primaryIp = ipList.firstOrNull() ?: "127.0.0.1"
-        val qrKey = "$primaryIp:${Constants.DEFAULT_PORT}:${svc.identity.deviceName}"
+        val qrKey = "$primaryIp:${Constants.DEFAULT_PORT}:$currentName"
 
         if (joined != lastDisplayedIpJoined) {
             lastDisplayedIpJoined = joined
-            val prefix = "本机 IP：\n$joined\n"
-            val codeLine = "配对码：${svc.identity.pairCode}"
-            val ssb = SpannableStringBuilder(prefix + codeLine)
-            ssb.setSpan(StyleSpan(Typeface.BOLD), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            ssb.setSpan(RelativeSizeSpan(1.22f), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            tvHeader.text = ssb
+            tvLocalIp.text = joined
         }
         if (qrKey != cachedQrKey || cachedQrBitmap == null) {
             cachedQrKey = qrKey
@@ -549,7 +617,7 @@ class MainActivity : ComponentActivity() {
                 primaryIp,
                 Constants.DEFAULT_PORT,
                 svc.identity.pairCode,
-                svc.identity.deviceName
+                currentName
             )
             cachedQrBitmap = QrCodeHelper.generateQrBitmapWithIcon(this, payload, dp(240))
             cachedQrBitmap?.let { ivQrCode.setImageBitmap(it) }

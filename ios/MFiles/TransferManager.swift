@@ -28,6 +28,7 @@ final class TransferManager: ObservableObject {
     static let shared = TransferManager()
 
     let identity = DeviceIdentity.get()
+    @Published var deviceName: String = ""
     @Published var savedPeers: [PeerInfo] = []
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [String] = []
@@ -55,6 +56,9 @@ final class TransferManager: ObservableObject {
     private var isStartingUdp = false
     private var resumeWorkItem: DispatchWorkItem?
     private var wakeResetWorkItem: DispatchWorkItem?
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.mfiles.pathmonitor")
+    private var lastKnownLocalIps: Set<String> = []
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
     private var cachedQrKey: String = ""
@@ -107,6 +111,8 @@ final class TransferManager: ObservableObject {
     private let sendAbortLock = NSLock()
     private var lastClipboardText = ""
 
+    private let customDeviceNameKey = "mfiles_custom_device_name"
+    private var lastCommittedDeviceName = ""
     private let savedPeersKey = "mfiles_saved_peers"
     private let lastActivePeerIdKey = "mfiles_last_active_peer_id"
     private let unpairedPeerIdsKey = "mfiles_unpaired_peer_ids"
@@ -115,6 +121,50 @@ final class TransferManager: ObservableObject {
 
     private init() {
         loadSavedPeers()
+        let stored = UserDefaults.standard.string(forKey: customDeviceNameKey) ?? ""
+        let trimmedStored = Self.sanitizeDeviceName(stored).trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultName = Self.sanitizeDeviceName(identity.deviceName.trimmingCharacters(in: .whitespacesAndNewlines))
+        let initial = !trimmedStored.isEmpty ? trimmedStored : (!defaultName.isEmpty ? defaultName : "iPhone")
+        self.deviceName = initial
+        self.lastCommittedDeviceName = initial
+    }
+
+    static func sanitizeDeviceName(_ raw: String) -> String {
+        var filtered = ""
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) { continue }
+            if scalar.value == 0x2028 || scalar.value == 0x2029 || scalar.value == 0xFFFC || scalar.value == 0xFFFD {
+                continue
+            }
+            filtered.unicodeScalars.append(scalar)
+        }
+        return String(filtered.prefix(20))
+    }
+
+    func previewDeviceName(_ raw: String) {
+        let cleaned = Self.sanitizeDeviceName(raw)
+        if deviceName != cleaned {
+            deviceName = cleaned
+        }
+    }
+
+    func commitDeviceName() {
+        let trimmed = Self.sanitizeDeviceName(deviceName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName: String
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: customDeviceNameKey)
+            let sysDefault = Self.sanitizeDeviceName(identity.deviceName.trimmingCharacters(in: .whitespacesAndNewlines))
+            finalName = !sysDefault.isEmpty ? sysDefault : "iPhone"
+        } else {
+            finalName = String(trimmed.prefix(20))
+            UserDefaults.standard.set(finalName, forKey: customDeviceNameKey)
+        }
+        deviceName = finalName
+        lastCommittedDeviceName = finalName
+        refreshLocalNetworkInfoIfNeeded()
+        DispatchQueue.global(qos: .utility).async {
+            self.sendDiscoveryBroadcastOnce()
+        }
     }
 
     func log(_ msg: String) {
@@ -156,9 +206,11 @@ final class TransferManager: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = self.keepScreenOn
         }
         running = true
+        lastKnownLocalIps = Set(getLocalIPAddresses())
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
+        startNetworkPathMonitor()
 
         NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
@@ -202,6 +254,73 @@ final class TransferManager: ObservableObject {
         log("服务已启动，本机固定配对码：\(identity.pairCode)")
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
             self.reconnectLastPeerIfNeeded()
+        }
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let currentIps = self.getLocalIPAddresses()
+            let currentSet = Set(currentIps)
+            let prevSet = self.lastKnownLocalIps
+            self.lastKnownLocalIps = currentSet
+
+            self.refreshLocalNetworkInfoIfNeeded()
+
+            if path.status != .satisfied || currentSet.isEmpty {
+                self.dropAllSessionsForNetworkLoss()
+            } else if !prevSet.isEmpty && prevSet != currentSet {
+                self.dropSessionsNotMatchingLocalSubnets(currentIps)
+                if !self.isInBackgroundSuspended {
+                    self.reconnectLastPeerIfNeeded()
+                }
+            } else if prevSet.isEmpty && !currentSet.isEmpty {
+                if !self.isInBackgroundSuspended {
+                    self.reconnectLastPeerIfNeeded()
+                }
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func dropAllSessionsForNetworkLoss() {
+        sessionsLock.lock()
+        let activeList = Array(sessions.values)
+        sessions.removeAll()
+        sessionsLock.unlock()
+
+        discoveryLock.lock()
+        let hadDiscovered = !discoveryMap.isEmpty
+        discoveryMap.removeAll()
+        discoveryLock.unlock()
+
+        if !activeList.isEmpty {
+            for s in activeList {
+                try? s.fileHandle?.close()
+                closeSessionTransport(s)
+                log("设备 \(s.info.name) 已断开（本地网络已断开）")
+            }
+        }
+        if !activeList.isEmpty || hadDiscovered {
+            refreshDeviceListsUI()
+        }
+    }
+
+    private func dropSessionsNotMatchingLocalSubnets(_ localIps: [String]) {
+        sessionsLock.lock()
+        let snapshot = Array(sessions.values)
+        sessionsLock.unlock()
+        for s in snapshot {
+            let parts = s.info.ip.split(separator: ".")
+            if parts.count == 4 {
+                let prefix = "\(parts[0]).\(parts[1]).\(parts[2])."
+                let reachable = localIps.contains { $0.hasPrefix(prefix) }
+                if !reachable {
+                    dropDeadSession(s.info.deviceId, reason: "网络接口已切换")
+                }
+            }
         }
     }
 
@@ -295,6 +414,33 @@ final class TransferManager: ObservableObject {
             }
         }
         return addrs
+    }
+
+    private func sendDiscoveryBroadcastOnce() {
+        guard udpFd >= 0 else { return }
+        var pkt = Data("MFDP".utf8)
+        pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+        pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        let idB = Data(self.identity.deviceId.utf8)
+        let nmB = Data(self.deviceName.utf8)
+        pkt.append(UInt8(idB.count)); pkt.append(idB)
+        pkt.append(UInt8(nmB.count)); pkt.append(nmB)
+        pkt.append(0x00)
+
+        for bAddr in self.getDiscoveryTargetAddresses() {
+            var bcast = sockaddr_in()
+            bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            bcast.sin_family = sa_family_t(AF_INET)
+            bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+            bcast.sin_addr = bAddr
+            pkt.withUnsafeBytes { raw in
+                withUnsafePointer(to: &bcast) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
     }
 
     private func refreshDeviceListsUI() {
@@ -434,7 +580,7 @@ final class TransferManager: ObservableObject {
                             if nwAttempt.conn != nil || bsdFd >= 0 {
                                 let tmp = Session(fd: bsdFd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""), nwConn: nwAttempt.conn)
                                 let idB = Data(self.identity.deviceId.utf8)
-                                let nmB = Data(self.identity.deviceName.utf8)
+                                let nmB = Data(self.deviceName.utf8)
                                 let ownB = Data(self.identity.pairCode.utf8)
                                 var req = Data([0x01, UInt8(idB.count)])
                                 req.append(idB)
@@ -468,7 +614,7 @@ final class TransferManager: ObservableObject {
                     reply.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
                     reply.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
                     let idB = Data(self.identity.deviceId.utf8)
-                    let nmB = Data(self.identity.deviceName.utf8)
+                    let nmB = Data(self.deviceName.utf8)
                     reply.append(UInt8(idB.count)); reply.append(idB)
                     reply.append(UInt8(nmB.count)); reply.append(nmB)
                     reply.append(0x01)
@@ -503,29 +649,7 @@ final class TransferManager: ObservableObject {
                 let discoveryInterval: TimeInterval = list.isEmpty ? 4.0 : 10.0
                 if self.udpFd >= 0 && now.timeIntervalSince(self.lastDiscoveryBroadcastTime) >= discoveryInterval {
                     self.lastDiscoveryBroadcastTime = now
-                    var pkt = Data("MFDP".utf8)
-                    pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-                    pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
-                    let idB = Data(self.identity.deviceId.utf8)
-                    let nmB = Data(self.identity.deviceName.utf8)
-                    pkt.append(UInt8(idB.count)); pkt.append(idB)
-                    pkt.append(UInt8(nmB.count)); pkt.append(nmB)
-                    pkt.append(0x00)
-
-                    for bAddr in self.getDiscoveryTargetAddresses() {
-                        var bcast = sockaddr_in()
-                        bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                        bcast.sin_family = sa_family_t(AF_INET)
-                        bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
-                        bcast.sin_addr = bAddr
-                        pkt.withUnsafeBytes { raw in
-                            withUnsafePointer(to: &bcast) {
-                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                                    _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                                }
-                            }
-                        }
-                    }
+                    self.sendDiscoveryBroadcastOnce()
                 }
 
                 // 清理超时发现设备
@@ -561,7 +685,7 @@ final class TransferManager: ObservableObject {
                (h & 0xFFFF0000) == 0xA9FE0000
     }
 
-    /// 使用 Apple Network.framework 建立出站 TCP 连接（兼容 iOS 14.3 本地网络 NECP 策略）
+    /// 使用 Apple Network.framework 建立出站 TCP 连接（兼容 iOS 14.3 本地网络 NECP 策略 + 断网即时感知）
     private func connectWithNetworkFramework(ip: String, port: UInt16, timeoutSec: Int = 4) -> (conn: NWConnection?, errDesc: String) {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             return (nil, "端口无效")
@@ -584,34 +708,67 @@ final class TransferManager: ObservableObject {
         var connected = false
         var lastErr = "连接超时"
 
+        conn.viabilityUpdateHandler = { viable in
+            stateLock.lock()
+            let wasConnected = connected
+            stateLock.unlock()
+            if wasConnected && !viable {
+                conn.cancel()
+            }
+        }
+
         conn.stateUpdateHandler = { state in
             stateLock.lock()
-            defer { stateLock.unlock() }
-            guard !finished else { return }
+            let alreadyFinished = finished
             switch state {
             case .ready:
-                finished = true
-                connected = true
-                sem.signal()
+                if !alreadyFinished {
+                    finished = true
+                    connected = true
+                    stateLock.unlock()
+                    sem.signal()
+                    return
+                }
             case .failed(let err):
-                finished = true
-                lastErr = err.localizedDescription
-                sem.signal()
+                if !alreadyFinished {
+                    finished = true
+                    lastErr = err.localizedDescription
+                    stateLock.unlock()
+                    sem.signal()
+                    return
+                } else {
+                    stateLock.unlock()
+                    conn.cancel()
+                    return
+                }
             case .waiting(let err):
-                lastErr = err.localizedDescription
-                if #available(iOS 14.2, *) {
-                    if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                        finished = true
-                        lastErr = "未授权本地网络权限，请在系统“设置 → 隐私 → 本地网络”中开启“传送门”"
-                        sem.signal()
+                if !alreadyFinished {
+                    lastErr = err.localizedDescription
+                    if #available(iOS 14.2, *) {
+                        if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                            finished = true
+                            lastErr = "未授权本地网络权限，请在系统“设置 → 隐私 → 本地网络”中开启“传送门”"
+                            stateLock.unlock()
+                            sem.signal()
+                            return
+                        }
                     }
+                } else {
+                    stateLock.unlock()
+                    conn.cancel()
+                    return
                 }
             case .cancelled:
-                finished = true
-                sem.signal()
+                if !alreadyFinished {
+                    finished = true
+                    stateLock.unlock()
+                    sem.signal()
+                    return
+                }
             default:
                 break
             }
+            stateLock.unlock()
         }
 
         conn.start(queue: queue)
@@ -782,7 +939,7 @@ final class TransferManager: ObservableObject {
         refreshDeviceListsUI()
     }
 
-    /// 用户主动点击「断开」：断开连接并清除自动重连记录
+    /// 用户主动点击「断开」：断开连接并清除自动重连记录，同时保持设备为 [在线]
     func disconnectPeer(_ deviceId: String) {
         if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
             UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
@@ -800,9 +957,10 @@ final class TransferManager: ObservableObject {
             closeSessionTransport(s)
 
             discoveryLock.lock()
-            if discoveryMap[deviceId] != nil {
-                discoveryMap[deviceId]?.lastSeen = Date()
-            }
+            discoveryMap[deviceId] = DiscoveryEntry(
+                device: DiscoveredDevice(deviceId: deviceId, name: s.info.name, ip: s.info.ip, port: s.info.port),
+                lastSeen: Date()
+            )
             discoveryLock.unlock()
 
             triggerHaptic()
@@ -1068,7 +1226,7 @@ final class TransferManager: ObservableObject {
         if isOutbound {
             let isReconnect = !isFreshPair && savedPeers.contains(where: { $0.ip == remoteIp })
             let idB = Data(identity.deviceId.utf8)
-            let nmB = Data(identity.deviceName.utf8)
+            let nmB = Data(deviceName.utf8)
             let cdB = Data(expectedCode.utf8)
             let ownB = Data(identity.pairCode.utf8)
             var req = Data([0x01, UInt8(idB.count)])
@@ -1148,7 +1306,7 @@ final class TransferManager: ObservableObject {
 
             func sendAck(_ st: UInt8) {
                 let idB = Data(identity.deviceId.utf8)
-                let nmB = Data(identity.deviceName.utf8)
+                let nmB = Data(deviceName.utf8)
                 let ownB = Data(identity.pairCode.utf8)
                 var ack = Data([0x02, st, UInt8(idB.count)])
                 ack.append(idB)
@@ -1219,6 +1377,13 @@ final class TransferManager: ObservableObject {
         }
         sessions[session.info.deviceId] = session
         sessionsLock.unlock()
+
+        discoveryLock.lock()
+        discoveryMap[session.info.deviceId] = DiscoveryEntry(
+            device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: remoteIp, port: session.info.port),
+            lastSeen: Date()
+        )
+        discoveryLock.unlock()
 
         upsertSavedPeerTop(session.info)
         DispatchQueue.main.async {
@@ -1436,10 +1601,11 @@ final class TransferManager: ObservableObject {
         sessionsLock.unlock()
 
         discoveryLock.lock()
-        if peerGracefulDisconnect {
-            if discoveryMap[session.info.deviceId] != nil {
-                discoveryMap[session.info.deviceId]?.lastSeen = Date()
-            }
+        if peerGracefulDisconnect && !peerUnpaired {
+            discoveryMap[session.info.deviceId] = DiscoveryEntry(
+                device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: session.info.ip, port: session.info.port),
+                lastSeen: Date()
+            )
         } else {
             discoveryMap.removeValue(forKey: session.info.deviceId)
         }
@@ -1724,7 +1890,8 @@ final class TransferManager: ObservableObject {
         let ips = getLocalIPAddresses()
         let joined = ips.isEmpty ? "未连接 Wi-Fi" : ips.joined(separator: " / ")
         let primaryIp = ips.first ?? "127.0.0.1"
-        let key = "\(primaryIp):\(Constants.DEFAULT_PORT):\(identity.deviceName)"
+        let currentName = deviceName
+        let key = "\(primaryIp):\(Constants.DEFAULT_PORT):\(currentName)"
    
         DispatchQueue.main.async {
             if self.localIpDisplay != joined {
@@ -1732,13 +1899,13 @@ final class TransferManager: ObservableObject {
             }
             if self.cachedQrKey != key || self.cachedQrImage == nil {
                 self.cachedQrKey = key
-                self.cachedQrImage = self.generateEncryptedQrImage(ip: primaryIp)
+                self.cachedQrImage = self.generateEncryptedQrImage(ip: primaryIp, name: currentName)
             }
         }
     }
 
-    private func generateEncryptedQrImage(ip: String) -> UIImage? {
-        var shortName = identity.deviceName
+    private func generateEncryptedQrImage(ip: String, name: String) -> UIImage? {
+        var shortName = name
         while shortName.utf8.count > 16 {
             shortName.removeLast()
         }
@@ -1965,7 +2132,7 @@ final class TransferManager: ObservableObject {
                 if nwAttempt.conn != nil || bsdFd >= 0 {
                     let tmp = Session(fd: bsdFd, info: target, nwConn: nwAttempt.conn)
                     let idB = Data(self.identity.deviceId.utf8)
-                    let nmB = Data(self.identity.deviceName.utf8)
+                    let nmB = Data(self.deviceName.utf8)
                     let cdB = Data(target.pairCode.utf8)
                     let ownB = Data(self.identity.pairCode.utf8)
                     var req = Data([0x01, UInt8(idB.count)])

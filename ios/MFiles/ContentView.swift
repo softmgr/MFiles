@@ -83,7 +83,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 10) {
-                // 顶部信息卡片
+                // 顶部信息卡片：左侧二维码 + 中间无边框设备名称输入框/IP/配对码 + 右侧扫码图标与屏幕常亮开关
                 HStack(alignment: .top, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
@@ -97,10 +97,25 @@ struct ContentView: View {
                             }
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("本机 IP：\n\(mgr.localIpDisplay)")
+                    VStack(alignment: .leading, spacing: 4) {
+                        SeamlessDeviceNameField(
+                            placeholder: "设备名称",
+                            text: Binding(
+                                get: { mgr.deviceName },
+                                set: { mgr.previewDeviceName($0) }
+                            ),
+                            onCommit: {
+                                mgr.commitDeviceName()
+                            }
+                        )
+                        .frame(height: 22)
+                        .clipped()
+
+                        Text(mgr.localIpDisplay)
                             .font(.caption)
-                            .lineLimit(3)
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+
                         Text("配对码：\(mgr.identity.pairCode)")
                             .font(.headline)
                             .lineLimit(1)
@@ -493,6 +508,71 @@ struct ContentView: View {
         pendingClip = clip
         selectedTargetIds = Set(active.map { $0.deviceId })
         showTargetSheet = true
+    }
+}
+
+struct SeamlessDeviceNameField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    var onCommit: () -> Void
+
+    func makeUIView(context: Context) -> UITextField {
+        let tf = UITextField()
+        tf.borderStyle = .none
+        tf.backgroundColor = .clear
+        tf.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+        tf.textColor = .label
+        tf.placeholder = placeholder
+        tf.returnKeyType = .done
+        tf.autocorrectionType = .no
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        tf.delegate = context.coordinator
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        return tf
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+    }
+
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextField, context: Context) -> CGSize? {
+        return CGSize(width: proposal.width ?? 140, height: proposal.height ?? 22)
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onCommit: onCommit)
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        @Binding var text: String
+        var onCommit: () -> Void
+
+        init(text: Binding<String>, onCommit: @escaping () -> Void) {
+            _text = text
+            self.onCommit = onCommit
+        }
+
+        @objc func textChanged(_ sender: UITextField) {
+            let raw = sender.text ?? ""
+            let cleaned = TransferManager.sanitizeDeviceName(raw)
+            if sender.text != cleaned {
+                sender.text = cleaned
+            }
+            text = cleaned
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            onCommit()
+        }
     }
 }
 
