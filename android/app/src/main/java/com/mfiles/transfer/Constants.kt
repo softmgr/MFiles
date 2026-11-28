@@ -10,7 +10,7 @@ object Constants {
     const val FRAME_MAGIC: Int        = 0x4D46
     const val MAX_FRAME_SIZE: Int     = 64 * 1024 * 1024
     const val FILE_CHUNK_SIZE: Int    = 1024 * 1024
-    const val HEARTBEAT_MS: Long      = 3000L
-    const val RECV_TIMEOUT_MS: Long   = 18000L
+    const val HEARTBEAT_MS: Long      = 15_000L
+    const val RECV_TIMEOUT_MS: Long   = 45_000L
     const val MAX_SAVED_PEERS = 100
 }

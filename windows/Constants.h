@@ -13,7 +13,7 @@ namespace MFilesConst {
     constexpr uint16_t FRAME_MAGIC        = 0x4D46; // "MF"
     constexpr uint32_t MAX_FRAME_SIZE     = 64 * 1024 * 1024; // 单帧上限 64MB
     constexpr size_t   FILE_CHUNK_SIZE    = 1024 * 1024;     // 文件分片大小 1MB
-    constexpr int      HEARTBEAT_SEC      = 3;      // NAT 映射保活心跳间隔（秒）
-    constexpr int      RECV_TIMEOUT_SEC   = 18;     // 心跳超时断线判定（秒）
+    constexpr int      HEARTBEAT_SEC      = 15;     // NAT 映射保活心跳间隔（秒）
+    constexpr int      RECV_TIMEOUT_SEC   = 45;     // 心跳超时断线判定（秒）
     constexpr size_t   MAX_SAVED_PEERS    = 100;    // 已配对设备上限常量
 }

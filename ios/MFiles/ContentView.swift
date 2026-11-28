@@ -18,9 +18,6 @@ struct ContentView: View {
     @State private var selectedTargetIds: Set<String> = []
     @State private var peerToDelete: PeerInfo?
 
-    private enum InputField { case ip, code }
-    @FocusState private var focusedField: InputField?
-
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
     }
@@ -30,7 +27,6 @@ struct ContentView: View {
     }
 
     private func dismissKeyboard() {
-        focusedField = nil
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
@@ -78,9 +74,8 @@ struct ContentView: View {
                             Image("btn_scan")
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 28, height: 28)
-                                .padding(.horizontal, 4)
-                                .padding(.bottom, 4)
+                                .frame(width: 42, height: 42)
+                                .padding(2)
                         }
 
                         Spacer()
@@ -90,7 +85,7 @@ struct ContentView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Toggle("保持屏幕常亮", isOn: $mgr.keepScreenOn)
-                                .toggleStyle(.switch)
+                                .toggleStyle(SwitchToggleStyle())
                                 .labelsHidden()
                                 .scaleEffect(0.82)
                         }
@@ -104,16 +99,14 @@ struct ContentView: View {
                 // 连接输入栏
                 HStack(spacing: 8) {
                     TextField("目标 IP 地址", text: $ipInput)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
                         .keyboardType(.decimalPad)
-                        .focused($focusedField, equals: .ip)
                         .disabled(isInputsLocked)
                         .frame(maxWidth: .infinity)
 
                     TextField("6位配对码", text: $codeInput)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
                         .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .code)
                         .disabled(isInputsLocked)
                         .frame(width: 104)
 
@@ -126,8 +119,12 @@ struct ContentView: View {
                             isFreshPair: true
                         )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                     .frame(width: 72)
+                    .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
                     .disabled(isInputsLocked)
                 }
 
@@ -139,9 +136,11 @@ struct ContentView: View {
                     } label: {
                         Text("传送文件")
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 9)
+                            .background(Color.accentColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
                     }
-                    .buttonStyle(.borderedProminent)
 
                     Button {
                         dismissKeyboard()
@@ -154,22 +153,15 @@ struct ContentView: View {
                     } label: {
                         Text("传送剪贴板")
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 9)
+                            .background(Color(.secondarySystemBackground))
+                            .foregroundColor(.accentColor)
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
+                            )
                     }
-                    .buttonStyle(.bordered)
-                }
-
-                // 进度条（支持中止）
-                if mgr.isTransferring {
-                    VStack(spacing: 4) {
-                        Text(mgr.progressLabel).font(.caption).lineLimit(1)
-                        ProgressView(value: mgr.progressValue)
-                        Button("中止传送", role: .destructive) { mgr.abortTransfer() }
-                            .buttonStyle(.bordered)
-                    }
-                    .padding(8)
-                    .background(Color(.secondarySystemBackground))
-                    .cornerRadius(8)
                 }
 
                 // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
@@ -209,7 +201,7 @@ struct ContentView: View {
                                             .background(Color(.secondarySystemBackground))
                                             .cornerRadius(8)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(PlainButtonStyle())
                                     }
                                 }
                             }
@@ -253,13 +245,19 @@ struct ContentView: View {
                                                     mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
                                                 }
                                             }
-                                            .buttonStyle(.bordered)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(.tertiarySystemFill))
+                                            .foregroundColor(.accentColor)
+                                            .cornerRadius(6)
 
-                                            Button("删除", role: .destructive) {
+                                            Button("删除") {
                                                 dismissKeyboard()
                                                 peerToDelete = p
                                             }
-                                            .buttonStyle(.borderless)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 5)
+                                            .foregroundColor(.red)
                                         }
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 8)
@@ -270,7 +268,7 @@ struct ContentView: View {
                             }
                         }
 
-                        // 3. 常驻日志框（左右留出空白边距，方便手指上下滑动整个区域）
+                        // 3. 常驻日志框（与上方卡片等宽）
                         VStack(alignment: .leading, spacing: 6) {
                             Text("运行与接收日志（最新在首行）：")
                                 .font(.caption)
@@ -292,16 +290,51 @@ struct ContentView: View {
                             .padding(10)
                             .background(Color(.systemGray6))
                             .cornerRadius(8)
-                            .padding(.horizontal, 14) // 左右收窄留出手指滑动空白区
                         }
                     }
-                    .padding(.bottom, 12)
+                    .padding(.bottom, mgr.isTransferring ? 92 : 12)
                 }
             }
             .padding(12)
             .contentShape(Rectangle())
             .onTapGesture {
                 dismissKeyboard()
+            }
+
+            // 浮动文件传输进度条（悬浮于主窗口底部上方，不引起下方控件下移）
+            if mgr.isTransferring {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(mgr.progressLabel)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("中止传送") {
+                                mgr.abortTransfer()
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.14))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                        }
+                        ProgressView(value: mgr.progressValue)
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                    )
+                    .shadow(color: Color.black.opacity(0.22), radius: 8, x: 0, y: 3)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             // 点击二维码后的全屏大图预览层（点击任意位置关闭）
@@ -399,21 +432,15 @@ struct ContentView: View {
                 }
             }
         }
-        .alert("确认删除配对", isPresented: Binding(
-            get: { peerToDelete != nil },
-            set: { if !$0 { peerToDelete = nil } }
-        )) {
-            Button("取消", role: .cancel) {
-                peerToDelete = nil
-            }
-            Button("删除", role: .destructive) {
-                if let target = peerToDelete {
+        .alert(item: $peerToDelete) { target in
+            Alert(
+                title: Text("确认删除配对"),
+                message: Text("确定要删除已配对设备“\(target.name)”吗？删除后下次连接需要重新输入6位配对码。"),
+                primaryButton: .destructive(Text("删除")) {
                     mgr.forgetPeer(target.deviceId)
-                }
-                peerToDelete = nil
-            }
-        } message: {
-            Text("确定要删除已配对设备“\(peerToDelete?.name ?? "")”吗？删除后下次连接需要重新输入6位配对码。")
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
     }
 
@@ -455,7 +482,7 @@ struct MultiFilePicker: UIViewControllerRepresentable {
 }
 
 struct QrScannerSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var presentationMode
     @State private var showPhotoPicker = false
     @State private var torchOn = false
     @State private var statusHint = "将取景框对准 传送门 二维码（支持双指缩放 / 点击对焦）"
@@ -501,7 +528,7 @@ struct QrScannerSheet: View {
 
                 HStack(spacing: 0) {
                     Button {
-                        dismiss()
+                        presentationMode.wrappedValue.dismiss()
                     } label: {
                         Text("取消")
                             .font(.subheadline)

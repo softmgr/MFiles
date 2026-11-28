@@ -48,6 +48,8 @@ final class TransferManager: ObservableObject {
     private var bgSuspendWorkItem: DispatchWorkItem?
     private var heartbeatGen: Int = 0
     private let lifecycleLock = NSRecursiveLock()
+    private var lastDiscoveryBroadcastTime: Date = .distantPast
+    private var isScreenLocked = false
     private var wakeResetWorkItem: DispatchWorkItem?
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
@@ -139,6 +141,39 @@ final class TransferManager: ObservableObject {
         startTcpServer()
         startUdpDiscovery()
         startHeartbeatTimer()
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isScreenLocked = true
+            if !self.isTransferring {
+                self.performBackgroundSuspend()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isScreenLocked = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                if UIApplication.shared.applicationState == .active {
+                    self.onAppBecameActive()
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onAppEnteredBackground()
+        }
+
         DispatchQueue.global(qos: .background).async {
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             if let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
@@ -402,10 +437,17 @@ final class TransferManager: ObservableObject {
         let myGen = heartbeatGen
         DispatchQueue.global(qos: .utility).async { [self] in
             while self.running && self.heartbeatGen == myGen && !self.isInBackgroundSuspended {
-                Thread.sleep(forTimeInterval: 1.0)
+                Thread.sleep(forTimeInterval: 2.0)
                 if !self.running || self.heartbeatGen != myGen || self.isInBackgroundSuspended { break }
-  
-                if self.udpFd >= 0 {
+
+                let now = Date()
+                self.sessionsLock.lock()
+                let list = Array(self.sessions.values)
+                self.sessionsLock.unlock()
+
+                let discoveryInterval: TimeInterval = list.isEmpty ? 4.0 : 10.0
+                if self.udpFd >= 0 && now.timeIntervalSince(self.lastDiscoveryBroadcastTime) >= discoveryInterval {
+                    self.lastDiscoveryBroadcastTime = now
                     var pkt = Data("MFDP".utf8)
                     pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
                     pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
@@ -432,10 +474,9 @@ final class TransferManager: ObservableObject {
                 }
 
                 // 清理超时发现设备
-                let now = Date()
                 var expiredAny = false
                 self.discoveryLock.lock()
-                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 4.5 {
+                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 15.0 {
                     self.discoveryMap.removeValue(forKey: k)
                     expiredAny = true
                 }
@@ -444,9 +485,6 @@ final class TransferManager: ObservableObject {
                     self.refreshDeviceListsUI()
                 }
 
-                self.sessionsLock.lock()
-                let list = Array(self.sessions.values)
-                self.sessionsLock.unlock()
                 for s in list {
                     if now.timeIntervalSince(s.lastRecv) > Constants.RECV_TIMEOUT_SEC {
                         self.dropDeadSession(s.info.deviceId, reason: "心跳超时")
@@ -630,14 +668,15 @@ final class TransferManager: ObservableObject {
             self?.performBackgroundSuspend()
         }
 
-        // 若未在传输文件，仅给 3 秒宽限（兼容下拉控制中心/切出复制文本），随后立即释放端口并让系统安全冻结
+        // 若未在传输文件，仅给 3 秒宽限（兼容下拉控制中心/切出复制文本），随后立即释放端口并让系统安全冻结；锁屏时 0.5 秒立即安全挂起
         if !isTransferring {
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, !self.isTransferring else { return }
                 self.performBackgroundSuspend()
             }
             bgSuspendWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+            let delay: TimeInterval = isScreenLocked ? 0.5 : 3.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
         lifecycleLock.unlock()
     }

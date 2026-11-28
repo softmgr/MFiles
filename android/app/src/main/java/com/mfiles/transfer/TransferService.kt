@@ -66,6 +66,28 @@ class TransferService : Service() {
     private val connectingEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val lastUnpairPushMs = ConcurrentHashMap<String, Long>()
 
+    @Volatile private var isScreenOff = false
+    @Volatile private var lastBroadcastSentMs = 0L
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOff = true
+                    try {
+                        if (multicastLock?.isHeld == true) multicastLock?.release()
+                    } catch (_: Exception) {}
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenOff = false
+                    acquireMulticastLock()
+                    lastBroadcastSentMs = 0L
+                    ioPool.execute { reconnectLastPeerIfNeeded() }
+                }
+            }
+        }
+    }
+
     var onPeersUpdated: (() -> Unit)? = null
     var onPeerConnected: (() -> Unit)? = null
     var onDiscoveryUpdated: (() -> Unit)? = null
@@ -100,12 +122,17 @@ class TransferService : Service() {
         startForegroundNotification()
         startEngine()
         ioPool.execute { cleanupResidualTempFiles() }
+        registerReceiver(screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        })
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
         running.set(false)
+        try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
         try { serverSocket?.close() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
         try {
@@ -346,32 +373,41 @@ class TransferService : Service() {
             } catch (_: Exception) {}
         }
 
-        // UDP 广播与 NAT 3秒心跳循环
+        // UDP 广播与低功耗 NAT 心跳循环
         ioPool.execute {
             while (running.get()) {
-                try {
-                    val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
-                    val nameBytes = identity.deviceName.toByteArray(Charsets.UTF_8)
-                    val out = ByteArrayOutputStream().apply {
-                        write("MFDP".toByteArray(Charsets.UTF_8))
-                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                        write(Constants.DEFAULT_PORT and 0xFF)
-                        write(idBytes.size); write(idBytes)
-                        write(nameBytes.size); write(nameBytes)
-                        write(0x00)
-                    }.toByteArray()
-                    for (bAddr in getAllBroadcastAddresses()) {
-                        try {
-                            udpSocket?.send(DatagramPacket(out, out.size, bAddr, Constants.DISCOVERY_UDP_PORT))
-                        } catch (_: Exception) {}
-                    }
-                } catch (_: Exception) {}
-
                 val now = System.currentTimeMillis()
+                val broadcastInterval = when {
+                    isScreenOff -> 15_000L
+                    sessions.isNotEmpty() -> 10_000L
+                    else -> 4_000L
+                }
+                if (now - lastBroadcastSentMs >= broadcastInterval) {
+                    lastBroadcastSentMs = now
+                    try {
+                        val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
+                        val nameBytes = identity.deviceName.toByteArray(Charsets.UTF_8)
+                        val out = ByteArrayOutputStream().apply {
+                            write("MFDP".toByteArray(Charsets.UTF_8))
+                            write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                            write(Constants.DEFAULT_PORT and 0xFF)
+                            write(idBytes.size); write(idBytes)
+                            write(nameBytes.size); write(nameBytes)
+                            write(0x00)
+                        }.toByteArray()
+                        for (bAddr in getAllBroadcastAddresses()) {
+                            try {
+                                udpSocket?.send(DatagramPacket(out, out.size, bAddr, Constants.DISCOVERY_UDP_PORT))
+                            } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                val expireMs = if (isScreenOff) 25_000L else 15_000L
                 var expiredAny = false
                 val it = discovered.entries.iterator()
                 while (it.hasNext()) {
-                    if (now - it.next().value.lastSeenMs >= 4_500L) {
+                    if (now - it.next().value.lastSeenMs >= expireMs) {
                         it.remove()
                         expiredAny = true
                     }
@@ -392,7 +428,13 @@ class TransferService : Service() {
                         sendEncryptedFrame(sess, byteArrayOf(0x08))
                     }
                 }
-                Thread.sleep(if (sessions.isEmpty()) 2500L else 1000L)
+                val sleepMs = when {
+                    isScreenOff && sessions.isEmpty() -> 15_000L
+                    isScreenOff -> 5_000L
+                    sessions.isEmpty() -> 4_000L
+                    else -> 2_000L
+                }
+                Thread.sleep(sleepMs)
             }
         }
     }
@@ -427,15 +469,18 @@ class TransferService : Service() {
         if (prefs.getString("last_active_id", "") == deviceId) {
             prefs.edit().remove("last_active_id").apply()
         }
-        sessions.remove(deviceId)?.let {
-            sendEncryptedFrame(it, byteArrayOf(0x09))
-            try { Thread.sleep(30) } catch (_: Exception) {}
-            closeSession(it)
+        val target = sessions.remove(deviceId)
+        if (target != null) {
             discovered[deviceId]?.let { oldDisc ->
                 discovered[deviceId] = oldDisc.copy(lastSeenMs = System.currentTimeMillis())
             }
             triggerHaptic()
-            log("已主动断开设备：${it.info.name}")
+            log("已主动断开设备：${target.info.name}")
+            ioPool.execute {
+                sendEncryptedFrame(target, byteArrayOf(0x09))
+                try { Thread.sleep(30) } catch (_: Exception) {}
+                closeSession(target)
+            }
         }
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
@@ -1078,7 +1123,7 @@ class TransferService : Service() {
         sessions.values.filter { it.alive }.forEach { pairedOrConnectedIds.add(it.info.deviceId) }
 
         return discovered.values
-            .filter { now - it.lastSeenMs < 4_500L && !pairedOrConnectedIds.contains(it.deviceId) }
+            .filter { now - it.lastSeenMs < 15_000L && !pairedOrConnectedIds.contains(it.deviceId) }
             .sortedBy { it.deviceId }
     }
 
@@ -1104,7 +1149,7 @@ class TransferService : Service() {
             val o = arr.getJSONObject(i)
             val id = o.getString("id")
             val activeSess = sessions[id]?.takeIf { it.alive }
-            val lanDisc = discovered[id]?.takeIf { now - it.lastSeenMs < 4_500L }
+            val lanDisc = discovered[id]?.takeIf { now - it.lastSeenMs < 15_000L }
             val isConn = activeSess != null
             val isOnline = isConn || (lanDisc != null)
             val ip = activeSess?.info?.ip ?: lanDisc?.ip ?: o.getString("ip")

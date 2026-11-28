@@ -11,7 +11,7 @@ enum Constants {
     static let FRAME_MAGIC: UInt16        = 0x4D46
     static let MAX_FRAME_SIZE: UInt32     = 64 * 1024 * 1024
     static let FILE_CHUNK_SIZE: Int       = 1024 * 1024
-    static let HEARTBEAT_SEC: TimeInterval = 3.0
-    static let RECV_TIMEOUT_SEC: TimeInterval = 18.0
+    static let HEARTBEAT_SEC: TimeInterval = 15.0
+    static let RECV_TIMEOUT_SEC: TimeInterval = 45.0
     static let MAX_SAVED_PEERS = 100
 }

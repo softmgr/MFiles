@@ -3,7 +3,7 @@ name: MFiles
 options:
   bundleIdPrefix: com.mfiles
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "14.0"
 targets:
   MFiles:
     type: application

@@ -180,9 +180,15 @@ class MainActivity : ComponentActivity() {
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
         val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
 
+        val screenRoot = FrameLayout(this)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
         // 顶部信息卡片：左侧二维码 + 中间本机 IP/配对码 + 右侧扫码图标与 iOS 风格“常亮”滑块开关
@@ -223,8 +229,8 @@ class MainActivity : ComponentActivity() {
             setImageResource(R.drawable.btn_scan)
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(4), 0, dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+            setPadding(dp(2), 0, dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
                 gravity = Gravity.END
             }
             contentDescription = "扫描二维码"
@@ -359,21 +365,6 @@ class MainActivity : ComponentActivity() {
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
         root.addView(actionRow)
 
-        // 进度条区域（支持中止）
-        progressLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(2), 0, dp(8))
-        }
-        tvProgress = TextView(this)
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        val btnAbort = Button(this).apply {
-            text = "中止传送"
-            setOnClickListener { service?.abortTransfer() }
-        }
-        progressLayout.addView(tvProgress); progressLayout.addView(progressBar); progressLayout.addView(btnAbort)
-        root.addView(progressLayout)
-
         // 中下部整体上下滚动区域：同层局域网设备 + 已配对/在线设备 + 运行日志框
         mainScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -407,7 +398,7 @@ class MainActivity : ComponentActivity() {
         }
         scrollContent.addView(peersContainer)
 
-        // 底部常驻日志框（最新日志显示在第 1 行）
+        // 底部常驻日志框（与上方控件等宽，最新日志显示在第 1 行）
         scrollContent.addView(TextView(this).apply {
             text = "运行与接收日志（最新在首行）："
             textSize = 13f
@@ -422,17 +413,72 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                // 左右留出空白边距方便手指上下滑动整个区域
-                leftMargin = dp(12)
-                rightMargin = dp(12)
-            }
+            )
         }
         scrollContent.addView(tvLogs)
         mainScroll.addView(scrollContent)
         root.addView(mainScroll)
+        screenRoot.addView(root)
 
-        setContentView(root)
+        // 浮动进度条状态卡片（悬浮于主界面底部，不挤压下方列表）
+        progressLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(cardBgColor)
+                setStroke(dp(1), if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            }
+            elevation = dp(8).toFloat()
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+                bottomMargin = dp(12)
+            }
+        }
+        val progHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tvProgress = TextView(this).apply {
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        }
+        val btnAbort = Button(this).apply {
+            text = "中止传送"
+            textSize = 12f
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { service?.abortTransfer() }
+        }
+        progHeader.addView(tvProgress)
+        progHeader.addView(btnAbort)
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        progressLayout.addView(progHeader)
+        progressLayout.addView(progressBar)
+        screenRoot.addView(progressLayout)
+
+        setContentView(screenRoot)
     }
 
     private fun bindCallbacks() {
@@ -448,6 +494,7 @@ class MainActivity : ComponentActivity() {
         svc.onProgressUpdated = { state ->
             runOnUiThread {
                 progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
+                mainScroll.setPadding(0, 0, 0, if (state.active) dp(84) else 0)
                 tvProgress.text = "${state.label} (${state.percent}%)"
                 progressBar.progress = state.percent
             }

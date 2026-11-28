@@ -881,7 +881,7 @@ std::wstring NetworkEngine::BuildUniqueSavePath(const std::wstring& rawUtf16Name
 
 void NetworkEngine::HeartbeatLoop() {
     while (running_) {
-        Sleep(1000);
+        Sleep(2000);
         uint64_t now = GetTickCount64();
         std::vector<std::shared_ptr<PeerSession>> snapshot;
         {
@@ -916,7 +916,7 @@ void NetworkEngine::HeartbeatLoop() {
         {
             MutexGuard dlk(discoveryMutex_);
             for (auto it = discovered_.begin(); it != discovered_.end(); ) {
-                if (now - it->second.lastSeenTick >= 4500) {
+                if (now - it->second.lastSeenTick >= 15000) {
                     it = discovered_.erase(it);
                     expiredAny = true;
                 } else {
@@ -987,7 +987,12 @@ void NetworkEngine::DiscoverySendLoop() {
                     reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
             }
         }
-        Sleep(1500);
+        bool hasActiveSession = false;
+        {
+            MutexGuard lk(sessionsMutex_);
+            hasActiveSession = !sessions_.empty();
+        }
+        Sleep(hasActiveSession ? 10000 : 4000);
     }
 }
 
@@ -1147,7 +1152,7 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
         } else {
             item.info.connected = false;
             auto dit = discovered_.find(p.deviceId);
-            if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 4500)) {
+            if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 15000)) {
                 item.onlineInLan = true;
                 item.info.ip = dit->second.ip;
                 item.info.port = dit->second.port;
@@ -1187,7 +1192,7 @@ std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
 
     MutexGuard dlk(discoveryMutex_);
     for (const auto& kv : discovered_) {
-        if (now - kv.second.lastSeenTick < 4500) {
+        if (now - kv.second.lastSeenTick < 15000) {
             // 已配对或已连接设备只显示在下方“已配对 / 在线设备”列表中，不再重复显示于此
             if (pairedOrConnectedIds.count(TrimStr(kv.first))) continue;
             out.push_back(kv.second);
