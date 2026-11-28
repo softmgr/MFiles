@@ -9,6 +9,7 @@ struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
     @State private var ipInput = ""
     @State private var codeInput = ""
+    @State private var focusCodeField = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showScanner = false
@@ -27,6 +28,7 @@ struct ContentView: View {
     }
 
     private func dismissKeyboard() {
+        focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
@@ -42,7 +44,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 10) {
-                // 顶部信息卡片：左侧放大版二维码（点击全屏放大）+ 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
+                // 顶部信息卡片：左侧二维码 + 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
                 HStack(alignment: .top, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
@@ -60,7 +62,7 @@ struct ContentView: View {
                         Text("本机 IP：\n\(mgr.localIpDisplay)")
                             .font(.caption)
                             .lineLimit(3)
-                        Text("配对码：【 \(mgr.identity.pairCode) 】")
+                        Text("配对码：\(mgr.identity.pairCode)")
                             .font(.headline)
                             .lineLimit(1)
                     }
@@ -76,6 +78,24 @@ struct ContentView: View {
                                 .scaledToFit()
                                 .frame(width: 42, height: 42)
                                 .padding(2)
+                        }
+                        .fullScreenCover(isPresented: $showScanner) {
+                            QrScannerSheet(
+                                onScanned: { rawCode in
+                                    showScanner = false
+                                    if let info = mgr.decodeEncryptedQrPayload(rawCode) {
+                                        ipInput = info.ip
+                                        codeInput = info.pairCode
+                                        mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
+                                        mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
+                                    } else {
+                                        mgr.log("无法识别该二维码：非本程序加密二维码")
+                                    }
+                                },
+                                onClose: {
+                                    showScanner = false
+                                }
+                            )
                         }
 
                         Spacer()
@@ -104,11 +124,13 @@ struct ContentView: View {
                         .disabled(isInputsLocked)
                         .frame(maxWidth: .infinity)
 
-                    TextField("6位配对码", text: $codeInput)
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                        .keyboardType(.numberPad)
-                        .disabled(isInputsLocked)
-                        .frame(width: 104)
+                    FocusableNumberField(
+                        placeholder: "6位配对码",
+                        text: $codeInput,
+                        isFocused: $focusCodeField,
+                        isEnabled: !isInputsLocked
+                    )
+                    .frame(width: 104, height: 34)
 
                     Button("连接") {
                         dismissKeyboard()
@@ -140,6 +162,11 @@ struct ContentView: View {
                             .background(Color.accentColor)
                             .foregroundColor(.white)
                             .cornerRadius(8)
+                    }
+                    .sheet(isPresented: $showFilePicker) {
+                        MultiFilePicker { urls in
+                            dispatchSend(urls: urls, clip: nil)
+                        }
                     }
 
                     Button {
@@ -185,9 +212,9 @@ struct ContentView: View {
                                 } else {
                                     ForEach(mgr.discoveredDevices) { d in
                                         Button {
-                                            dismissKeyboard()
                                             guard !isInputsLocked else { return }
                                             ipInput = d.ip
+                                            focusCodeField = true
                                         } label: {
                                             HStack {
                                                 Text("\(d.name) (\(d.ip))")
@@ -292,7 +319,7 @@ struct ContentView: View {
                             .cornerRadius(8)
                         }
                     }
-                    .padding(.bottom, mgr.isTransferring ? 92 : 12)
+                    .padding(.bottom, mgr.isTransferring ? 124 : 12)
                 }
             }
             .padding(12)
@@ -301,27 +328,31 @@ struct ContentView: View {
                 dismissKeyboard()
             }
 
-            // 浮动文件传输进度条（悬浮于主窗口底部上方，不引起下方控件下移）
+            // 浮动文件传输进度条（悬浮于主窗口底部，文件名全宽 + 进度条 + 居中大号中止按钮）
             if mgr.isTransferring {
                 VStack {
                     Spacer()
-                    VStack(spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(mgr.progressLabel)
-                                .font(.caption)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button("中止传送") {
-                                mgr.abortTransfer()
-                            }
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.14))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
-                        }
+                    VStack(spacing: 8) {
+                        Text(mgr.progressLabel)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
                         ProgressView(value: mgr.progressValue)
+                            .frame(maxWidth: .infinity)
+
+                        Button {
+                            mgr.abortTransfer()
+                        } label: {
+                            Text("中止传送")
+                                .font(.subheadline.weight(.medium))
+                                .frame(width: 170, height: 38)
+                                .background(Color.red.opacity(0.14))
+                                .foregroundColor(.red)
+                                .cornerRadius(8)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .padding(12)
                     .background(Color(.secondarySystemBackground))
@@ -351,7 +382,7 @@ struct ContentView: View {
                             .padding(14)
                             .background(Color.white)
                             .cornerRadius(14)
-                        Text("本机固定配对码：【 \(mgr.identity.pairCode) 】\n点击任意位置关闭")
+                        Text("本机固定配对码：\(mgr.identity.pairCode)\n点击任意位置关闭")
                             .font(.subheadline)
                             .multilineTextAlignment(.center)
                             .foregroundColor(.white)
@@ -377,24 +408,6 @@ struct ContentView: View {
         .onChange(of: mgr.peerConnectedTick) { _ in
             if showZoomedQr {
                 showZoomedQr = false
-            }
-        }
-        .sheet(isPresented: $showFilePicker) {
-            MultiFilePicker { urls in
-                dispatchSend(urls: urls, clip: nil)
-            }
-        }
-        .fullScreenCover(isPresented: $showScanner) {
-            QrScannerSheet { rawCode in
-                showScanner = false
-                if let info = mgr.decodeEncryptedQrPayload(rawCode) {
-                    ipInput = info.ip
-                    codeInput = info.pairCode
-                    mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
-                    mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
-                } else {
-                    mgr.log("无法识别该二维码：非本程序加密二维码")
-                }
             }
         }
         .sheet(isPresented: $showTargetSheet) {
@@ -462,6 +475,53 @@ struct ContentView: View {
     }
 }
 
+struct FocusableNumberField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var isEnabled: Bool
+
+    func makeUIView(context: Context) -> UITextField {
+        let tf = UITextField()
+        tf.borderStyle = .roundedRect
+        tf.keyboardType = .numberPad
+        tf.placeholder = placeholder
+        tf.font = UIFont.preferredFont(forTextStyle: .body)
+        tf.delegate = context.coordinator
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        return tf
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.isEnabled = isEnabled
+        if isFocused && isEnabled {
+            DispatchQueue.main.async {
+                if !uiView.isFirstResponder {
+                    uiView.becomeFirstResponder()
+                }
+                let end = uiView.endOfDocument
+                uiView.selectedTextRange = uiView.textRange(from: end, to: end)
+                self.isFocused = false
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        @Binding var text: String
+        init(text: Binding<String>) { _text = text }
+        @objc func textChanged(_ sender: UITextField) {
+            text = sender.text ?? ""
+        }
+    }
+}
+
 struct MultiFilePicker: UIViewControllerRepresentable {
     var onPicked: ([URL]) -> Void
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
@@ -487,6 +547,7 @@ struct QrScannerSheet: View {
     @State private var torchOn = false
     @State private var statusHint = "将取景框对准 传送门 二维码（支持双指缩放 / 点击对焦）"
     var onScanned: (String) -> Void
+    var onClose: () -> Void
 
     var body: some View {
         ZStack {
@@ -529,6 +590,7 @@ struct QrScannerSheet: View {
                 HStack(spacing: 0) {
                     Button {
                         presentationMode.wrappedValue.dismiss()
+                        onClose()
                     } label: {
                         Text("取消")
                             .font(.subheadline)
@@ -566,6 +628,15 @@ struct QrScannerSheet: View {
                             .background(Color.black.opacity(0.65))
                             .cornerRadius(8)
                     }
+                    .sheet(isPresented: $showPhotoPicker) {
+                        PhotoQrPicker { image in
+                            if let text = detectQrInImage(image) {
+                                onScanned(text)
+                            } else {
+                                statusHint = "所选图片中未检测到有效二维码"
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 34)
@@ -576,15 +647,6 @@ struct QrScannerSheet: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = TransferManager.shared.keepScreenOn
-        }
-        .sheet(isPresented: $showPhotoPicker) {
-            PhotoQrPicker { image in
-                if let text = detectQrInImage(image) {
-                    onScanned(text)
-                } else {
-                    statusHint = "所选图片中未检测到有效二维码"
-                }
-            }
         }
     }
 
@@ -616,22 +678,12 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
         private var videoDevice: AVCaptureDevice?
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var didEmit = false
+        private var isConfigured = false
         private var baseZoom: CGFloat = 1.0
 
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .black
-            guard let device = AVCaptureDevice.default(for: .video),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  session.canAddInput(input) else { return }
-            videoDevice = device
-            session.addInput(input)
-
-            let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else { return }
-            session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            output.metadataObjectTypes = [.qr]
 
             let layer = AVCaptureVideoPreviewLayer(session: session)
             layer.videoGravity = .resizeAspectFill
@@ -644,11 +696,57 @@ struct CameraQrPreviewView: UIViewControllerRepresentable {
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
             view.addGestureRecognizer(tap)
+
+            checkCameraAndSetup()
+        }
+
+        private func checkCameraAndSetup() {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            if status == .authorized {
+                setupAndStartSession()
+            } else if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                    if granted {
+                        DispatchQueue.main.async {
+                            self?.setupAndStartSession()
+                        }
+                    }
+                }
+            }
+        }
+
+        private func setupAndStartSession() {
+            guard !isConfigured else {
+                if !didEmit && !session.isRunning {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.session.startRunning()
+                    }
+                }
+                return
+            }
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else { return }
+            videoDevice = device
+            session.addInput(input)
+
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else { return }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            output.metadataObjectTypes = [.qr]
+            isConfigured = true
+
+            if !didEmit && !session.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.session.startRunning()
+                }
+            }
         }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            if !didEmit && !session.isRunning {
+            if isConfigured && !didEmit && !session.isRunning {
                 DispatchQueue.global(qos: .userInitiated).async {
                     self.session.startRunning()
                 }

@@ -420,7 +420,7 @@ class MainActivity : ComponentActivity() {
         root.addView(mainScroll)
         screenRoot.addView(root)
 
-        // 浮动进度条状态卡片（悬浮于主界面底部，不挤压下方列表）
+        // 浮动进度条状态卡片（文件名全宽 + 进度条 + 底部居中大号中止按钮）
         progressLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -442,29 +442,15 @@ class MainActivity : ComponentActivity() {
                 bottomMargin = dp(12)
             }
         }
-        val progHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         tvProgress = TextView(this).apply {
             textSize = 12.5f
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(8)
-            }
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
-        val btnAbort = Button(this).apply {
-            text = "中止传送"
-            textSize = 12f
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { service?.abortTransfer() }
-        }
-        progHeader.addView(tvProgress)
-        progHeader.addView(btnAbort)
-
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             layoutParams = LinearLayout.LayoutParams(
@@ -474,8 +460,21 @@ class MainActivity : ComponentActivity() {
                 topMargin = dp(6)
             }
         }
-        progressLayout.addView(progHeader)
+        val btnAbort = Button(this).apply {
+            text = "中止传送"
+            textSize = 13.5f
+            layoutParams = LinearLayout.LayoutParams(
+                dp(168),
+                dp(44)
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(8)
+            }
+            setOnClickListener { service?.abortTransfer() }
+        }
+        progressLayout.addView(tvProgress)
         progressLayout.addView(progressBar)
+        progressLayout.addView(btnAbort)
         screenRoot.addView(progressLayout)
 
         setContentView(screenRoot)
@@ -494,7 +493,7 @@ class MainActivity : ComponentActivity() {
         svc.onProgressUpdated = { state ->
             runOnUiThread {
                 progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
-                mainScroll.setPadding(0, 0, 0, if (state.active) dp(84) else 0)
+                mainScroll.setPadding(0, 0, 0, if (state.active) dp(116) else 0)
                 tvProgress.text = "${state.label} (${state.percent}%)"
                 progressBar.progress = state.percent
             }
@@ -525,7 +524,7 @@ class MainActivity : ComponentActivity() {
         if (joined != lastDisplayedIpJoined) {
             lastDisplayedIpJoined = joined
             val prefix = "本机 IP：\n$joined\n"
-            val codeLine = "配对码：【 ${svc.identity.pairCode} 】"
+            val codeLine = "配对码：${svc.identity.pairCode}"
             val ssb = SpannableStringBuilder(prefix + codeLine)
             ssb.setSpan(StyleSpan(Typeface.BOLD), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             ssb.setSpan(RelativeSizeSpan(1.22f), prefix.length, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -565,7 +564,7 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(bigDim, bigDim)
         }
         val tip = TextView(this).apply {
-            text = "本机固定配对码：【 ${service?.identity?.pairCode.orEmpty()} 】\n点击任意位置关闭"
+            text = "本机固定配对码：${service?.identity?.pairCode.orEmpty()}\n点击任意位置关闭"
             textSize = 15f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -693,6 +692,10 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener {
                     if (locked) return@setOnClickListener
                     etIp.setText(d.ip)
+                    etCode.requestFocus()
+                    etCode.setSelection(etCode.text?.length ?: 0)
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(etCode, InputMethodManager.SHOW_IMPLICIT)
                 }
             }
             discoveredContainer.addView(btn)

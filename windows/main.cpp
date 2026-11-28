@@ -169,7 +169,7 @@ namespace {
         return L"当前没有已连接的设备。\n\n可在手机端输入以下信息或打开“连接与设备管理”扫码连接：\n"
                L"本机 IP：" + Utf8ToWide(ipJoined) + L"\n"
                L"监听端口：" + std::to_wstring(port) + L"\n"
-               L"本机固定配对码：【 " + Utf8ToWide(code) + L" 】";
+               L"本机固定配对码：" + Utf8ToWide(code);
     }
 
     std::string NormalizeClipText(const std::string& s) {
@@ -593,7 +593,7 @@ namespace {
         auto id = NetworkEngine::Instance().GetIdentity();
         SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_IP), (L"本机 IP：" + Utf8ToWide(ipJoined)).c_str());
         std::wstring codeLine = L"监听端口：" + std::to_wstring(AppConfig::Instance().GetListenPort()) +
-            L"    本机固定配对码：【 " + Utf8ToWide(id.pairCode) + L" 】";
+            L"    本机固定配对码：" + Utf8ToWide(id.pairCode);
         SetWindowTextW(GetDlgItem(hwnd, IDC_INFO_CODE), codeLine.c_str());
 
         if (!g_qrZoomed && (ipChanged || !g_hCachedQrBmp)) {

@@ -28,6 +28,16 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>传送门 跨路由局域网文件与剪贴板互通，用于发现周边设备并安全传输文件与剪贴板内容。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mfiles._tcp</string>
+        <string>_mfiles._udp</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSCameraUsageDescription</key>
     <string>用于扫描 传送门 设备二维码进行快速配对连接</string>
     <key>NSPhotoLibraryUsageDescription</key>
@@ -37,6 +47,13 @@
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
 </dict>
 </plist>

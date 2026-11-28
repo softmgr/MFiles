@@ -375,7 +375,7 @@ final class TransferManager: ObservableObject {
                         self.lastUnpairPushTime[devId] = now
                         DispatchQueue.global(qos: .utility).async {
                             let targetPort = port > 0 ? port : Constants.DEFAULT_PORT
-                            let fd = self.connectWithTimeout(ip: ipStr, port: targetPort, timeoutSec: 2)
+                            let fd = self.connectWithTimeout(ip: ipStr, port: targetPort, timeoutSec: 2).fd
                             if fd >= 0 {
                                 let tmp = Session(fd: fd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""))
                                 let idB = Data(self.identity.deviceId.utf8)
@@ -496,10 +496,15 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    /// 带 3 秒超时的 TCP 连接，避免目标离线时卡死 75 秒
-    private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 3) -> Int32 {
+    /// 带 3 秒超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与 en0 接口绑定重试）
+    private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 3, bindWifiIfIndex: UInt32 = 0) -> (fd: Int32, err: Int32) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else { return -1 }
+        guard fd >= 0 else { return (-1, errno) }
+
+        if bindWifiIfIndex > 0 {
+            var ifIdx = bindWifiIfIndex
+            _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -507,7 +512,7 @@ final class TransferManager: ObservableObject {
         addr.sin_port = port.bigEndian
         guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
             Darwin.close(fd)
-            return -1
+            return (-1, EINVAL)
         }
 
         let flags = fcntl(fd, F_GETFL, 0)
@@ -518,37 +523,31 @@ final class TransferManager: ObservableObject {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
+        let connectErr = errno
 
         if res != 0 {
-            if errno != EINPROGRESS {
+            if connectErr != EINPROGRESS {
                 Darwin.close(fd)
-                return -1
+                return (-1, connectErr)
             }
-            var writeSet = fd_set()
-            let bitOffset = Int(fd)
-            if bitOffset >= 0 && bitOffset < 1024 {
-                withUnsafeMutablePointer(to: &writeSet.fds_bits) { ptr in
-                    let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: Int32.self)
-                    raw[bitOffset / 32] |= (1 << (bitOffset % 32))
-                }
-            }
-            var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
-            let sel = select(fd + 1, nil, &writeSet, nil, &tv)
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let sel = Darwin.poll(&pfd, 1, Int32(timeoutSec * 1000))
             if sel <= 0 {
+                let pollErr = (sel == 0) ? ETIMEDOUT : errno
                 Darwin.close(fd)
-                return -1
+                return (-1, pollErr)
             }
             var soError: Int32 = 0
             var len = socklen_t(MemoryLayout<Int32>.size)
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
             if soError != 0 {
                 Darwin.close(fd)
-                return -1
+                return (-1, soError)
             }
         }
 
         _ = fcntl(fd, F_SETFL, flags)
-        return fd
+        return (fd, 0)
     }
 
     func connectToPeer(ip: String, port: UInt16, pairCode: String, isAutoReconnect: Bool = false, isFreshPair: Bool = false) {
@@ -577,13 +576,23 @@ final class TransferManager: ObservableObject {
                 self.log("正在连接 \(cleanIp) ...")
             }
 
-            let fd = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
-            guard fd >= 0 else {
-                self.log(isAutoReconnect ? "自动重连失败（目标可能离线），可随时手动点击连接" : "无法连接 \(cleanIp)")
+            var attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
+            // iOS 14 首次触发本地网络权限或蜂窝路由干扰时，绑定 Wi-Fi (en0) 接口自动重试一次
+            if attempt.fd < 0 && (attempt.err == EHOSTUNREACH || attempt.err == ENETUNREACH || attempt.err == EPERM) {
+                usleep(200_000)
+                let en0Idx = if_nametoindex("en0")
+                attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: en0Idx)
+            }
+
+            guard attempt.fd >= 0 else {
+                let errReason = String(cString: strerror(attempt.err))
+                self.log(isAutoReconnect
+                    ? "自动重连失败（目标可能离线），可随时手动点击连接"
+                    : "无法连接 \(cleanIp)（\(errReason)）")
                 self.refreshDeviceListsUI()
                 return
             }
-            self.handleSocket(fd: fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
+            self.handleSocket(fd: attempt.fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
         }
     }
 
@@ -1705,7 +1714,7 @@ final class TransferManager: ObservableObject {
         } else if let target = savedCopy, !target.ip.isEmpty {
             DispatchQueue.global(qos: .userInitiated).async {
                 let port = target.port > 0 ? target.port : Constants.DEFAULT_PORT
-                let fd = self.connectWithTimeout(ip: target.ip, port: port, timeoutSec: 2)
+                let fd = self.connectWithTimeout(ip: target.ip, port: port, timeoutSec: 2).fd
                 if fd >= 0 {
                     let tmp = Session(fd: fd, info: target)
                     let idB = Data(self.identity.deviceId.utf8)
