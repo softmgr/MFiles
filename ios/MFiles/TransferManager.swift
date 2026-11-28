@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import UIKit
 import CoreImage
+import Network
 
 struct PeerInfo: Identifiable, Codable, Hashable {
     var id: String { deviceId }
@@ -60,9 +61,12 @@ final class TransferManager: ObservableObject {
 
     private final class Session {
         let fd: Int32
+        let nwConn: NWConnection?
         var info: PeerInfo
         let sendLock = NSLock()
         let recvLock = NSLock()
+        let nwRecvLock = NSLock()
+        var nwRecvBuffer = Data()
         var abortedRecvTaskId: UInt64 = 0
         var alive = true
         var lastSend = Date()
@@ -75,9 +79,10 @@ final class TransferManager: ObservableObject {
         var recvTotal: UInt64 = 0
         var recvDone: UInt64 = 0
 
-        init(fd: Int32, info: PeerInfo) {
+        init(fd: Int32, info: PeerInfo, nwConn: NWConnection? = nil) {
             self.fd = fd
             self.info = info
+            self.nwConn = nwConn
         }
     }
 
@@ -132,6 +137,16 @@ final class TransferManager: ObservableObject {
             } else {
                 generator.impactOccurred()
             }
+        }
+    }
+
+    private func closeSessionTransport(_ session: Session) {
+        session.alive = false
+        if let conn = session.nwConn {
+            conn.cancel()
+        }
+        if session.fd >= 0 {
+            Darwin.close(session.fd)
         }
     }
 
@@ -247,7 +262,7 @@ final class TransferManager: ObservableObject {
                 inet_ntop(AF_INET, &cAddr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
                 let ipStr = String(cString: ipBuf)
                 DispatchQueue.global(qos: .userInitiated).async {
-                    self.handleSocket(fd: cfd, remoteIp: ipStr, isOutbound: false, expectedCode: "", isFreshPair: false)
+                    self.handleSocket(fd: cfd, nwConn: nil, remoteIp: ipStr, isOutbound: false, expectedCode: "", isFreshPair: false)
                 }
             }
         }
@@ -411,9 +426,13 @@ final class TransferManager: ObservableObject {
                         self.lastUnpairPushTime[devId] = now
                         DispatchQueue.global(qos: .utility).async {
                             let targetPort = port > 0 ? port : Constants.DEFAULT_PORT
-                            let fd = self.connectWithTimeout(ip: ipStr, port: targetPort, timeoutSec: 2).fd
-                            if fd >= 0 {
-                                let tmp = Session(fd: fd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""))
+                            let nwAttempt = self.connectWithNetworkFramework(ip: ipStr, port: targetPort, timeoutSec: 2)
+                            var bsdFd: Int32 = -1
+                            if nwAttempt.conn == nil {
+                                bsdFd = self.connectWithTimeout(ip: ipStr, port: targetPort, timeoutSec: 2).fd
+                            }
+                            if nwAttempt.conn != nil || bsdFd >= 0 {
+                                let tmp = Session(fd: bsdFd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""), nwConn: nwAttempt.conn)
                                 let idB = Data(self.identity.deviceId.utf8)
                                 let nmB = Data(self.identity.deviceName.utf8)
                                 let ownB = Data(self.identity.pairCode.utf8)
@@ -426,7 +445,7 @@ final class TransferManager: ObservableObject {
                                 req.append(UInt8(ownB.count)); req.append(ownB)
                                 req.append(0x02) // 0x02 = 离线解除配对同步探测
                                 if self.sendFrame(session: tmp, plain: req),
-                                   let ack = self.recvFrame(fd: fd), ack.count >= 2, ack[0] == 0x02 {
+                                   let ack = self.recvFrame(session: tmp), ack.count >= 2, ack[0] == 0x02 {
                                     let st = ack[1]
                                     if st == 0x00 {
                                         if self.sendFrame(session: tmp, plain: Data([0x0A])) {
@@ -437,7 +456,7 @@ final class TransferManager: ObservableObject {
                                         self.clearPeerUnpaired(devId)
                                     }
                                 }
-                                Darwin.close(fd)
+                                self.closeSessionTransport(tmp)
                             }
                         }
                     }
@@ -532,6 +551,86 @@ final class TransferManager: ObservableObject {
         }
     }
 
+    private func isPrivateLanIp(_ ip: String) -> Bool {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, ip, &addr) == 1 else { return false }
+        let h = UInt32(bigEndian: addr.s_addr)
+        return (h & 0xFF000000) == 0x0A000000 ||
+               (h & 0xFFF00000) == 0xAC100000 ||
+               (h & 0xFFFF0000) == 0xC0A80000 ||
+               (h & 0xFFFF0000) == 0xA9FE0000
+    }
+
+    /// 使用 Apple Network.framework 建立出站 TCP 连接（兼容 iOS 14.3 本地网络 NECP 策略）
+    private func connectWithNetworkFramework(ip: String, port: UInt16, timeoutSec: Int = 4) -> (conn: NWConnection?, errDesc: String) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            return (nil, "端口无效")
+        }
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.connectionTimeout = timeoutSec
+
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        if isPrivateLanIp(ip) {
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
+        params.includePeerToPeer = true
+
+        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
+        let queue = DispatchQueue(label: "com.mfiles.nwconn.\(UUID().uuidString)")
+        let sem = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
+        var finished = false
+        var connected = false
+        var lastErr = "连接超时"
+
+        conn.stateUpdateHandler = { state in
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard !finished else { return }
+            switch state {
+            case .ready:
+                finished = true
+                connected = true
+                sem.signal()
+            case .failed(let err):
+                finished = true
+                lastErr = err.localizedDescription
+                sem.signal()
+            case .waiting(let err):
+                lastErr = err.localizedDescription
+                if #available(iOS 14.2, *) {
+                    if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                        finished = true
+                        lastErr = "未授权本地网络权限，请在系统“设置 → 隐私 → 本地网络”中开启“传送门”"
+                        sem.signal()
+                    }
+                }
+            case .cancelled:
+                finished = true
+                sem.signal()
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: queue)
+        let waitRes = sem.wait(timeout: .now() + .seconds(timeoutSec))
+        stateLock.lock()
+        let isOk = connected
+        let errText = lastErr
+        if !finished {
+            finished = true
+        }
+        stateLock.unlock()
+
+        if waitRes == .timedOut || !isOk {
+            conn.cancel()
+            return (nil, errText)
+        }
+        return (conn, "")
+    }
+
     private func findInterfaceIndexForIp(_ ip: String) -> UInt32 {
         var targetAddr = in_addr()
         guard inet_pton(AF_INET, ip, &targetAddr) == 1 else {
@@ -562,29 +661,6 @@ final class TransferManager: ObservableObject {
             freeifaddrs(ifaddr)
         }
         return matchedIdx > 0 ? matchedIdx : if_nametoindex("en0")
-    }
-
-    private func warmLocalRouteWithUdpProbe(ip: String, ifIndex: UInt32) {
-        let ufd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard ufd >= 0 else { return }
-        defer { Darwin.close(ufd) }
-        if ifIndex > 0 {
-            var idx = ifIndex
-            _ = setsockopt(ufd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
-        }
-        var dst = sockaddr_in()
-        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        dst.sin_family = sa_family_t(AF_INET)
-        dst.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
-        guard inet_pton(AF_INET, ip, &dst.sin_addr) == 1 else { return }
-        let probe: [UInt8] = [0x4D, 0x46, 0x50, 0x52]
-        probe.withUnsafeBytes { raw in
-            withUnsafePointer(to: &dst) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    _ = sendto(ufd, raw.baseAddress, probe.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
     }
 
     /// 带 3 秒超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与同网段物理网卡绑定重试）
@@ -667,26 +743,26 @@ final class TransferManager: ObservableObject {
                 self.log("正在连接 \(cleanIp) ...")
             }
 
-            let ifIdx = self.findInterfaceIndexForIp(cleanIp)
-            self.warmLocalRouteWithUdpProbe(ip: cleanIp, ifIndex: ifIdx)
-            usleep(40_000)
-
-            // 优先绑定同网段物理网卡（绕过 VPN/utun 劫持并唤醒 iOS 14 本地网络路由），失败再尝试默认路由
-            var attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: ifIdx)
-            if attempt.fd < 0 {
-                usleep(120_000)
-                attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: 0)
-            }
-
-            guard attempt.fd >= 0 else {
-                let errReason = String(cString: strerror(attempt.err))
-                self.log(isAutoReconnect
-                    ? "自动重连失败（目标可能离线），可随时手动点击连接"
-                    : "无法连接 \(cleanIp)（\(errReason)）")
-                self.refreshDeviceListsUI()
+            // 1. 优先使用 Network.framework 建立连接（彻底解决 iOS 14.3 本地网络 NECP 拦截至 No route to host 的问题）
+            let nwAttempt = self.connectWithNetworkFramework(ip: cleanIp, port: port, timeoutSec: 4)
+            if let conn = nwAttempt.conn {
+                self.handleSocket(fd: -1, nwConn: conn, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
                 return
             }
-            self.handleSocket(fd: attempt.fd, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
+
+            // 2. 自动回退至同网段绑定 BSD Socket 重试
+            let ifIdx = self.findInterfaceIndexForIp(cleanIp)
+            let bsdAttempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: ifIdx)
+            if bsdAttempt.fd >= 0 {
+                self.handleSocket(fd: bsdAttempt.fd, nwConn: nil, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
+                return
+            }
+
+            let errReason = nwAttempt.errDesc.isEmpty ? String(cString: strerror(bsdAttempt.err)) : nwAttempt.errDesc
+            self.log(isAutoReconnect
+                ? "自动重连失败（目标可能离线），可随时手动点击连接"
+                : "无法连接 \(cleanIp)（\(errReason)）")
+            self.refreshDeviceListsUI()
         }
     }
 
@@ -699,9 +775,8 @@ final class TransferManager: ObservableObject {
         discoveryMap.removeValue(forKey: deviceId)
         discoveryLock.unlock()
         if let s = removed {
-            s.alive = false
             try? s.fileHandle?.close()
-            Darwin.close(s.fd)
+            closeSessionTransport(s)
             log("设备 \(s.info.name) 已断开（\(reason)）")
         }
         refreshDeviceListsUI()
@@ -721,9 +796,8 @@ final class TransferManager: ObservableObject {
             _ = sendFrame(session: s, plain: Data([0x09]))
             usleep(30_000)
 
-            s.alive = false
             try? s.fileHandle?.close()
-            Darwin.close(s.fd)
+            closeSessionTransport(s)
 
             discoveryLock.lock()
             if discoveryMap[deviceId] != nil {
@@ -823,9 +897,8 @@ final class TransferManager: ObservableObject {
         sessions.removeAll()
         sessionsLock.unlock()
         for s in activeList {
-            s.alive = false
             try? s.fileHandle?.close()
-            Darwin.close(s.fd)
+            closeSessionTransport(s)
         }
 
         if listenFd >= 0 {
@@ -880,6 +953,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func sendAll(fd: Int32, data: Data) -> Bool {
+        guard fd >= 0 else { return false }
         return data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var sent = 0
@@ -893,6 +967,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func recvAll(fd: Int32, count: Int) -> Data? {
+        guard fd >= 0 else { return nil }
         var buf = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {
@@ -901,6 +976,58 @@ final class TransferManager: ObservableObject {
             got += n
         }
         return Data(buf)
+    }
+
+    private func sendAll(session: Session, data: Data) -> Bool {
+        if let conn = session.nwConn {
+            let sem = DispatchSemaphore(value: 0)
+            var ok = false
+            conn.send(content: data, completion: .contentProcessed { error in
+                ok = (error == nil)
+                sem.signal()
+            })
+            sem.wait()
+            return ok
+        }
+        return sendAll(fd: session.fd, data: data)
+    }
+
+    private func recvAll(session: Session, count: Int) -> Data? {
+        if let conn = session.nwConn {
+            while true {
+                session.nwRecvLock.lock()
+                if session.nwRecvBuffer.count >= count {
+                    let out = Data(session.nwRecvBuffer.prefix(count))
+                    session.nwRecvBuffer.removeFirst(count)
+                    session.nwRecvLock.unlock()
+                    return out
+                }
+                let needed = count - session.nwRecvBuffer.count
+                session.nwRecvLock.unlock()
+
+                let sem = DispatchSemaphore(value: 0)
+                var gotData: Data?
+                var failed = false
+                conn.receive(minimumIncompleteLength: 1, maximumLength: max(needed, 65536)) { content, _, isComplete, error in
+                    if let c = content, !c.isEmpty {
+                        gotData = c
+                    } else if error != nil || isComplete {
+                        failed = true
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                if failed { return nil }
+                if let chunk = gotData {
+                    session.nwRecvLock.lock()
+                    session.nwRecvBuffer.append(chunk)
+                    session.nwRecvLock.unlock()
+                } else {
+                    return nil
+                }
+            }
+        }
+        return recvAll(fd: session.fd, count: count)
     }
 
     private func sendFrame(session: Session, plain: Data) -> Bool {
@@ -917,24 +1044,26 @@ final class TransferManager: ObservableObject {
         session.sendLock.lock()
         defer { session.sendLock.unlock() }
         guard session.alive else { return false }
-        let ok = sendAll(fd: session.fd, data: hdr) && sendAll(fd: session.fd, data: blob)
+        let ok = sendAll(session: session, data: hdr) && sendAll(session: session, data: blob)
         if ok { session.lastSend = Date() }
         return ok
     }
 
-    private func recvFrame(fd: Int32) -> Data? {
-        guard let hdr = recvAll(fd: fd, count: 6) else { return nil }
+    private func recvFrame(session: Session) -> Data? {
+        guard let hdr = recvAll(session: session, count: 6) else { return nil }
         let magic = (UInt16(hdr[0]) << 8) | UInt16(hdr[1])
         let len = (UInt32(hdr[2]) << 24) | (UInt32(hdr[3]) << 16) | (UInt32(hdr[4]) << 8) | UInt32(hdr[5])
         guard magic == Constants.FRAME_MAGIC, len > 0, len <= Constants.MAX_FRAME_SIZE,
-              let blob = recvAll(fd: fd, count: Int(len)) else { return nil }
+              let blob = recvAll(session: session, count: Int(len)) else { return nil }
         return CryptoManager.decrypt(blob)
     }
 
-    private func handleSocket(fd: Int32, remoteIp: String, isOutbound: Bool, expectedCode: String, isFreshPair: Bool = false) {
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        let session = Session(fd: fd, info: PeerInfo(deviceId: "", name: "", ip: remoteIp, port: 0, pairCode: ""))
+    private func handleSocket(fd: Int32, nwConn: NWConnection? = nil, remoteIp: String, isOutbound: Bool, expectedCode: String, isFreshPair: Bool = false) {
+        if fd >= 0 {
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        }
+        let session = Session(fd: fd, info: PeerInfo(deviceId: "", name: "", ip: remoteIp, port: 0, pairCode: ""), nwConn: nwConn)
 
         if isOutbound {
             let isReconnect = !isFreshPair && savedPeers.contains(where: { $0.ip == remoteIp })
@@ -952,8 +1081,8 @@ final class TransferManager: ObservableObject {
             req.append(isReconnect ? 0x01 : 0x00)
 
             guard sendFrame(session: session, plain: req),
-                  let ack = recvFrame(fd: fd), ack.count >= 6, ack[0] == 0x02 else {
-                Darwin.close(fd)
+                  let ack = recvFrame(session: session), ack.count >= 6, ack[0] == 0x02 else {
+                closeSessionTransport(session)
                 log("握手失败：密钥不匹配")
                 return
             }
@@ -966,7 +1095,7 @@ final class TransferManager: ObservableObject {
             let pPort = (UInt16(ack[pos]) << 8) | UInt16(ack[pos + 1]); pos += 2
 
             if status == 0x02 {
-                Darwin.close(fd)
+                closeSessionTransport(session)
                 if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
                     UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
                 }
@@ -979,7 +1108,7 @@ final class TransferManager: ObservableObject {
                 return
             }
             guard status == 0x00 else {
-                Darwin.close(fd)
+                closeSessionTransport(session)
                 log("配对失败：6位配对码错误")
                 return
             }
@@ -995,8 +1124,9 @@ final class TransferManager: ObservableObject {
             clearPeerUnpaired(pId)
             session.info = PeerInfo(deviceId: pId, name: pNm, ip: remoteIp, port: pPort, pairCode: storedCode, connected: true, onlineInLan: true)
         } else {
-            guard let req = recvFrame(fd: fd), req.count >= 6, req[0] == 0x01 else {
-                Darwin.close(fd); return
+            guard let req = recvFrame(session: session), req.count >= 6, req[0] == 0x01 else {
+                closeSessionTransport(session)
+                return
             }
             var pos = 1
             let idLen = Int(req[pos]); pos += 1
@@ -1033,7 +1163,7 @@ final class TransferManager: ObservableObject {
                 let saved = savedPeers.first { $0.deviceId == pId }
                 if saved != nil {
                     sendAck(0x00)
-                    if let nextPkt = recvFrame(fd: fd), !nextPkt.isEmpty, nextPkt[0] == 0x0A {
+                    if let nextPkt = recvFrame(session: session), !nextPkt.isEmpty, nextPkt[0] == 0x0A {
                         if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
                             UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
                         }
@@ -1047,7 +1177,7 @@ final class TransferManager: ObservableObject {
                 } else {
                     sendAck(0x03)
                 }
-                Darwin.close(fd)
+                closeSessionTransport(session)
                 return
             }
 
@@ -1069,7 +1199,7 @@ final class TransferManager: ObservableObject {
             sendAck(ackStatus)
 
             guard ackStatus == 0x00 else {
-                Darwin.close(fd)
+                closeSessionTransport(session)
                 if ackStatus == 0x01 {
                     log("拒绝了来自 \(remoteIp) 的未授权连接（配对码错误）")
                 }
@@ -1085,8 +1215,7 @@ final class TransferManager: ObservableObject {
 
         sessionsLock.lock()
         if let old = sessions[session.info.deviceId] {
-            old.alive = false
-            Darwin.close(old.fd)
+            closeSessionTransport(old)
         }
         sessions[session.info.deviceId] = session
         sessionsLock.unlock()
@@ -1102,7 +1231,7 @@ final class TransferManager: ObservableObject {
         var peerUnpaired = false
 
         while running && session.alive {
-            guard let pkt = recvFrame(fd: fd) else { break }
+            guard let pkt = recvFrame(session: session) else { break }
             session.lastRecv = Date()
             guard !pkt.isEmpty else { continue }
             let cmd = pkt[0]
@@ -1300,7 +1429,7 @@ final class TransferManager: ObservableObject {
 
         var wasActive = false
         sessionsLock.lock()
-        if sessions[session.info.deviceId]?.fd == fd {
+        if sessions[session.info.deviceId] === session {
             sessions.removeValue(forKey: session.info.deviceId)
             wasActive = true
         }
@@ -1326,7 +1455,7 @@ final class TransferManager: ObservableObject {
         session.recvTaskId = 0
         session.recvLock.unlock()
 
-        Darwin.close(fd)
+        closeSessionTransport(session)
         if wasActive {
             if peerUnpaired {
                 log("对方已解除配对：\(session.info.name)")
@@ -1821,17 +1950,20 @@ final class TransferManager: ObservableObject {
             DispatchQueue.global(qos: .userInitiated).async {
                 _ = self.sendFrame(session: s, plain: Data([0x0A]))
                 usleep(30_000)
-                s.alive = false
                 try? s.fileHandle?.close()
-                Darwin.close(s.fd)
+                self.closeSessionTransport(s)
                 self.log("已解除与 \(s.info.name) 的配对")
             }
         } else if let target = savedCopy, !target.ip.isEmpty {
             DispatchQueue.global(qos: .userInitiated).async {
                 let port = target.port > 0 ? target.port : Constants.DEFAULT_PORT
-                let fd = self.connectWithTimeout(ip: target.ip, port: port, timeoutSec: 2).fd
-                if fd >= 0 {
-                    let tmp = Session(fd: fd, info: target)
+                let nwAttempt = self.connectWithNetworkFramework(ip: target.ip, port: port, timeoutSec: 2)
+                var bsdFd: Int32 = -1
+                if nwAttempt.conn == nil {
+                    bsdFd = self.connectWithTimeout(ip: target.ip, port: port, timeoutSec: 2).fd
+                }
+                if nwAttempt.conn != nil || bsdFd >= 0 {
+                    let tmp = Session(fd: bsdFd, info: target, nwConn: nwAttempt.conn)
                     let idB = Data(self.identity.deviceId.utf8)
                     let nmB = Data(self.identity.deviceName.utf8)
                     let cdB = Data(target.pairCode.utf8)
@@ -1843,11 +1975,11 @@ final class TransferManager: ObservableObject {
                     req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
                     req.append(UInt8(cdB.count)); req.append(cdB)
                     req.append(UInt8(ownB.count)); req.append(ownB)
-                    if self.sendFrame(session: tmp, plain: req), self.recvFrame(fd: fd) != nil {
+                    if self.sendFrame(session: tmp, plain: req), self.recvFrame(session: tmp) != nil {
                         _ = self.sendFrame(session: tmp, plain: Data([0x0A]))
                         usleep(30_000)
                     }
-                    Darwin.close(fd)
+                    self.closeSessionTransport(tmp)
                 }
                 self.log("已删除配对记录：\(target.name)")
             }
