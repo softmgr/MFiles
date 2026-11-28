@@ -128,6 +128,19 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val needPerms = mutableListOf<String>()
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needPerms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needPerms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            if (needPerms.isNotEmpty()) {
+                requestPermissions(needPerms.toTypedArray(), 2)
+            }
+        }
+
         val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
         keepScreenOn = prefs.getBoolean("keep_screen_on", false)
         if (keepScreenOn) {

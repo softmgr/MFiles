@@ -50,6 +50,9 @@ final class TransferManager: ObservableObject {
     private let lifecycleLock = NSRecursiveLock()
     private var lastDiscoveryBroadcastTime: Date = .distantPast
     private var isScreenLocked = false
+    private var isStartingTcp = false
+    private var isStartingUdp = false
+    private var resumeWorkItem: DispatchWorkItem?
     private var wakeResetWorkItem: DispatchWorkItem?
     @Published var localIpDisplay: String = ""
     @Published var cachedQrImage: UIImage?
@@ -149,6 +152,8 @@ final class TransferManager: ObservableObject {
         ) { [weak self] _ in
             guard let self = self else { return }
             self.isScreenLocked = true
+            self.resumeWorkItem?.cancel()
+            self.resumeWorkItem = nil
             if !self.isTransferring {
                 self.performBackgroundSuspend()
             }
@@ -160,11 +165,7 @@ final class TransferManager: ObservableObject {
         ) { [weak self] _ in
             guard let self = self else { return }
             self.isScreenLocked = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                if UIApplication.shared.applicationState == .active {
-                    self.onAppBecameActive()
-                }
-            }
+            self.scheduleResumeFromInactive()
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -190,9 +191,22 @@ final class TransferManager: ObservableObject {
     }
 
     private func startTcpServer() {
+        lifecycleLock.lock()
+        if listenFd >= 0 || isStartingTcp {
+            lifecycleLock.unlock()
+            return
+        }
+        isStartingTcp = true
+        lifecycleLock.unlock()
+
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-            guard fd >= 0 else { return }
+            guard fd >= 0 else {
+                self.lifecycleLock.lock()
+                self.isStartingTcp = false
+                self.lifecycleLock.unlock()
+                return
+            }
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
@@ -209,12 +223,18 @@ final class TransferManager: ObservableObject {
             }
             guard bindRes == 0, Darwin.listen(fd, 16) == 0 else {
                 Darwin.close(fd)
+                self.lifecycleLock.lock()
+                self.isStartingTcp = false
+                self.lifecycleLock.unlock()
                 self.log("TCP 端口绑定失败")
                 return
             }
+            self.lifecycleLock.lock()
             self.listenFd = fd
+            self.isStartingTcp = false
+            self.lifecycleLock.unlock()
 
-            while self.running {
+            while self.running && self.listenFd == fd {
                 var cAddr = sockaddr_in()
                 var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let cfd = withUnsafeMutablePointer(to: &cAddr) {
@@ -305,9 +325,22 @@ final class TransferManager: ObservableObject {
     }
 
     private func startUdpDiscovery() {
+        lifecycleLock.lock()
+        if udpFd >= 0 || isStartingUdp {
+            lifecycleLock.unlock()
+            return
+        }
+        isStartingUdp = true
+        lifecycleLock.unlock()
+
         DispatchQueue.global(qos: .utility).async { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else { return }
+            guard fd >= 0 else {
+                self.lifecycleLock.lock()
+                self.isStartingUdp = false
+                self.lifecycleLock.unlock()
+                return
+            }
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -323,10 +356,13 @@ final class TransferManager: ObservableObject {
                     Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
+            self.lifecycleLock.lock()
             self.udpFd = fd
+            self.isStartingUdp = false
+            self.lifecycleLock.unlock()
 
             var buf = [UInt8](repeating: 0, count: 512)
-            while self.running {
+            while self.running && self.udpFd == fd {
                 var from = sockaddr_in()
                 var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = withUnsafeMutablePointer(to: &from) {
@@ -496,7 +532,62 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    /// 带 3 秒超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与 en0 接口绑定重试）
+    private func findInterfaceIndexForIp(_ ip: String) -> UInt32 {
+        var targetAddr = in_addr()
+        guard inet_pton(AF_INET, ip, &targetAddr) == 1 else {
+            return if_nametoindex("en0")
+        }
+        let targetNet = UInt32(bigEndian: targetAddr.s_addr)
+
+        var matchedIdx: UInt32 = 0
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+                let flags = Int32(ptr.pointee.ifa_flags)
+                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                      ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+                      let maskPtr = ptr.pointee.ifa_netmask else { continue }
+                let localSin = ptr.pointee.ifa_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let maskSin = maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let localIp = UInt32(bigEndian: localSin.sin_addr.s_addr)
+                let mask = UInt32(bigEndian: maskSin.sin_addr.s_addr)
+                if mask != 0 && (targetNet & mask) == (localIp & mask) {
+                    let idx = if_nametoindex(ptr.pointee.ifa_name)
+                    if idx > 0 {
+                        matchedIdx = idx
+                        break
+                    }
+                }
+            }
+            freeifaddrs(ifaddr)
+        }
+        return matchedIdx > 0 ? matchedIdx : if_nametoindex("en0")
+    }
+
+    private func warmLocalRouteWithUdpProbe(ip: String, ifIndex: UInt32) {
+        let ufd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard ufd >= 0 else { return }
+        defer { Darwin.close(ufd) }
+        if ifIndex > 0 {
+            var idx = ifIndex
+            _ = setsockopt(ufd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+        guard inet_pton(AF_INET, ip, &dst.sin_addr) == 1 else { return }
+        let probe: [UInt8] = [0x4D, 0x46, 0x50, 0x52]
+        probe.withUnsafeBytes { raw in
+            withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    _ = sendto(ufd, raw.baseAddress, probe.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    /// 带 3 秒超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与同网段物理网卡绑定重试）
     private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 3, bindWifiIfIndex: UInt32 = 0) -> (fd: Int32, err: Int32) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return (-1, errno) }
@@ -576,12 +667,15 @@ final class TransferManager: ObservableObject {
                 self.log("正在连接 \(cleanIp) ...")
             }
 
-            var attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3)
-            // iOS 14 首次触发本地网络权限或蜂窝路由干扰时，绑定 Wi-Fi (en0) 接口自动重试一次
-            if attempt.fd < 0 && (attempt.err == EHOSTUNREACH || attempt.err == ENETUNREACH || attempt.err == EPERM) {
-                usleep(200_000)
-                let en0Idx = if_nametoindex("en0")
-                attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: en0Idx)
+            let ifIdx = self.findInterfaceIndexForIp(cleanIp)
+            self.warmLocalRouteWithUdpProbe(ip: cleanIp, ifIndex: ifIdx)
+            usleep(40_000)
+
+            // 优先绑定同网段物理网卡（绕过 VPN/utun 劫持并唤醒 iOS 14 本地网络路由），失败再尝试默认路由
+            var attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: ifIdx)
+            if attempt.fd < 0 {
+                usleep(120_000)
+                attempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: 0)
             }
 
             guard attempt.fd >= 0 else {
@@ -643,9 +737,25 @@ final class TransferManager: ObservableObject {
         refreshDeviceListsUI()
     }
 
-    /// App 冷启动或从后台切回前台时调用：清理死连接并自动重连上次连接过的设备
+    func scheduleResumeFromInactive() {
+        lifecycleLock.lock()
+        resumeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if UIApplication.shared.applicationState == .active && !self.isScreenLocked {
+                self.onAppBecameActive()
+            }
+        }
+        resumeWorkItem = item
+        lifecycleLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    /// App 冷启动或从后台/解锁切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
         lifecycleLock.lock()
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
         endBgTaskIfNeeded()
@@ -669,23 +779,21 @@ final class TransferManager: ObservableObject {
 
     func onAppEnteredBackground() {
         lifecycleLock.lock()
+        resumeWorkItem?.cancel()
+        resumeWorkItem = nil
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
-        endBgTaskIfNeeded()
 
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesGracefulSuspend") { [weak self] in
-            self?.performBackgroundSuspend()
+        // 未在传输文件时，不申请任何后台任务，直接立即释放套接字并安全挂起，避免锁屏/解锁时触发 RunningBoard 强杀
+        if !isTransferring {
+            lifecycleLock.unlock()
+            performBackgroundSuspend()
+            return
         }
 
-        // 若未在传输文件，仅给 3 秒宽限（兼容下拉控制中心/切出复制文本），随后立即释放端口并让系统安全冻结；锁屏时 0.5 秒立即安全挂起
-        if !isTransferring {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self, !self.isTransferring else { return }
-                self.performBackgroundSuspend()
-            }
-            bgSuspendWorkItem = work
-            let delay: TimeInterval = isScreenLocked ? 0.5 : 3.0
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        endBgTaskIfNeeded()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesActiveTransfer") { [weak self] in
+            self?.performBackgroundSuspend()
         }
         lifecycleLock.unlock()
     }
@@ -1458,7 +1566,8 @@ final class TransferManager: ObservableObject {
     }
 
     func getLocalIPAddresses() -> [String] {
-        var ips: [String] = []
+        var en0Ips: [String] = []
+        var otherIps: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
             for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
@@ -1468,12 +1577,18 @@ final class TransferManager: ObservableObject {
                     var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     getnameinfo(ptr.pointee.ifa_addr, socklen_t(ptr.pointee.ifa_addr.pointee.sa_len),
                                 &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-                    ips.append(String(cString: host))
+                    let ipStr = String(cString: host)
+                    let ifName = String(cString: ptr.pointee.ifa_name)
+                    if ifName == "en0" {
+                        en0Ips.append(ipStr)
+                    } else {
+                        otherIps.append(ipStr)
+                    }
                 }
             }
             freeifaddrs(ifaddr)
         }
-        return ips
+        return en0Ips + otherIps
     }
 
     func refreshLocalNetworkInfoIfNeeded() {

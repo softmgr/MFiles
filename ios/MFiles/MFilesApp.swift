@@ -82,12 +82,8 @@ struct MFilesApp: App {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                AppDelegate.postPersistentStatusNotification()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    TransferManager.shared.onAppBecameActive()
-                }
+                TransferManager.shared.scheduleResumeFromInactive()
             } else if phase == .background {
-                AppDelegate.postPersistentStatusNotification()
                 TransferManager.shared.onAppEnteredBackground()
             }
         }

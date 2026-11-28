@@ -15,6 +15,7 @@ val verProps = Properties().apply {
 val appVersionName: String = verProps.getProperty("VERSION_NAME", "1.0.0").trim()
 val appVersionCode: Int = verProps.getProperty("VERSION_CODE", "1").trim().toIntOrNull() ?: 1
 val pskSecretValue: String = (project.findProperty("PSK_SECRET") as String?) ?: "ChuanSongMen-Public-Release-Key-2026"
+val targetAbi: String = (project.findProperty("targetAbi") as String?)?.trim().orEmpty()
 
 android {
     namespace = "com.mfiles.transfer"
@@ -27,6 +28,12 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "PSK_SECRET", "\"$pskSecretValue\"")
+        if (targetAbi.isNotEmpty()) {
+            ndk {
+                abiFilters.clear()
+                abiFilters.add(targetAbi)
+            }
+        }
     }
 
     buildFeatures {

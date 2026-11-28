@@ -61,6 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [v8a, v7a]
         flavor: [internal, public]
     steps:
       - uses: actions/checkout@v4
@@ -82,17 +83,23 @@ jobs:
           else
             PSK_VAL="$PSK_PUBLIC_VAL"
           fi
-          gradle assembleDebug -PPSK_SECRET="$PSK_VAL"
-          mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
+          if [ "${{ matrix.arch }}" = "v8a" ]; then
+            ABI_VAL="arm64-v8a"
+          else
+            ABI_VAL="armeabi-v7a"
+          fi
+          gradle assembleDebug -PPSK_SECRET="$PSK_VAL" -PtargetAbi="$ABI_VAL"
+          OUT_APK="app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk"
+          mv app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
+            "$APKSIGNER" verify --print-certs "$OUT_APK"
           fi
       - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MFiles-Android-APK-${{ matrix.flavor }}
-          path: android/app/build/outputs/apk/debug/MFiles-${{ matrix.flavor }}.apk
+          name: MFiles-Android-${{ matrix.arch }}-${{ matrix.flavor }}
+          path: android/app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk
           if-no-files-found: error
 
   build-ios:

@@ -5,6 +5,19 @@ import AVFoundation
 import CoreImage
 import UIKit
 
+private enum TopVCNavigator {
+    static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow })
+            ?? scenes.flatMap { $0.windows }.first
+        var top = keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
     @State private var ipInput = ""
@@ -12,7 +25,6 @@ struct ContentView: View {
     @State private var focusCodeField = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
-    @State private var showScanner = false
     @State private var showZoomedQr = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
@@ -41,10 +53,37 @@ struct ContentView: View {
         }
     }
 
+    private func presentQrScannerNative() {
+        dismissKeyboard()
+        guard let presenter = TopVCNavigator.topMostViewController() else { return }
+        var hostVC: UIHostingController<QrScannerSheet>?
+        let scannerView = QrScannerSheet(
+            onScanned: { rawCode in
+                hostVC?.dismiss(animated: true) {
+                    if let info = mgr.decodeEncryptedQrPayload(rawCode) {
+                        ipInput = info.ip
+                        codeInput = info.pairCode
+                        mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
+                        mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
+                    } else {
+                        mgr.log("无法识别该二维码：非本程序加密二维码")
+                    }
+                }
+            },
+            onClose: {
+                hostVC?.dismiss(animated: true, completion: nil)
+            }
+        )
+        let vc = UIHostingController(rootView: scannerView)
+        vc.modalPresentationStyle = .fullScreen
+        hostVC = vc
+        presenter.present(vc, animated: true, completion: nil)
+    }
+
     var body: some View {
         ZStack {
             VStack(spacing: 10) {
-                // 顶部信息卡片：左侧二维码 + 中间 IP/配对码 + 右侧扫码图标与屏幕常亮开关
+                // 顶部信息卡片
                 HStack(alignment: .top, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
@@ -70,32 +109,13 @@ struct ContentView: View {
 
                     VStack(alignment: .trailing, spacing: 0) {
                         Button {
-                            dismissKeyboard()
-                            showScanner = true
+                            presentQrScannerNative()
                         } label: {
                             Image("btn_scan")
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: 42, height: 42)
                                 .padding(2)
-                        }
-                        .fullScreenCover(isPresented: $showScanner) {
-                            QrScannerSheet(
-                                onScanned: { rawCode in
-                                    showScanner = false
-                                    if let info = mgr.decodeEncryptedQrPayload(rawCode) {
-                                        ipInput = info.ip
-                                        codeInput = info.pairCode
-                                        mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
-                                        mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
-                                    } else {
-                                        mgr.log("无法识别该二维码：非本程序加密二维码")
-                                    }
-                                },
-                                onClose: {
-                                    showScanner = false
-                                }
-                            )
                         }
 
                         Spacer()
@@ -116,13 +136,13 @@ struct ContentView: View {
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(8)
 
-                // 连接输入栏
-                HStack(spacing: 8) {
+                // 连接输入栏（严格限制宽度与间距，兼容 iOS 14 ~ 27）
+                HStack(spacing: 10) {
                     TextField("目标 IP 地址", text: $ipInput)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                         .keyboardType(.decimalPad)
                         .disabled(isInputsLocked)
-                        .frame(maxWidth: .infinity)
+                        .frame(minWidth: 0, maxWidth: .infinity)
 
                     FocusableNumberField(
                         placeholder: "6位配对码",
@@ -130,7 +150,8 @@ struct ContentView: View {
                         isFocused: $focusCodeField,
                         isEnabled: !isInputsLocked
                     )
-                    .frame(width: 104, height: 34)
+                    .frame(width: 96, height: 34)
+                    .clipped()
 
                     Button("连接") {
                         dismissKeyboard()
@@ -141,9 +162,9 @@ struct ContentView: View {
                             isFreshPair: true
                         )
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .frame(width: 72)
+                    .frame(width: 68)
                     .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
                     .foregroundColor(.white)
                     .cornerRadius(8)
@@ -486,7 +507,11 @@ struct FocusableNumberField: UIViewRepresentable {
         tf.borderStyle = .roundedRect
         tf.keyboardType = .numberPad
         tf.placeholder = placeholder
-        tf.font = UIFont.preferredFont(forTextStyle: .body)
+        tf.font = UIFont.systemFont(ofSize: 15)
+        tf.adjustsFontSizeToFitWidth = true
+        tf.minimumFontSize = 12
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.setContentHuggingPriority(.defaultLow, for: .horizontal)
         tf.delegate = context.coordinator
         tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
         return tf
@@ -507,6 +532,11 @@ struct FocusableNumberField: UIViewRepresentable {
                 self.isFocused = false
             }
         }
+    }
+
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextField, context: Context) -> CGSize? {
+        return CGSize(width: proposal.width ?? 96, height: proposal.height ?? 34)
     }
 
     func makeCoordinator() -> Coordinator {
@@ -541,13 +571,43 @@ struct MultiFilePicker: UIViewControllerRepresentable {
     }
 }
 
+final class NativePhotoPickerDelegate: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    static let shared = NativePhotoPickerDelegate()
+    var onPicked: ((UIImage) -> Void)?
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true) {
+            if let img = info[.originalImage] as? UIImage {
+                self.onPicked?(img)
+            }
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+    }
+}
+
 struct QrScannerSheet: View {
-    @Environment(\.presentationMode) private var presentationMode
-    @State private var showPhotoPicker = false
     @State private var torchOn = false
     @State private var statusHint = "将取景框对准 传送门 二维码（支持双指缩放 / 点击对焦）"
     var onScanned: (String) -> Void
     var onClose: () -> Void
+
+    private func openNativePhotoLibrary() {
+        guard let topVC = TopVCNavigator.topMostViewController() else { return }
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        NativePhotoPickerDelegate.shared.onPicked = { image in
+            if let text = detectQrInImage(image) {
+                onScanned(text)
+            } else {
+                statusHint = "所选图片中未检测到有效二维码"
+            }
+        }
+        picker.delegate = NativePhotoPickerDelegate.shared
+        topVC.present(picker, animated: true, completion: nil)
+    }
 
     var body: some View {
         ZStack {
@@ -589,7 +649,6 @@ struct QrScannerSheet: View {
 
                 HStack(spacing: 0) {
                     Button {
-                        presentationMode.wrappedValue.dismiss()
                         onClose()
                     } label: {
                         Text("取消")
@@ -618,7 +677,7 @@ struct QrScannerSheet: View {
                     Spacer()
 
                     Button {
-                        showPhotoPicker = true
+                        openNativePhotoLibrary()
                     } label: {
                         Text("从照片选择")
                             .font(.subheadline)
@@ -627,15 +686,6 @@ struct QrScannerSheet: View {
                             .foregroundColor(.white)
                             .background(Color.black.opacity(0.65))
                             .cornerRadius(8)
-                    }
-                    .sheet(isPresented: $showPhotoPicker) {
-                        PhotoQrPicker { image in
-                            if let text = detectQrInImage(image) {
-                                onScanned(text)
-                            } else {
-                                statusHint = "所选图片中未检测到有效二维码"
-                            }
-                        }
                     }
                 }
                 .padding(.horizontal, 16)
