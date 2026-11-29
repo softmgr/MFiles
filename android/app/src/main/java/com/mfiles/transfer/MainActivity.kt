@@ -809,7 +809,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
-                val btnHeight = dp(44)
+                val btnHeight = dp(36)
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
                     textSize = 13f

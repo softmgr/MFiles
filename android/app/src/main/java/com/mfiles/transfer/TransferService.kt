@@ -929,26 +929,31 @@ class TransferService : Service() {
     private fun cleanupResidualTempFiles() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // 清理旧版本遗留的临时后缀文件及未完成的 IS_PENDING 记录
-                val queryUri = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-                    @Suppress("DEPRECATION")
-                    MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
-                } else {
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                }
-                val projection = arrayOf(
-                    MediaStore.Downloads._ID,
-                    MediaStore.Downloads.DISPLAY_NAME,
-                    MediaStore.Downloads.IS_PENDING
-                )
-                val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.IS_PENDING} = 1"
+                val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME)
+                val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
                 val args = arrayOf("%.mfiles_part_tmp", "mfiles_tmp_%.part")
-                contentResolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(idCol)
-                        val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
-                        try { contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val queryArgs = Bundle().apply {
+                        putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                        putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                        putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    }
+                    contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, queryArgs, null)?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                        while (cursor.moveToNext()) {
+                            val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(idCol))
+                            try { contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val queryUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+                    contentResolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                        while (cursor.moveToNext()) {
+                            val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(idCol))
+                            try { contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+                        }
                     }
                 }
             }
@@ -964,19 +969,61 @@ class TransferService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun resolveUniqueDownloadFile(dir: File, baseName: String): File {
-        var target = File(dir, baseName)
-        if (target.exists()) {
-            val dot = baseName.lastIndexOf('.')
-            val stem = if (dot > 0) baseName.substring(0, dot) else baseName
-            val ext = if (dot > 0) baseName.substring(dot) else ""
-            var idx = 1
-            while (target.exists()) {
-                target = File(dir, "$stem ($idx)$ext")
-                idx++
-            }
+    private fun buildCandidateFileNames(rawName: String): List<String> {
+        val base = rawName.ifEmpty { "received_file.bin" }
+        val dot = base.lastIndexOf('.')
+        val stem = if (dot > 0) base.substring(0, dot) else base
+        val ext = if (dot > 0) base.substring(dot) else ""
+
+        val list = LinkedHashSet<String>()
+        list.add(base)
+        for (i in 1..15) {
+            list.add("$stem ($i)$ext")
         }
-        return target
+        for (i in 1..9) {
+            list.add("$i$base")
+        }
+        list.add("${stem}_${System.currentTimeMillis() % 100000}$ext")
+        return list.toList()
+    }
+
+    private fun isMediaStoreNameOccupied(displayName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return try {
+            val projection = arrayOf(MediaStore.Downloads._ID)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val queryArgs = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, "${MediaStore.Downloads.DISPLAY_NAME} = ?")
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(displayName))
+                    putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                }
+                contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, queryArgs, null)?.use {
+                    it.count > 0
+                } ?: false
+            } else {
+                @Suppress("DEPRECATION")
+                val uri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+                contentResolver.query(
+                    uri,
+                    projection,
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+                    arrayOf(displayName),
+                    null
+                )?.use { it.count > 0 } ?: false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getMimeTypeForFileName(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        return if (ext == "apk") {
+            "application/vnd.android.package-archive"
+        } else {
+            android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
     }
 
     private fun openTempDownloadStream(sess: PeerSession, finalFileName: String): OutputStream? {
@@ -988,82 +1035,55 @@ class TransferService : Service() {
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // 1. 首选：直接以最终文件名 + IS_PENDING=1 插入 MediaStore（无需后续改名，避免触发系统改名拦截）
-            try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, finalFileName)
-                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
+            for (candidate in candidates) {
+                if (File(downloadDir, candidate).exists() || isMediaStoreNameOccupied(candidate)) {
+                    continue
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    val os = contentResolver.openOutputStream(uri)
-                    if (os != null) {
-                        sess.currentTempUri = uri
-                        sess.currentTempFile = null
-                        sess.currentSavedName = finalFileName
-                        return os
-                    }
-                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
-                }
-            } catch (_: Exception) {}
-
-            // 2. 次选：尝试直接写入公共下载目录（兼容 Android 10 传统存储模式）
-            try {
-                @Suppress("DEPRECATION")
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
-                dir.mkdirs()
-                val f = resolveUniqueDownloadFile(dir, finalFileName)
-                val fos = FileOutputStream(f)
-                sess.currentTempUri = null
-                sess.currentTempFile = f
-                sess.currentSavedName = f.name
-                return fos
-            } catch (_: Exception) {}
-
-            // 3. 兜底：若极少数 ROM 在 insert 阶段也拦截 .apk，剥离 .apk 关键字存为 _apk.zip 防止丢文件
-            if (finalFileName.contains(".apk", ignoreCase = true)) {
-                val safeZipName = finalFileName.replace(Regex("(?i)\\.apk"), "_apk") + ".zip"
                 try {
-                    val zipValues = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, safeZipName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, candidate)
+                        put(MediaStore.Downloads.MIME_TYPE, getMimeTypeForFileName(candidate))
                         put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, zipValues)
-                    if (uri != null) {
-                        val os = contentResolver.openOutputStream(uri)
-                        if (os != null) {
-                            sess.currentTempUri = uri
-                            sess.currentTempFile = null
-                            sess.currentSavedName = safeZipName
-                            return os
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: continue
+                    val os = contentResolver.openOutputStream(uri)
+                    if (os != null) {
+                        var confirmedName = candidate
+                        contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                                if (idx >= 0) confirmedName = c.getString(idx) ?: candidate
+                            }
                         }
-                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        sess.currentTempUri = uri
+                        sess.currentTempFile = null
+                        sess.currentSavedName = confirmedName
+                        return os
                     }
+                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
                 } catch (_: Exception) {}
             }
-
-            log("创建本地下载文件失败（系统拒绝写入）：$finalFileName")
-            return null
         }
 
-        // Android 9 及以下直接写入公共下载目录
-        return try {
-            @Suppress("DEPRECATION")
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
-            dir.mkdirs()
-            val f = resolveUniqueDownloadFile(dir, finalFileName)
-            sess.currentTempUri = null
-            sess.currentTempFile = f
-            sess.currentSavedName = f.name
-            FileOutputStream(f)
-        } catch (e: Exception) {
-            log("创建本地下载文件失败（${finalFileName}）：${e.message}")
-            null
-        }
+        // 兼容 Android 9 及以下，或 MediaStore 不可用时的直接文件写入
+        try {
+            downloadDir.mkdirs()
+            for (candidate in candidates) {
+                val f = File(downloadDir, candidate)
+                if (f.exists()) continue
+                try {
+                    val fos = FileOutputStream(f)
+                    sess.currentTempUri = null
+                    sess.currentTempFile = f
+                    sess.currentSavedName = f.name
+                    return fos
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+
+        log("创建本地下载文件失败（无可用文件名）：$finalFileName")
+        return null
     }
 
     private fun finalizeOrDeleteDownload(sess: PeerSession, commit: Boolean) {
@@ -1096,27 +1116,50 @@ class TransferService : Service() {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
                 val rows = contentResolver.update(uri, publishValues, null, null)
-                var actualName = desiredName
-                contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-                        if (idx >= 0) actualName = c.getString(idx) ?: desiredName
-                    }
-                }
                 if (rows > 0) {
-                    if (actualName.endsWith("_apk.zip", ignoreCase = true)) {
-                        log("系统限制直接保存 .apk，已自动保存至 Download/MFiles：$actualName（重命名改回 .apk 即可安装）")
-                    } else {
-                        log("文件已保存至系统下载目录 Download/MFiles：$actualName")
+                    var actualName = desiredName
+                    contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (idx >= 0) actualName = c.getString(idx) ?: desiredName
+                        }
                     }
-                } else {
-                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
-                    log("文件保存失败（系统拒绝发布）：$desiredName")
+                    log("文件已保存至系统下载目录 Download/MFiles：$actualName")
+                    return
                 }
-            } catch (e: Exception) {
-                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
-                log("文件保存失败（${e.message}）：$desiredName")
+            } catch (_: Exception) {}
+
+            // 若系统在发布阶段阻止原文件名，将已写入的数据转存到新的备用文件名
+            @Suppress("DEPRECATION")
+            val downloadDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
+            val fallbackCandidates = buildCandidateFileNames(desiredName).drop(1)
+            for (altName in fallbackCandidates) {
+                if (File(downloadDir, altName).exists() || isMediaStoreNameOccupied(altName)) continue
+                try {
+                    val altValues = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, altName)
+                        put(MediaStore.Downloads.MIME_TYPE, getMimeTypeForFileName(altName))
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val altUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, altValues) ?: continue
+                    val copied = contentResolver.openInputStream(uri)?.use { ins ->
+                        contentResolver.openOutputStream(altUri)?.use { outs ->
+                            ins.copyTo(outs)
+                            true
+                        } ?: false
+                    } ?: false
+                    if (copied && contentResolver.update(altUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) > 0) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        log("文件已保存至系统下载目录 Download/MFiles：$altName")
+                        return
+                    }
+                    try { contentResolver.delete(altUri, null, null) } catch (_: Exception) {}
+                } catch (_: Exception) {}
             }
+
+            try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            log("文件保存失败（系统拒绝发布）：$desiredName")
         } else if (file != null) {
             if (file.exists() && file.length() >= 0L) {
                 MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), null, null)
