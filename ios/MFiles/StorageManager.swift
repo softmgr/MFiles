@@ -4,6 +4,54 @@ import MachO
 import UIKit
 import UniformTypeIdentifiers
 
+enum AppGroupLocator {
+    static let defaultGroupId = "group.com.mfiles.transfer"
+
+    static func sharedContainerURL() -> URL? {
+        for groupId in candidateGroupIds() {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func candidateGroupIds() -> [String] {
+        var ids: [String] = []
+        if let embedded = readEmbeddedAppGroups() {
+            ids.append(contentsOf: embedded)
+        }
+        if !ids.contains(defaultGroupId) {
+            ids.append(defaultGroupId)
+        }
+        return ids
+    }
+
+    private static func readEmbeddedAppGroups() -> [String]? {
+        guard let header = _dyld_get_image_header(0) else { return nil }
+        let header64 = UnsafeRawPointer(header).assumingMemoryBound(to: mach_header_64.self)
+        var size: UInt = 0
+        guard let sectionPtr = getsectiondata(header64, "__TEXT", "__entitlements", &size), size > 0 else {
+            return nil
+        }
+        let data = Data(bytes: sectionPtr, count: Int(size))
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let groups = plist["com.apple.security.application-groups"] as? [String],
+              !groups.isEmpty else {
+            return nil
+        }
+        return groups
+    }
+}
+
+struct SharedInboxBatchManifest: Codable {
+    struct Entry: Codable {
+        let stagedName: String
+        let originalName: String
+    }
+    let items: [Entry]
+}
+
 final class StorageManager: ObservableObject {
     static let shared = StorageManager()
 
@@ -17,6 +65,7 @@ final class StorageManager: ObservableObject {
     private let bookmarkKey = "mfiles_lc_folder_bookmark_v1"
     private let bannerDismissedKey = "mfiles_lc_folder_banner_dismissed_v1"
     private let lock = NSLock()
+    private let shareImportLock = NSLock()
     private var cachedBookmarkData: Data?
 
     private init() {
@@ -225,6 +274,60 @@ final class StorageManager: ObservableObject {
                 && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
                 && !isDir.boolValue
         }
+    }
+
+    // MARK: - Share Extension 队列导入至默认写入目录
+
+    @discardableResult
+    func importPendingSharedBatches(onLog: ((String) -> Void)? = nil) -> Int {
+        shareImportLock.lock()
+        defer { shareImportLock.unlock() }
+
+        guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return 0 }
+        let inboxUrl = groupUrl.appendingPathComponent("ShareInbox", isDirectory: true)
+        guard let batchDirs = try? FileManager.default.contentsOfDirectory(
+            at: inboxUrl,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var importedTotal = 0
+        for batchDir in batchDirs {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: batchDir.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+
+            let manifestUrl = batchDir.appendingPathComponent("manifest.json")
+            var entries: [SharedInboxBatchManifest.Entry] = []
+
+            if let data = try? Data(contentsOf: manifestUrl),
+               let manifest = try? JSONDecoder().decode(SharedInboxBatchManifest.self, from: data) {
+                entries = manifest.items
+            } else if let rawFiles = try? FileManager.default.contentsOfDirectory(at: batchDir, includingPropertiesForKeys: nil) {
+                entries = rawFiles
+                    .filter { $0.lastPathComponent != "manifest.json" }
+                    .map { SharedInboxBatchManifest.Entry(stagedName: $0.lastPathComponent, originalName: $0.lastPathComponent) }
+            }
+
+            for entry in entries {
+                let stagedFileUrl = batchDir.appendingPathComponent(entry.stagedName)
+                guard FileManager.default.fileExists(atPath: stagedFileUrl.path) else { continue }
+                if let saved = commitReceivedFile(
+                    fromTempUrl: stagedFileUrl,
+                    originalName: entry.originalName,
+                    onLog: onLog
+                ) {
+                    importedTotal += 1
+                    onLog?("已从系统分享保存至「文件」（\(saved.locationLabel)）：\(saved.savedName)")
+                }
+            }
+
+            try? FileManager.default.removeItem(at: batchDir)
+        }
+        return importedTotal
     }
 
     // MARK: - 接收文件统一落盘入口

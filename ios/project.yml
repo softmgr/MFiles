@@ -10,6 +10,13 @@ targets:
     platform: iOS
     sources:
       - MFiles
+    dependencies:
+      - target: ShareExtension
+    entitlements:
+      path: MFiles/MFiles.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.mfiles.transfer
     settings:
       base:
         INFOPLIST_FILE: MFiles/Info.plist
@@ -22,3 +29,30 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ShareExtension
+      - path: MFiles/Assets.xcassets
+    entitlements:
+      path: ShareExtension/ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.mfiles.transfer
+    settings:
+      base:
+        PRODUCT_NAME: Share
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.mfiles.transfer.share
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES

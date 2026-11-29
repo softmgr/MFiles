@@ -76,13 +76,33 @@ struct MFilesApp: App {
         TransferManager.shared.start()
     }
 
+    private func drainSharedExtensionInbox() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let count = StorageManager.shared.importPendingSharedBatches { msg in
+                TransferManager.shared.log(msg)
+            }
+            if count > 0 {
+                DispatchQueue.main.async {
+                    let generator = UIImpactFeedbackGenerator(style: .medium)
+                    generator.impactOccurred()
+                }
+            }
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .onOpenURL { url in
+                    if url.scheme?.lowercased() == "mfiles" {
+                        drainSharedExtensionInbox()
+                    }
+                }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 TransferManager.shared.scheduleResumeFromInactive()
+                drainSharedExtensionInbox()
             } else if phase == .background {
                 TransferManager.shared.onAppEnteredBackground()
             }
