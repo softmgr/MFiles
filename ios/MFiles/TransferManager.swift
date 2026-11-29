@@ -127,6 +127,7 @@ final class TransferManager: ObservableObject {
         let initial = !trimmedStored.isEmpty ? trimmedStored : (!defaultName.isEmpty ? defaultName : "iPhone")
         self.deviceName = initial
         self.lastCommittedDeviceName = initial
+        syncShareBridgeStateToAppGroup()
     }
 
     static func sanitizeDeviceName(_ raw: String) -> String {
@@ -161,6 +162,7 @@ final class TransferManager: ObservableObject {
         }
         deviceName = finalName
         lastCommittedDeviceName = finalName
+        syncShareBridgeStateToAppGroup()
         refreshLocalNetworkInfoIfNeeded()
         DispatchQueue.global(qos: .utility).async {
             self.sendDiscoveryBroadcastOnce()
@@ -2078,6 +2080,32 @@ final class TransferManager: ObservableObject {
         }
     }
 
+    private struct ShareBridgeState: Codable {
+        let deviceId: String
+        let deviceName: String
+        let pairCode: String
+        let pskSecret: String
+        let savedPeers: [PeerInfo]
+    }
+
+    private func syncShareBridgeStateToAppGroup(peersOverride: [PeerInfo]? = nil) {
+        guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return }
+        let list = (peersOverride ?? savedPeers).map {
+            PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false, onlineInLan: false)
+        }
+        let state = ShareBridgeState(
+            deviceId: identity.deviceId,
+            deviceName: deviceName,
+            pairCode: identity.pairCode,
+            pskSecret: Constants.PSK_SECRET,
+            savedPeers: list
+        )
+        if let data = try? JSONEncoder().encode(state) {
+            let stateUrl = groupUrl.appendingPathComponent("share_bridge_state.json")
+            try? data.write(to: stateUrl, options: .atomic)
+        }
+    }
+
     private func persistSavedPeers(_ list: [PeerInfo]) {
         // 写入磁盘时始终把 connected 存为 false，避免下次冷启动读出假连接状态
         let sanitized = list.map {
@@ -2086,6 +2114,7 @@ final class TransferManager: ObservableObject {
         if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: savedPeersKey)
         }
+        syncShareBridgeStateToAppGroup(peersOverride: sanitized)
     }
 
     private func markPeerUnpaired(_ deviceId: String) {

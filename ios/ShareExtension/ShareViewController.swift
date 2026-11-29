@@ -2,6 +2,14 @@
 import UIKit
 import UniformTypeIdentifiers
 import MachO
+import CryptoKit
+import Network
+import Darwin
+
+@objc private protocol URLOpeningApplication {
+    @objc(openURL:options:completionHandler:)
+    func open(_ url: URL, options: [UIApplication.OpenExternalURLOptionsKey: Any], completionHandler completion: ((Bool) -> Void)?)
+}
 
 private enum ShareAppGroupLocator {
     static let defaultGroupId = "group.com.mfiles.transfer"
@@ -47,6 +55,24 @@ private enum ShareAppGroupLocator {
     }
 }
 
+private struct SharedPeerItem: Codable, Hashable {
+    let deviceId: String
+    var name: String
+    var ip: String
+    var port: UInt16
+    var pairCode: String
+    var connected: Bool?
+    var onlineInLan: Bool?
+}
+
+private struct ShareBridgeState: Codable {
+    let deviceId: String
+    let deviceName: String
+    let pairCode: String
+    let pskSecret: String
+    let savedPeers: [SharedPeerItem]
+}
+
 private struct BatchManifest: Codable {
     struct Entry: Codable {
         let stagedName: String
@@ -55,73 +81,1023 @@ private struct BatchManifest: Codable {
     let items: [Entry]
 }
 
-final class ShareViewController: UIViewController {
+private enum ShareCrypto {
+    static func symmetricKey(psk: String) -> SymmetricKey {
+        let digest = SHA256.hash(data: Data(psk.utf8))
+        return SymmetricKey(data: digest)
+    }
+
+    static func encrypt(_ plain: Data, key: SymmetricKey) -> Data? {
+        do {
+            let nonce = AES.GCM.Nonce()
+            let sealed = try AES.GCM.seal(plain, using: key, nonce: nonce)
+            var out = Data()
+            out.append(contentsOf: nonce)
+            out.append(sealed.ciphertext)
+            out.append(sealed.tag)
+            return out
+        } catch {
+            return nil
+        }
+    }
+
+    static func decrypt(_ blob: Data, key: SymmetricKey) -> Data? {
+        guard blob.count >= 29 else { return nil }
+        do {
+            let nonceData = blob.prefix(12)
+            let tagData = blob.suffix(16)
+            let cipherData = blob.dropFirst(12).dropLast(16)
+            let nonce = try AES.GCM.Nonce(data: nonceData)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: cipherData, tag: tagData)
+            return try AES.GCM.open(box, using: key)
+        } catch {
+            return nil
+        }
+    }
+}
+
+final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+    private let frameMagic: UInt16 = 0x4D46
+    private let maxFrameSize: UInt32 = 64 * 1024 * 1024
+    private let fileChunkSize: Int = 1024 * 1024
+    private let defaultTcpPort: UInt16 = 9527
+    private let discoveryUdpPort: UInt16 = 9528
+
+    private var groupUrl: URL?
+    private var stagingDir: URL?
+    private var batchId: String = UUID().uuidString
+    private var stagedEntries: [BatchManifest.Entry] = []
+    private var bridgeState: ShareBridgeState?
+    private var peers: [SharedPeerItem] = []
+    private var onlinePeerIds: Set<String> = []
+    private var defaultSaveLabel: String = "我的iPhone/传送门"
+
+    private var isPreparing = true
+    private var isBusy = false
+    private var isFinished = false
+    private var didStartPreparing = false
+    private var udpFd: Int32 = -1
+    private var activeNwConn: NWConnection?
+    private var activeBsdFd: Int32 = -1
+    private var activeTempBookmarks: [URL] = []
+
+    // UI 元素
+    private let cardView = UIView()
+    private let subtitleLabel = UILabel()
+    private let closeButton = UIButton(type: .system)
+    private let statusBanner = UIView()
+    private let statusSpinner = UIActivityIndicatorView(style: .medium)
     private let statusLabel = UILabel()
-    private let spinner = UIActivityIndicatorView(style: .medium)
-    private var didStartProcessing = false
-    private var didCompleteExtension = false
+    private let progressView = UIProgressView(progressViewStyle: .default)
+    private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+    private var tableHeightConstraint: NSLayoutConstraint?
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        setupHUD()
+        loadBridgeConfiguration()
+        setupUI()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !didStartProcessing else { return }
-        didStartProcessing = true
-        processIncomingAttachments()
+        guard !didStartPreparing else { return }
+        didStartPreparing = true
+        startLanDiscovery()
+        prepareIncomingAttachments()
     }
 
-    private func setupHUD() {
-        view.backgroundColor = UIColor.black.withAlphaComponent(0.28)
+    deinit {
+        stopLanDiscovery()
+        cancelActiveTransferTransport()
+        releaseTempBookmarks()
+    }
 
-        let card = UIView()
-        if #available(iOS 13.0, *) {
-            card.backgroundColor = .secondarySystemBackground
-        } else {
-            card.backgroundColor = .white
+    // MARK: - 读取主程序配置
+
+    private func loadBridgeConfiguration() {
+        guard let gUrl = ShareAppGroupLocator.sharedContainerURL() else { return }
+        self.groupUrl = gUrl
+
+        if let labelData = try? String(contentsOf: gUrl.appendingPathComponent("default_save_label.txt"), encoding: .utf8) {
+            let trimmed = labelData.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.defaultSaveLabel = trimmed
+            }
         }
-        card.layer.cornerRadius = 14
-        card.translatesAutoresizingMaskIntoConstraints = false
 
-        spinner.startAnimating()
-        spinner.translatesAutoresizingMaskIntoConstraints = false
+        let stateUrl = gUrl.appendingPathComponent("share_bridge_state.json")
+        if let data = try? Data(contentsOf: stateUrl),
+           let state = try? JSONDecoder().decode(ShareBridgeState.self, from: data) {
+            self.bridgeState = state
+            self.peers = state.savedPeers
+        }
+    }
 
-        statusLabel.text = "正在保存至 传送门 ..."
-        statusLabel.font = UIFont.systemFont(ofSize: 15, weight: .medium)
-        statusLabel.textAlignment = .center
+    // MARK: - 构建保存与发送选择面板
+
+    private func setupUI() {
+        view.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+
+        cardView.backgroundColor = .systemGroupedBackground
+        cardView.layer.cornerRadius = 16
+        cardView.clipsToBounds = true
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cardView)
+
+        // 顶部标题栏
+        let headerView = UIView()
+        headerView.backgroundColor = .secondarySystemGroupedBackground
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(headerView)
+
+        let titleLabel = UILabel()
+        titleLabel.text = "传送门"
+        titleLabel.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        subtitleLabel.text = "正在读取分享内容..."
+        subtitleLabel.font = UIFont.systemFont(ofSize: 12)
+        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        closeButton.setTitle("关闭", for: .normal)
+        closeButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        closeButton.addTarget(self, action: #selector(handleManualClose), for: .touchUpInside)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+
+        headerView.addSubview(titleLabel)
+        headerView.addSubview(subtitleLabel)
+        headerView.addSubview(closeButton)
+
+        let headerSep = UIView()
+        headerSep.backgroundColor = .separator
+        headerSep.translatesAutoresizingMaskIntoConstraints = false
+        headerView.addSubview(headerSep)
+
+        // 状态与进度提示区
+        statusBanner.backgroundColor = .secondarySystemGroupedBackground
+        statusBanner.layer.cornerRadius = 10
+        statusBanner.isHidden = true
+        statusBanner.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(statusBanner)
+
+        statusSpinner.hidesWhenStopped = true
+        statusSpinner.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
+        statusLabel.textColor = .label
         statusLabel.numberOfLines = 3
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = UIStackView(arrangedSubviews: [spinner, statusLabel])
-        stack.axis = .vertical
-        stack.alignment = .center
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        progressView.isHidden = true
+        progressView.translatesAutoresizingMaskIntoConstraints = false
 
-        card.addSubview(stack)
-        view.addSubview(card)
+        let statusRow = UIStackView(arrangedSubviews: [statusSpinner, statusLabel])
+        statusRow.axis = .horizontal
+        statusRow.alignment = .center
+        statusRow.spacing = 8
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let statusStack = UIStackView(arrangedSubviews: [statusRow, progressView])
+        statusStack.axis = .vertical
+        statusStack.spacing = 8
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        statusBanner.addSubview(statusStack)
+
+        // 选项列表（第 0 组：保存到传送门；第 1 组：已配对设备列表）
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.backgroundColor = .clear
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(tableView)
+
+        let desiredHeight = computePreferredTableHeight()
+        let hConstraint = tableView.heightAnchor.constraint(equalToConstant: desiredHeight)
+        hConstraint.priority = .defaultHigh
+        self.tableHeightConstraint = hConstraint
 
         NSLayoutConstraint.activate([
-            card.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 290),
+            cardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            cardView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            cardView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
+            cardView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
+            cardView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+            cardView.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -36).withPriority(.defaultHigh),
+            cardView.heightAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.heightAnchor, constant: -32),
 
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20)
+            headerView.topAnchor.constraint(equalTo: cardView.topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: headerView.topAnchor, constant: 12),
+            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
+
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
+            subtitleLabel.bottomAnchor.constraint(equalTo: headerView.bottomAnchor, constant: -10),
+
+            closeButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -16),
+
+            headerSep.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
+            headerSep.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
+            headerSep.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
+            headerSep.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale),
+
+            statusBanner.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 10),
+            statusBanner.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            statusBanner.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+
+            statusStack.topAnchor.constraint(equalTo: statusBanner.topAnchor, constant: 10),
+            statusStack.bottomAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: -10),
+            statusStack.leadingAnchor.constraint(equalTo: statusBanner.leadingAnchor, constant: 12),
+            statusStack.trailingAnchor.constraint(equalTo: statusBanner.trailingAnchor, constant: -12),
+
+            tableView.topAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: 2),
+            tableView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -6),
+            hConstraint
         ])
+
+        showStatus(text: "正在读取分享内容...", style: .loading, progress: nil)
     }
 
-    private func processIncomingAttachments() {
-        guard let groupUrl = ShareAppGroupLocator.sharedContainerURL() else {
+    private func computePreferredTableHeight() -> CGFloat {
+        let peerRows = max(peers.count, 1)
+        let raw = CGFloat(64 + 44 + peerRows * 54 + 48)
+        return min(max(raw, 210), 420)
+    }
+
+    private enum BannerStyle {
+        case loading
+        case error
+        case success
+    }
+
+    private func showStatus(text: String, style: BannerStyle, progress: Float?) {
+        statusBanner.isHidden = false
+        statusLabel.text = text
+        switch style {
+        case .loading:
+            statusBanner.backgroundColor = .secondarySystemGroupedBackground
+            statusLabel.textColor = .label
+            statusSpinner.startAnimating()
+        case .error:
+            statusBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
+            statusLabel.textColor = .systemRed
+            statusSpinner.stopAnimating()
+        case .success:
+            statusBanner.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.15)
+            statusLabel.textColor = .systemGreen
+            statusSpinner.stopAnimating()
+        }
+        if let p = progress {
+            progressView.isHidden = false
+            progressView.progress = p
+        } else {
+            progressView.isHidden = true
+        }
+    }
+
+    private func hideStatus() {
+        statusBanner.isHidden = true
+        statusSpinner.stopAnimating()
+        progressView.isHidden = true
+    }
+
+    // MARK: - UITableViewDataSource & UITableViewDelegate
+
+    func numberOfSections(in tableView: UITableView) -> Int {
+        return 2
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        if section == 0 { return 1 }
+        return max(peers.count, 1)
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        if section == 0 { return nil }
+        return "发送至已配对设备"
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        cell.textLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        cell.detailTextLabel?.font = UIFont.systemFont(ofSize: 12)
+        cell.detailTextLabel?.textColor = .secondaryLabel
+
+        if indexPath.section == 0 {
+            cell.textLabel?.text = "保存到传送门"
+            cell.textLabel?.textColor = .systemBlue
+            cell.detailTextLabel?.text = "目标目录：\(defaultSaveLabel)"
+            if #available(iOS 13.0, *) {
+                cell.imageView?.image = UIImage(systemName: "folder.fill")
+                cell.imageView?.tintColor = .systemBlue
+            }
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = (isPreparing || isBusy) ? .none : .default
+            return cell
+        }
+
+        if peers.isEmpty {
+            cell.textLabel?.text = "暂无已配对设备"
+            cell.textLabel?.textColor = .secondaryLabel
+            cell.detailTextLabel?.text = nil
+            cell.selectionStyle = .none
+            cell.accessoryType = .none
+            return cell
+        }
+
+        let peer = peers[indexPath.row]
+        let isOnline = onlinePeerIds.contains(peer.deviceId)
+        cell.textLabel?.text = isOnline ? "[在线] \(peer.name)" : peer.name
+        cell.textLabel?.textColor = .label
+        cell.detailTextLabel?.text = "\(peer.ip):\(peer.port > 0 ? peer.port : defaultTcpPort)"
+        if #available(iOS 13.0, *) {
+            cell.imageView?.image = UIImage(systemName: "desktopcomputer")
+            cell.imageView?.tintColor = isOnline ? .systemGreen : .secondaryLabel
+        }
+        cell.accessoryType = .disclosureIndicator
+        cell.selectionStyle = (isPreparing || isBusy) ? .none : .default
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard !isPreparing, !isBusy, !isFinished else { return }
+
+        if indexPath.section == 0 {
+            handleSaveToLocal()
+            return
+        }
+
+        guard !peers.isEmpty, indexPath.row < peers.count else { return }
+        let targetPeer = peers[indexPath.row]
+        handleSendToPeer(targetPeer)
+    }
+
+    // MARK: - 动作 1：保存到传送门
+
+    private func handleSaveToLocal() {
+        guard let gUrl = groupUrl, let sDir = stagingDir, !stagedEntries.isEmpty else {
+            showStatus(text: "保存失败：分享缓存不可用", style: .error, progress: nil)
+            return
+        }
+        isBusy = true
+        tableView.reloadData()
+        showStatus(text: "正在保存到传送门...", style: .loading, progress: nil)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var remainingEntries: [BatchManifest.Entry] = []
+            var savedCount = 0
+            var lastLabel = self.defaultSaveLabel
+
+            for entry in self.stagedEntries {
+                let stagedFileUrl = sDir.appendingPathComponent(entry.stagedName)
+                guard FileManager.default.fileExists(atPath: stagedFileUrl.path) else { continue }
+                if let saved = self.tryDirectSaveToDefaultFolder(
+                    fromTempUrl: stagedFileUrl,
+                    originalName: entry.originalName,
+                    groupUrl: gUrl
+                ) {
+                    savedCount += 1
+                    lastLabel = saved.locationLabel
+                    self.recordShareLog(
+                        "已从系统分享保存至「文件」（\(saved.locationLabel)）：\(saved.savedName)",
+                        groupUrl: gUrl
+                    )
+                } else {
+                    remainingEntries.append(entry)
+                }
+            }
+
+            if remainingEntries.isEmpty {
+                try? FileManager.default.removeItem(at: sDir)
+                self.stagingDir = nil
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.isFinished = true
+                    self.showStatus(text: "已保存 \(savedCount) 个文件至 \(lastLabel)", style: .success, progress: nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                        self.completeExtension()
+                    }
+                }
+                return
+            }
+
+            // 若受限于严格容器沙盒无法直接跨目录写入，则移入 ShareInbox 并立即唤起主程序入库
+            let manifest = BatchManifest(items: remainingEntries)
+            if let data = try? JSONEncoder().encode(manifest) {
+                try? data.write(to: sDir.appendingPathComponent("manifest.json"), options: .atomic)
+            }
+            let inboxDir = gUrl.appendingPathComponent("ShareInbox", isDirectory: true)
+            let readyDir = inboxDir.appendingPathComponent(self.batchId, isDirectory: true)
+            do {
+                try FileManager.default.moveItem(at: sDir, to: readyDir)
+                self.stagingDir = nil
+            } catch {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(text: "保存失败：无法写入共享队列", style: .error, progress: nil)
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.isFinished = true
+                self.showStatus(text: "正在打开传送门完成保存...", style: .loading, progress: nil)
+                self.openHostApp {
+                    self.completeExtension()
+                }
+            }
+        }
+    }
+
+    // MARK: - 动作 2：连接并发送至已配对设备
+
+    private func handleSendToPeer(_ peer: SharedPeerItem) {
+        guard let sDir = stagingDir, !stagedEntries.isEmpty else {
+            showStatus(text: "发送失败：未找到待发送文件", style: .error, progress: nil)
+            return
+        }
+        guard let bridge = bridgeState else {
+            showStatus(text: "发送失败：请先打开一次「传送门」主程序初始化设备信息", style: .error, progress: nil)
+            return
+        }
+
+        let targetIp = peer.ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetPort = peer.port > 0 ? peer.port : defaultTcpPort
+        guard !targetIp.isEmpty else {
+            showStatus(text: "连接失败：目标设备 IP 地址无效，请重新选择", style: .error, progress: nil)
+            return
+        }
+
+        isBusy = true
+        tableView.reloadData()
+        showStatus(text: "正在连接 \(peer.name) (\(targetIp))...", style: .loading, progress: nil)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            let psk = bridge.pskSecret.isEmpty
+                ? ((Bundle.main.object(forInfoDictionaryKey: "MFILES_PSK_SECRET") as? String) ?? "ChuanSongMen-Public-Release-Key-2026")
+                : bridge.pskSecret
+            let cryptoKey = ShareCrypto.symmetricKey(psk: psk)
+
+            // 1. 建立 TCP 连接（优先 Network.framework，失败回退 BSD Socket）
+            var nwConn: NWConnection?
+            var bsdFd: Int32 = -1
+            var connectErrMsg = "连接超时或目标离线"
+
+            let nwRes = self.connectWithNetworkFramework(ip: targetIp, port: targetPort, timeoutSec: 4)
+            if let c = nwRes.conn {
+                nwConn = c
+                self.activeNwConn = c
+            } else {
+                if !nwRes.errDesc.isEmpty { connectErrMsg = nwRes.errDesc }
+                let bsdRes = self.connectWithBsdTimeout(ip: targetIp, port: targetPort, timeoutSec: 3)
+                if bsdRes.fd >= 0 {
+                    bsdFd = bsdRes.fd
+                    self.activeBsdFd = bsdRes.fd
+                } else if bsdRes.err != 0 {
+                    connectErrMsg = String(cString: strerror(bsdRes.err))
+                }
+            }
+
+            guard nwConn != nil || bsdFd >= 0 else {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(
+                        text: "连接失败：无法连接 \(peer.name)（\(connectErrMsg)），请重新选择",
+                        style: .error,
+                        progress: nil
+                    )
+                }
+                return
+            }
+
+            var nwRecvBuf = Data()
+            let cleanupTransport = {
+                if let c = nwConn { c.cancel() }
+                if bsdFd >= 0 { Darwin.close(bsdFd) }
+                self.activeNwConn = nil
+                self.activeBsdFd = -1
+            }
+
+            // 2. 加密握手（0x01 请求 -> 0x02 应答）
+            let idB = Data(bridge.deviceId.utf8)
+            let nmB = Data(bridge.deviceName.utf8)
+            let cdB = Data(peer.pairCode.utf8)
+            let ownB = Data(bridge.pairCode.utf8)
+            var req = Data([0x01, UInt8(idB.count)])
+            req.append(idB)
+            req.append(UInt8(nmB.count)); req.append(nmB)
+            req.append(UInt8((self.defaultTcpPort >> 8) & 0xFF))
+            req.append(UInt8(self.defaultTcpPort & 0xFF))
+            req.append(UInt8(cdB.count)); req.append(cdB)
+            req.append(UInt8(ownB.count)); req.append(ownB)
+            req.append(0x01)
+
+            guard self.sendEncryptedFrame(plain: req, key: cryptoKey, nwConn: nwConn, fd: bsdFd),
+                  let ack = self.recvEncryptedFrame(key: cryptoKey, nwConn: nwConn, fd: bsdFd, recvBuf: &nwRecvBuf),
+                  ack.count >= 6, ack[0] == 0x02 else {
+                cleanupTransport()
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(
+                        text: "握手失败：与 \(peer.name) 通信异常或密钥不匹配，请重新选择",
+                        style: .error,
+                        progress: nil
+                    )
+                }
+                return
+            }
+
+            let status = ack[1]
+            guard status == 0x00 else {
+                cleanupTransport()
+                let reason = (status == 0x02) ? "对方已解除配对" : "配对码验证失败"
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(
+                        text: "连接被拒绝：\(reason)，请重新选择",
+                        style: .error,
+                        progress: nil
+                    )
+                }
+                return
+            }
+
+            // 3. 握手成功，立即发送所有文件
+            var filesToSend: [(url: URL, name: String, size: UInt64)] = []
+            var totalBytes: UInt64 = 0
+            for entry in self.stagedEntries {
+                let fUrl = sDir.appendingPathComponent(entry.stagedName)
+                guard FileManager.default.fileExists(atPath: fUrl.path) else { continue }
+                let sz = (try? FileManager.default.attributesOfItem(atPath: fUrl.path)[.size] as? UInt64) ?? 0
+                filesToSend.append((fUrl, entry.originalName, sz))
+                totalBytes += sz
+            }
+
+            let taskId = UInt64(Date().timeIntervalSince1970 * 1000)
+            var beginPkt = Data([0x04])
+            self.appendU64BE(&beginPkt, taskId)
+            self.appendU32BE(&beginPkt, UInt32(filesToSend.count))
+            self.appendU64BE(&beginPkt, totalBytes)
+
+            guard self.sendEncryptedFrame(plain: beginPkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd) else {
+                cleanupTransport()
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(text: "发送失败：连接已断开，请重新选择", style: .error, progress: nil)
+                }
+                return
+            }
+
+            var sentBytes: UInt64 = 0
+            var sendSuccess = true
+
+            for (idx, item) in filesToSend.enumerated() {
+                guard let fh = try? FileHandle(forReadingFrom: item.url) else {
+                    sendSuccess = false
+                    break
+                }
+                let nameBytes = Data(item.name.utf8)
+                var offset: UInt64 = 0
+
+                while true {
+                    let chunk = (try? fh.read(upToCount: self.fileChunkSize)) ?? Data()
+                    var pkt = Data([0x05])
+                    self.appendU64BE(&pkt, taskId)
+                    self.appendU32BE(&pkt, UInt32(idx))
+                    pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
+                    pkt.append(UInt8(nameBytes.count & 0xFF))
+                    pkt.append(nameBytes)
+                    self.appendU64BE(&pkt, item.size)
+                    self.appendU64BE(&pkt, offset)
+                    pkt.append(chunk)
+
+                    if !self.sendEncryptedFrame(plain: pkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd) {
+                        sendSuccess = false
+                        break
+                    }
+
+                    offset += UInt64(chunk.count)
+                    sentBytes += UInt64(chunk.count)
+                    let pct = totalBytes > 0 ? Float(sentBytes) / Float(totalBytes) : 1.0
+                    let pctInt = Int(min(max(pct * 100, 0), 100))
+
+                    DispatchQueue.main.async {
+                        self.showStatus(
+                            text: "正在发送至 \(peer.name)：\(item.name) (\(pctInt)%)",
+                            style: .loading,
+                            progress: pct
+                        )
+                    }
+
+                    if chunk.isEmpty { break }
+                }
+                try? fh.close()
+                if !sendSuccess { break }
+            }
+
+            var endPkt = Data([sendSuccess ? 0x06 : 0x07])
+            self.appendU64BE(&endPkt, taskId)
+            _ = self.sendEncryptedFrame(plain: endPkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd)
+            usleep(40_000)
+            cleanupTransport()
+
+            guard sendSuccess else {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(
+                        text: "发送中断：与 \(peer.name) 的连接已断开，请重新选择",
+                        style: .error,
+                        progress: nil
+                    )
+                }
+                return
+            }
+
+            if let gUrl = self.groupUrl {
+                self.recordShareLog(
+                    "已通过系统分享发送 \(filesToSend.count) 个文件至 \(peer.name) (\(targetIp))",
+                    groupUrl: gUrl
+                )
+            }
+            try? FileManager.default.removeItem(at: sDir)
+            self.stagingDir = nil
+
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.isFinished = true
+                self.showStatus(text: "已成功发送至 \(peer.name)", style: .success, progress: 1.0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                    self.completeExtension()
+                }
+            }
+        }
+    }
+
+    // MARK: - 局域网实时发现（更新已配对设备最新 IP 与在线状态）
+
+    private func startLanDiscovery() {
+        guard !peers.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = self.discoveryUdpPort.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+            _ = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            self.udpFd = fd
+
+            // 主动发送一次探测广播
+            if let bridge = self.bridgeState {
+                var pkt = Data("MFDP".utf8)
+                pkt.append(UInt8((self.defaultTcpPort >> 8) & 0xFF))
+                pkt.append(UInt8(self.defaultTcpPort & 0xFF))
+                let idB = Data(bridge.deviceId.utf8)
+                let nmB = Data(bridge.deviceName.utf8)
+                pkt.append(UInt8(idB.count)); pkt.append(idB)
+                pkt.append(UInt8(nmB.count)); pkt.append(nmB)
+                pkt.append(0x00)
+
+                for p in self.peers {
+                    var ia = in_addr()
+                    if inet_pton(AF_INET, p.ip, &ia) == 1 {
+                        var dst = sockaddr_in()
+                        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        dst.sin_family = sa_family_t(AF_INET)
+                        dst.sin_port = self.discoveryUdpPort.bigEndian
+                        dst.sin_addr = ia
+                        pkt.withUnsafeBytes { raw in
+                            withUnsafePointer(to: &dst) {
+                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    _ = sendto(fd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var buf = [UInt8](repeating: 0, count: 512)
+            while self.udpFd == fd && !self.isFinished {
+                var from = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(fd, &buf, buf.count, 0, $0, &fromLen)
+                    }
+                }
+                if n < 0 { break }
+                guard n >= 8, buf[0] == 0x4D, buf[1] == 0x46, buf[2] == 0x44, buf[3] == 0x50 else { continue }
+                let port = (UInt16(buf[4]) << 8) | UInt16(buf[5])
+                var pos = 6
+                let idLen = Int(buf[pos]); pos += 1
+                guard pos + idLen + 1 <= n else { continue }
+                let devId = String(bytes: buf[pos..<(pos + idLen)], encoding: .utf8) ?? ""; pos += idLen
+                let nmLen = Int(buf[pos]); pos += 1
+                guard pos + nmLen <= n else { continue }
+                let devName = String(bytes: buf[pos..<(pos + nmLen)], encoding: .utf8) ?? ""
+
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &from.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let ipStr = String(cString: ipBuf)
+
+                DispatchQueue.main.async {
+                    if let idx = self.peers.firstIndex(where: { $0.deviceId == devId }) {
+                        self.onlinePeerIds.insert(devId)
+                        self.peers[idx].ip = ipStr
+                        if !devName.isEmpty { self.peers[idx].name = devName }
+                        if port > 0 { self.peers[idx].port = port }
+                        self.tableView.reloadData()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopLanDiscovery() {
+        if udpFd >= 0 {
+            let fd = udpFd
+            udpFd = -1
+            Darwin.close(fd)
+        }
+    }
+
+    private func cancelActiveTransferTransport() {
+        if let c = activeNwConn {
+            c.cancel()
+            activeNwConn = nil
+        }
+        if activeBsdFd >= 0 {
+            Darwin.close(activeBsdFd)
+            activeBsdFd = -1
+        }
+    }
+
+    // MARK: - 网络收发底层封装
+
+    private func isPrivateLanIp(_ ip: String) -> Bool {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, ip, &addr) == 1 else { return false }
+        let h = UInt32(bigEndian: addr.s_addr)
+        return (h & 0xFF000000) == 0x0A000000 ||
+               (h & 0xFFF00000) == 0xAC100000 ||
+               (h & 0xFFFF0000) == 0xC0A80000 ||
+               (h & 0xFFFF0000) == 0xA9FE0000
+    }
+
+    private func connectWithNetworkFramework(ip: String, port: UInt16, timeoutSec: Int) -> (conn: NWConnection?, errDesc: String) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return (nil, "端口无效") }
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.connectionTimeout = timeoutSec
+
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        if isPrivateLanIp(ip) {
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
+        params.includePeerToPeer = true
+
+        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
+        let queue = DispatchQueue(label: "com.mfiles.share.nwconn.\(UUID().uuidString)")
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var finished = false
+        var connected = false
+        var errDesc = "连接超时"
+
+        conn.stateUpdateHandler = { state in
+            lock.lock()
+            let done = finished
+            switch state {
+            case .ready:
+                if !done {
+                    finished = true
+                    connected = true
+                    lock.unlock()
+                    sem.signal()
+                    return
+                }
+            case .failed(let err):
+                if !done {
+                    finished = true
+                    errDesc = err.localizedDescription
+                    lock.unlock()
+                    sem.signal()
+                    return
+                }
+            case .waiting(let err):
+                if !done {
+                    errDesc = err.localizedDescription
+                }
+            case .cancelled:
+                if !done {
+                    finished = true
+                    lock.unlock()
+                    sem.signal()
+                    return
+                }
+            default:
+                break
+            }
+            lock.unlock()
+        }
+
+        conn.start(queue: queue)
+        let waitRes = sem.wait(timeout: .now() + .seconds(timeoutSec))
+        lock.lock()
+        let ok = connected
+        let msg = errDesc
+        if !finished { finished = true }
+        lock.unlock()
+
+        if waitRes == .timedOut || !ok {
+            conn.cancel()
+            return (nil, msg)
+        }
+        return (conn, "")
+    }
+
+    private func connectWithBsdTimeout(ip: String, port: UInt16, timeoutSec: Int) -> (fd: Int32, err: Int32) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return (-1, errno) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+            Darwin.close(fd)
+            return (-1, EINVAL)
+        }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        let connectErr = errno
+        if res != 0 {
+            if connectErr != EINPROGRESS {
+                Darwin.close(fd)
+                return (-1, connectErr)
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let sel = Darwin.poll(&pfd, 1, Int32(timeoutSec * 1000))
+            if sel <= 0 {
+                let err = (sel == 0) ? ETIMEDOUT : errno
+                Darwin.close(fd)
+                return (-1, err)
+            }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
+            if soError != 0 {
+                Darwin.close(fd)
+                return (-1, soError)
+            }
+        }
+        _ = fcntl(fd, F_SETFL, flags)
+        return (fd, 0)
+    }
+
+    private func sendRaw(_ data: Data, nwConn: NWConnection?, fd: Int32) -> Bool {
+        if let conn = nwConn {
+            let sem = DispatchSemaphore(value: 0)
+            var ok = false
+            conn.send(content: data, completion: .contentProcessed { err in
+                ok = (err == nil)
+                sem.signal()
+            })
+            sem.wait()
+            return ok
+        }
+        guard fd >= 0 else { return false }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func recvRaw(count: Int, nwConn: NWConnection?, fd: Int32, recvBuf: inout Data) -> Data? {
+        if let conn = nwConn {
+            while true {
+                if recvBuf.count >= count {
+                    let out = Data(recvBuf.prefix(count))
+                    recvBuf.removeFirst(count)
+                    return out
+                }
+                let needed = count - recvBuf.count
+                let sem = DispatchSemaphore(value: 0)
+                var chunk: Data?
+                var failed = false
+                conn.receive(minimumIncompleteLength: 1, maximumLength: max(needed, 65536)) { content, _, isComplete, err in
+                    if let c = content, !c.isEmpty {
+                        chunk = c
+                    } else if err != nil || isComplete {
+                        failed = true
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                if failed { return nil }
+                if let c = chunk {
+                    recvBuf.append(c)
+                } else {
+                    return nil
+                }
+            }
+        }
+        guard fd >= 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = Darwin.recv(fd, &buf[got], count - got, 0)
+            if n <= 0 { return nil }
+            got += n
+        }
+        return Data(buf)
+    }
+
+    private func sendEncryptedFrame(plain: Data, key: SymmetricKey, nwConn: NWConnection?, fd: Int32) -> Bool {
+        guard let blob = ShareCrypto.encrypt(plain, key: key) else { return false }
+        var hdr = Data()
+        hdr.append(UInt8((frameMagic >> 8) & 0xFF))
+        hdr.append(UInt8(frameMagic & 0xFF))
+        let len = UInt32(blob.count)
+        hdr.append(UInt8((len >> 24) & 0xFF))
+        hdr.append(UInt8((len >> 16) & 0xFF))
+        hdr.append(UInt8((len >> 8) & 0xFF))
+        hdr.append(UInt8(len & 0xFF))
+        return sendRaw(hdr, nwConn: nwConn, fd: fd) && sendRaw(blob, nwConn: nwConn, fd: fd)
+    }
+
+    private func recvEncryptedFrame(key: SymmetricKey, nwConn: NWConnection?, fd: Int32, recvBuf: inout Data) -> Data? {
+        guard let hdr = recvRaw(count: 6, nwConn: nwConn, fd: fd, recvBuf: &recvBuf) else { return nil }
+        let magic = (UInt16(hdr[0]) << 8) | UInt16(hdr[1])
+        let len = (UInt32(hdr[2]) << 24) | (UInt32(hdr[3]) << 16) | (UInt32(hdr[4]) << 8) | UInt32(hdr[5])
+        guard magic == frameMagic, len > 0, len <= maxFrameSize,
+              let blob = recvRaw(count: Int(len), nwConn: nwConn, fd: fd, recvBuf: &recvBuf) else { return nil }
+        return ShareCrypto.decrypt(blob, key: key)
+    }
+
+    private func appendU64BE(_ d: inout Data, _ v: UInt64) {
+        for i in stride(from: 56, through: 0, by: -8) { d.append(UInt8((v >> i) & 0xFF)) }
+    }
+
+    private func appendU32BE(_ d: inout Data, _ v: UInt32) {
+        for i in stride(from: 24, through: 0, by: -8) { d.append(UInt8((v >> i) & 0xFF)) }
+    }
+
+    // MARK: - 附件提取与直存写入
+
+    private func prepareIncomingAttachments() {
+        guard let gUrl = groupUrl else {
+            isPreparing = false
             let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
                 ? "系统拒绝访问 App Group 共享容器"
                 : "插件未嵌入 App Group 权限声明"
-            finishWithNotice(reason, delay: 1.2)
+            showStatus(text: reason, style: .error, progress: nil)
             return
         }
 
@@ -132,96 +1108,52 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        let inboxDir = groupUrl.appendingPathComponent("ShareInbox", isDirectory: true)
+        let inboxDir = gUrl.appendingPathComponent("ShareInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
 
-        let batchId = UUID().uuidString
-        let stagingDir = inboxDir.appendingPathComponent(".staging-\(batchId)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let sDir = inboxDir.appendingPathComponent(".staging-\(batchId)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
+        self.stagingDir = sDir
 
         let group = DispatchGroup()
         let entriesLock = NSLock()
-        var entries: [BatchManifest.Entry] = []
+        var entries: [(index: Int, entry: BatchManifest.Entry)] = []
 
         for (index, provider) in providers.enumerated() {
             group.enter()
-            extractProvider(provider, index: index, into: stagingDir) { entry in
+            extractProvider(provider, index: index, into: sDir) { entry in
                 if let entry = entry {
                     entriesLock.lock()
-                    entries.append(entry)
+                    entries.append((index, entry))
                     entriesLock.unlock()
                 }
                 group.leave()
             }
         }
 
-        group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
+        group.notify(queue: .main) { [weak self] in
             guard let self = self else { return }
-            guard !entries.isEmpty else {
-                try? FileManager.default.removeItem(at: stagingDir)
-                DispatchQueue.main.async {
-                    self.finishWithNotice("未读取到可保存的文件内容", delay: 1.1)
-                }
+            self.isPreparing = false
+            let sorted = entries.sorted { $0.index < $1.index }.map { $0.entry }
+            self.stagedEntries = sorted
+            self.tableView.reloadData()
+
+            guard !sorted.isEmpty else {
+                try? FileManager.default.removeItem(at: sDir)
+                self.stagingDir = nil
+                self.subtitleLabel.text = "无可用文件"
+                self.showStatus(text: "未能读取到有效的文件内容", style: .error, progress: nil)
                 return
             }
 
-            // 尝试直接写入主程序默认目录（TrollStore 全权限或已授权目录书签场景下可立即生效）
-            var remainingEntries: [BatchManifest.Entry] = []
-            var directSavedCount = 0
-            var lastLocationLabel = "我的iPhone/传送门"
-
-            for entry in entries {
-                let stagedFileUrl = stagingDir.appendingPathComponent(entry.stagedName)
-                guard FileManager.default.fileExists(atPath: stagedFileUrl.path) else { continue }
-                if let saved = self.tryDirectSaveToDefaultFolder(
-                    fromTempUrl: stagedFileUrl,
-                    originalName: entry.originalName,
-                    groupUrl: groupUrl
-                ) {
-                    directSavedCount += 1
-                    lastLocationLabel = saved.locationLabel
-                    self.recordShareLog(
-                        "已从系统分享保存至“文件”（\(saved.locationLabel)）：\(saved.savedName)",
-                        groupUrl: groupUrl
-                    )
-                } else {
-                    remainingEntries.append(entry)
-                }
+            if sorted.count == 1 {
+                self.subtitleLabel.text = "1 个文件：\(sorted[0].originalName)"
+            } else {
+                self.subtitleLabel.text = "共 \(sorted.count) 个文件：\(sorted[0].originalName) 等"
             }
-
-            if remainingEntries.isEmpty {
-                try? FileManager.default.removeItem(at: stagingDir)
-                DispatchQueue.main.async {
-                    self.finishWithNotice("已保存 \(directSavedCount) 个文件至 \(lastLocationLabel)", delay: 0.65)
-                }
-                return
-            }
-
-            // 若当前受限于标准容器沙盒无法跨目录直写，则写入 ShareInbox 队列等待主程序打开时入库
-            let manifest = BatchManifest(items: remainingEntries)
-            if let data = try? JSONEncoder().encode(manifest) {
-                let manifestUrl = stagingDir.appendingPathComponent("manifest.json")
-                try? data.write(to: manifestUrl, options: .atomic)
-            }
-
-            let readyDir = inboxDir.appendingPathComponent(batchId, isDirectory: true)
-            do {
-                try FileManager.default.moveItem(at: stagingDir, to: readyDir)
-            } catch {
-                try? FileManager.default.removeItem(at: stagingDir)
-                DispatchQueue.main.async {
-                    self.finishWithNotice("写入共享缓存失败", delay: 1.1)
-                }
-                return
-            }
-
-            DispatchQueue.main.async {
-                self.finishWithNotice("已加入队列，打开「传送门」自动保存", delay: 1.0)
-            }
+            self.hideStatus()
         }
     }
-
-    // MARK: - 直接写入默认目标目录
 
     private func tryDirectSaveToDefaultFolder(
         fromTempUrl tempUrl: URL,
@@ -230,9 +1162,9 @@ final class ShareViewController: UIViewController {
     ) -> (savedName: String, locationLabel: String)? {
         let cleanName = sanitizeIncomingFileName(originalName)
 
-        // 1. 优先尝试外部安全作用域书签目录（若存在）
-        let bmFileUrl = groupUrl.appendingPathComponent("lc_folder_bookmark.dat")
-        if let bmData = try? Data(contentsOf: bmFileUrl), !bmData.isEmpty {
+        // 1. 优先尝试外部安全作用域书签目录（LC 绑定目录）
+        let lcBmUrl = groupUrl.appendingPathComponent("lc_folder_bookmark.dat")
+        if let bmData = try? Data(contentsOf: lcBmUrl), !bmData.isEmpty {
             var isStale = false
             if let rootUrl = try? URL(
                 resolvingBookmarkData: bmData,
@@ -241,9 +1173,7 @@ final class ShareViewController: UIViewController {
                 bookmarkDataIsStale: &isStale
             ) {
                 let accessed = rootUrl.startAccessingSecurityScopedResource()
-                defer {
-                    if accessed { rootUrl.stopAccessingSecurityScopedResource() }
-                }
+                defer { if accessed { rootUrl.stopAccessingSecurityScopedResource() } }
                 var isDir: ObjCBool = false
                 if FileManager.default.fileExists(atPath: rootUrl.path, isDirectory: &isDir), isDir.boolValue {
                     let targetDir = ensureMFilesSubdirectory(under: rootUrl)
@@ -258,7 +1188,29 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        // 2. 尝试直接写入宿主主程序的 Documents 目录（我的iPhone/传送门）
+        // 2. 尝试通过宿主 Documents 书签写入（我的iPhone/传送门）
+        let hostBmUrl = groupUrl.appendingPathComponent("host_documents_bookmark.dat")
+        if let bmData = try? Data(contentsOf: hostBmUrl), !bmData.isEmpty {
+            var isStale = false
+            if let docsUrl = try? URL(
+                resolvingBookmarkData: bmData,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let accessed = docsUrl.startAccessingSecurityScopedResource()
+                defer { if accessed { docsUrl.stopAccessingSecurityScopedResource() } }
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: docsUrl.path, isDirectory: &isDir), isDir.boolValue {
+                    let destUrl = uniqueFileUrl(in: docsUrl, fileName: cleanName)
+                    if writeCoordinatedFile(from: tempUrl, to: destUrl) {
+                        return (destUrl.lastPathComponent, "我的iPhone/传送门")
+                    }
+                }
+            }
+        }
+
+        // 3. 尝试直接写入宿主 Documents 路径（TrollStore 全权限场景）
         let markerUrl = groupUrl.appendingPathComponent("host_documents_path.txt")
         if let rawPath = try? String(contentsOf: markerUrl, encoding: .utf8) {
             let docsPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -338,8 +1290,6 @@ final class ShareViewController: UIViewController {
         return url
     }
 
-    // MARK: - 提取分享内容（兼容媒体实体与 Telegram 等第三方 file-url 包装）
-
     private func extractProvider(
         _ provider: NSItemProvider,
         index: Int,
@@ -350,9 +1300,7 @@ final class ShareViewController: UIViewController {
             provider.loadFileRepresentation(forTypeIdentifier: concreteTypeId) { url, _ in
                 if let srcUrl = url {
                     let accessed = srcUrl.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { srcUrl.stopAccessingSecurityScopedResource() }
-                    }
+                    defer { if accessed { srcUrl.stopAccessingSecurityScopedResource() } }
 
                     let originalName = self.resolveFileName(provider: provider, fileUrl: srcUrl, index: index)
                     let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
@@ -372,7 +1320,6 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    /// 仅选择非 URL 的实体文件/媒体类型标识，避免对 public.file-url 调用 loadFileRepresentation 得到 bplist00
     private func selectConcreteDataTypeIdentifier(for provider: NSItemProvider) -> String? {
         let registered = provider.registeredTypeIdentifiers
         let nonUrlTypes = registered.filter { id in
@@ -384,16 +1331,12 @@ final class ShareViewController: UIViewController {
             }
             return true
         }
-
-        // 1. 优先匹配视频
         if let movieId = nonUrlTypes.first(where: { UTType($0)?.conforms(to: .movie) == true }) {
             return movieId
         }
-        // 2. 匹配图片
         if let imageId = nonUrlTypes.first(where: { UTType($0)?.conforms(to: .image) == true }) {
             return imageId
         }
-        // 3. 匹配非纯文本的实体数据/自定义文件类型（如 .deb / .zip / .pdf / public.data）
         if let dataId = nonUrlTypes.first(where: { id in
             if let ut = UTType(id) {
                 return !ut.conforms(to: .plainText)
@@ -419,9 +1362,7 @@ final class ShareViewController: UIViewController {
             provider.loadItem(forTypeIdentifier: urlType, options: nil) { item, _ in
                 if let resolvedUrl = self.unwrapFileURL(from: item), resolvedUrl.isFileURL {
                     let accessed = resolvedUrl.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { resolvedUrl.stopAccessingSecurityScopedResource() }
-                    }
+                    defer { if accessed { resolvedUrl.stopAccessingSecurityScopedResource() } }
 
                     let originalName = self.resolveFileName(provider: provider, fileUrl: resolvedUrl, index: index)
                     let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
@@ -431,7 +1372,7 @@ final class ShareViewController: UIViewController {
                         completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
                         return
                     } catch {
-                        // 拷贝失败时继续尝试 UIImage 兜底
+                        // 继续尝试 UIImage 兜底
                     }
                 }
                 self.fallbackLoadImage(provider: provider, index: index, into: stagingDir, completion: completion)
@@ -442,15 +1383,9 @@ final class ShareViewController: UIViewController {
     }
 
     private func unwrapFileURL(from item: NSSecureCoding?) -> URL? {
-        if let url = item as? URL {
-            return url
-        }
-        if let nsUrl = item as? NSURL {
-            return nsUrl as URL
-        }
-        if let str = item as? String {
-            return URL(string: str)
-        }
+        if let url = item as? URL { return url }
+        if let nsUrl = item as? NSURL { return nsUrl as URL }
+        if let str = item as? String { return URL(string: str) }
         if let data = item as? Data {
             if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [Any],
                let firstStr = plist.first as? String {
@@ -516,17 +1451,62 @@ final class ShareViewController: UIViewController {
         return ext.isEmpty ? "shared_\(index + 1).bin" : "shared_\(index + 1).\(ext)"
     }
 
-    private func finishWithNotice(_ message: String, delay: TimeInterval) {
-        spinner.stopAnimating()
-        statusLabel.text = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.completeExtension()
+    private func openHostApp(completion: @escaping () -> Void) {
+        guard let url = URL(string: "mfiles://share-import") else {
+            completion()
+            return
         }
+        var done = false
+        let finishOnce = {
+            guard !done else { return }
+            done = true
+            completion()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            finishOnce()
+        }
+        let selector = #selector(URLOpeningApplication.open(_:options:completionHandler:))
+        var responder: UIResponder? = self
+        while let current = responder {
+            if current.responds(to: selector), let app = current as? AnyObject {
+                app.open(url, options: [:]) { _ in
+                    finishOnce()
+                }
+                return
+            }
+            responder = current.next
+        }
+        finishOnce()
+    }
+
+    private func releaseTempBookmarks() {
+        for u in activeTempBookmarks {
+            u.stopAccessingSecurityScopedResource()
+        }
+        activeTempBookmarks.removeAll()
+    }
+
+    @objc private func handleManualClose() {
+        isFinished = true
+        stopLanDiscovery()
+        cancelActiveTransferTransport()
+        if let sDir = stagingDir {
+            try? FileManager.default.removeItem(at: sDir)
+            stagingDir = nil
+        }
+        completeExtension()
     }
 
     private func completeExtension() {
-        guard !didCompleteExtension else { return }
-        didCompleteExtension = true
+        stopLanDiscovery()
+        releaseTempBookmarks()
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
+    }
+}
+
+private extension NSLayoutConstraint {
+    func withPriority(_ priority: UILayoutPriority) -> NSLayoutConstraint {
+        self.priority = priority
+        return self
     }
 }

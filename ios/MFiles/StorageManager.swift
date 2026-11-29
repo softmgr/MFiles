@@ -77,7 +77,32 @@ final class StorageManager: ObservableObject {
         } else {
             self.hasValidAuthorizedFolder = true
             self.displayFolderPath = "我的iPhone/传送门"
+            Self.syncHostDocumentsPathToAppGroup()
         }
+    }
+
+    // MARK: - 同步默认目录配置至 App Group（供 Share.appex 直接写入）
+
+    private static func syncHostDocumentsPathToAppGroup() {
+        guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let markerUrl = groupUrl.appendingPathComponent("host_documents_path.txt")
+        try? docs.path.write(to: markerUrl, atomically: true, encoding: .utf8)
+        if let bm = try? docs.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            let bmUrl = groupUrl.appendingPathComponent("host_documents_bookmark.dat")
+            try? bm.write(to: bmUrl, options: .atomic)
+        }
+        let labelUrl = groupUrl.appendingPathComponent("default_save_label.txt")
+        try? "我的iPhone/传送门".write(to: labelUrl, atomically: true, encoding: .utf8)
+    }
+
+    private static func syncBookmarkToAppGroup(_ data: Data, displayLabel: String) {
+        guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return }
+        let bmUrl = groupUrl.appendingPathComponent("lc_folder_bookmark.dat")
+        try? data.write(to: bmUrl, options: .atomic)
+        let labelUrl = groupUrl.appendingPathComponent("default_save_label.txt")
+        try? displayLabel.write(to: labelUrl, atomically: true, encoding: .utf8)
     }
 
     // MARK: - LiveContainer 环境检测
@@ -111,7 +136,7 @@ final class StorageManager: ObservableObject {
         return false
     }
 
-    // MARK: - 书签持久化存储（原子文件 + UserDefaults 双写）
+    // MARK: - 书签持久化存储（原子文件 + UserDefaults + AppGroup 三写）
 
     private static var bookmarkFileUrl: URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -131,10 +156,15 @@ final class StorageManager: ObservableObject {
            !udData.isEmpty {
             return udData
         }
+        if let groupUrl = AppGroupLocator.sharedContainerURL(),
+           let grpData = try? Data(contentsOf: groupUrl.appendingPathComponent("lc_folder_bookmark.dat")),
+           !grpData.isEmpty {
+            return grpData
+        }
         return nil
     }
 
-    private func persistBookmarkData(_ data: Data) {
+    private func persistBookmarkData(_ data: Data, displayLabel: String) {
         lock.lock()
         cachedBookmarkData = data
         lock.unlock()
@@ -142,6 +172,7 @@ final class StorageManager: ObservableObject {
         if let fileUrl = Self.bookmarkFileUrl {
             try? data.write(to: fileUrl, options: .atomic)
         }
+        Self.syncBookmarkToAppGroup(data, displayLabel: displayLabel)
         UserDefaults.standard.set(data, forKey: bookmarkKey)
         UserDefaults.standard.synchronize()
     }
@@ -157,7 +188,10 @@ final class StorageManager: ObservableObject {
     // MARK: - 书签校验与目录授权
 
     func refreshAuthorizationState() {
-        guard isLiveContainer else { return }
+        guard isLiveContainer else {
+            Self.syncHostDocumentsPathToAppGroup()
+            return
+        }
         lock.lock()
         var data = cachedBookmarkData
         if data == nil {
@@ -200,6 +234,7 @@ final class StorageManager: ObservableObject {
         let targetDir = ensureMFilesSubdirectory(under: rootUrl)
         let label = formatDisplayPath(rootUrl: rootUrl, targetDir: targetDir)
         let dismissed = UserDefaults.standard.bool(forKey: bannerDismissedKey)
+        Self.syncBookmarkToAppGroup(bmData, displayLabel: label)
 
         updateUIState {
             self.hasValidAuthorizedFolder = true
@@ -236,7 +271,7 @@ final class StorageManager: ObservableObject {
             let targetDir = ensureMFilesSubdirectory(under: pickedUrl)
             let label = formatDisplayPath(rootUrl: pickedUrl, targetDir: targetDir)
 
-            persistBookmarkData(bmData)
+            persistBookmarkData(bmData, displayLabel: label)
             UserDefaults.standard.set(false, forKey: bannerDismissedKey)
             UserDefaults.standard.synchronize()
 
@@ -276,7 +311,7 @@ final class StorageManager: ObservableObject {
         }
     }
 
-    // MARK: - Share Extension 队列导入至默认写入目录
+    // MARK: - Share Extension 日志同步与兜底队列导入
 
     @discardableResult
     func importPendingSharedBatches(onLog: ((String) -> Void)? = nil) -> Int {
@@ -284,17 +319,36 @@ final class StorageManager: ObservableObject {
         defer { shareImportLock.unlock() }
 
         guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return 0 }
+        var importedTotal = 0
+
+        // 1. 消费 Share.appex 操作后留下的日志记录
+        let logsDir = groupUrl.appendingPathComponent("ShareLogs", isDirectory: true)
+        if let logFiles = try? FileManager.default.contentsOfDirectory(
+            at: logsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            let sortedLogs = logFiles.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for lf in sortedLogs {
+                if let text = try? String(contentsOf: lf, encoding: .utf8), !text.isEmpty {
+                    onLog?(text)
+                    importedTotal += 1
+                }
+                try? FileManager.default.removeItem(at: lf)
+            }
+        }
+
+        // 2. 处理回退到 ShareInbox 队列的待导入文件
         let inboxUrl = groupUrl.appendingPathComponent("ShareInbox", isDirectory: true)
         guard let batchDirs = try? FileManager.default.contentsOfDirectory(
             at: inboxUrl,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else {
-            return 0
+            return importedTotal
         }
 
-        var importedTotal = 0
-        for batchDir in batchDirs {
+        for batchDir in batchDirs where !batchDir.lastPathComponent.hasPrefix(".staging-") {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: batchDir.path, isDirectory: &isDir), isDir.boolValue else {
                 continue
@@ -422,7 +476,9 @@ final class StorageManager: ObservableObject {
                 relativeTo: nil
             ))
             if let newData = refreshed {
-                persistBookmarkData(newData)
+                let targetDir = ensureMFilesSubdirectory(under: url)
+                let label = formatDisplayPath(rootUrl: url, targetDir: targetDir)
+                persistBookmarkData(newData, displayLabel: label)
             }
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
