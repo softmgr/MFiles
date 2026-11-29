@@ -598,7 +598,7 @@ struct ContentView: View {
         .alert(isPresented: $showLcSetupAlert) {
             Alert(
                 title: Text("检测到运行于 LiveContainer"),
-                message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。"),
+                message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。\n\n提示：若点击「打开」无反应，请先在 LiveContainer 中长按本应用图标 →「设置」→ 开启「修复文件导入」。"),
                 primaryButton: .default(Text("去选择目录")) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                         presentNativeFolderPicker()
