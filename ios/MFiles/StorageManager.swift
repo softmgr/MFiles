@@ -152,6 +152,20 @@ final class StorageManager: ObservableObject {
         }
     }
 
+    /// 获取尚未迁移到外部目录的容器内暂存文件列表
+    func getPendingFallbackFiles() -> [URL] {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        return items.filter { url in
+            var isDir: ObjCBool = false
+            return url.pathExtension != "mfiles_part_tmp"
+                && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                && !isDir.boolValue
+        }
+    }
+
     // MARK: - 接收文件统一落盘入口
 
     /// 将临时区接收完毕的文件写入最终目标目录（兼容原生 Documents 与 LC 外部安全作用域目录）
@@ -246,7 +260,7 @@ final class StorageManager: ObservableObject {
     }
 
     private func ensureMFilesSubdirectory(under rootUrl: URL) -> URL {
-        // 如果用户直接选中了名为 MFiles 的文件夹，则不再套娃创建 MFiles/MFiles
+        // 如果用户直接选中了名为 MFiles 的目录，则不再套娃创建 MFiles/MFiles
         if rootUrl.lastPathComponent.caseInsensitiveCompare("MFiles") == .orderedSame {
             return rootUrl
         }

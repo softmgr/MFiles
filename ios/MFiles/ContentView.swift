@@ -28,7 +28,6 @@ struct ContentView: View {
     @State private var showTargetSheet = false
     @State private var showZoomedQr = false
     @State private var showLcSetupAlert = false
-    @State private var showFolderPicker = false
     @State private var hasCheckedLcOnLaunch = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
@@ -54,6 +53,36 @@ struct ContentView: View {
             if !active.pairCode.isEmpty {
                 codeInput = active.pairCode
             }
+        }
+    }
+
+    private func presentNativeFolderPicker() {
+        dismissKeyboard()
+        NativeFolderPicker.shared.present(
+            onPicked: { url in
+                if storage.saveAuthorizedRootFolder(url) {
+                    mgr.log("已绑定「文件」保存目录：\(storage.displayFolderPath)")
+                } else {
+                    mgr.log("绑定目录失败，请重新选择「下载」或「我的iPhone」下的目录")
+                }
+            },
+            onCancel: {
+                mgr.log("已取消目录选择")
+            }
+        )
+    }
+
+    private func exportPendingFallbackFiles() {
+        let files = storage.getPendingFallbackFiles()
+        guard !files.isEmpty else {
+            mgr.log("当前没有待导出的暂存文件")
+            return
+        }
+        NativeFileExporter.shared.export(urls: files) { _ in
+            for f in files {
+                try? FileManager.default.removeItem(at: f)
+            }
+            mgr.log("已将 \(files.count) 个暂存文件导出至「文件」App")
         }
     }
 
@@ -234,14 +263,26 @@ struct ContentView: View {
                 // LiveContainer 专属目录状态与一次性提示栏（原生环境不显示）
                 if storage.isLiveContainer {
                     if !storage.hasValidAuthorizedFolder {
+                        let fallbackCount = storage.getPendingFallbackFiles().count
                         HStack(spacing: 8) {
-                            Text("LC 容器模式：请先绑定「文件」保存目录")
+                            Text("LC 容器：未绑定「文件」保存目录")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                                 .lineLimit(1)
                             Spacer()
-                            Button("立即设置") {
-                                showFolderPicker = true
+                            if fallbackCount > 0 {
+                                Button("导出(\(fallbackCount))") {
+                                    exportPendingFallbackFiles()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.16))
+                                .foregroundColor(.accentColor)
+                                .cornerRadius(6)
+                            }
+                            Button("选择目录") {
+                                presentNativeFolderPicker()
                             }
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 10)
@@ -263,7 +304,7 @@ struct ContentView: View {
                                 .truncationMode(.middle)
                             Spacer()
                             Button("更改") {
-                                showFolderPicker = true
+                                presentNativeFolderPicker()
                             }
                             .font(.caption)
                             .foregroundColor(.accentColor)
@@ -417,6 +458,16 @@ struct ContentView: View {
             .onTapGesture {
                 dismissKeyboard()
             }
+            .alert(item: $peerToDelete) { target in
+                Alert(
+                    title: Text("确认删除配对"),
+                    message: Text("确定要删除已配对设备“\(target.name)”吗？删除后下次连接需要重新输入6位配对码。"),
+                    primaryButton: .destructive(Text("删除")) {
+                        mgr.forgetPeer(target.deviceId)
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            }
 
             // 浮动文件传输进度条（悬浮于主窗口底部，文件名全宽 + 进度条 + 居中大号中止按钮）
             if mgr.isTransferring {
@@ -544,38 +595,18 @@ struct ContentView: View {
                 }
             }
         }
-        .alert(item: $peerToDelete) { target in
+        .alert(isPresented: $showLcSetupAlert) {
             Alert(
-                title: Text("确认删除配对"),
-                message: Text("确定要删除已配对设备“\(target.name)”吗？删除后下次连接需要重新输入6位配对码。"),
-                primaryButton: .destructive(Text("删除")) {
-                    mgr.forgetPeer(target.deviceId)
+                title: Text("检测到运行于 LiveContainer"),
+                message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。"),
+                primaryButton: .default(Text("去选择目录")) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        presentNativeFolderPicker()
+                    }
                 },
-                secondaryButton: .cancel(Text("取消"))
+                secondaryButton: .cancel(Text("暂不设置"))
             )
         }
-        .background(
-            Color.clear
-                .alert(isPresented: $showLcSetupAlert) {
-                    Alert(
-                        title: Text("检测到运行于 LiveContainer"),
-                        message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的 iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」文件夹用于后续读写。"),
-                        primaryButton: .default(Text("去选择文件夹")) {
-                            showFolderPicker = true
-                        },
-                        secondaryButton: .cancel(Text("暂不设置"))
-                    )
-                }
-                .sheet(isPresented: $showFolderPicker) {
-                    FolderPicker { url in
-                        if storage.saveAuthorizedRootFolder(url) {
-                            mgr.log("已绑定「文件」保存目录：\(storage.displayFolderPath)")
-                        } else {
-                            mgr.log("绑定目录失败，请重新选择「下载」或「我的 iPhone」下的文件夹")
-                        }
-                    }
-                }
-        )
     }
 
     private func dispatchSend(urls: [URL], clip: String?) {
@@ -736,31 +767,77 @@ struct MultiFilePicker: UIViewControllerRepresentable {
     }
 }
 
-struct FolderPicker: UIViewControllerRepresentable {
-    var onPicked: (URL) -> Void
+final class NativeFolderPicker: NSObject, UIDocumentPickerDelegate {
+    static let shared = NativeFolderPicker()
+    private var onPicked: ((URL) -> Void)?
+    private var onCancel: (() -> Void)?
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+    func present(onPicked: @escaping (URL) -> Void, onCancel: (() -> Void)? = nil) {
+        guard let presenter = TopVCNavigator.topMostViewController() else {
+            TransferManager.shared.log("无法获取顶层视图控制器，打开目录选择器失败")
+            return
+        }
+        self.onPicked = onPicked
+        self.onCancel = onCancel
+
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
         picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
+        picker.shouldShowFileExtensions = true
+        picker.modalPresentationStyle = .formSheet
+        picker.delegate = self
+        presenter.present(picker, animated: true) {
+            TransferManager.shared.log("已弹出系统目录选择器，请选择目标目录后点击右上角「打开」")
+        }
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPicked: onPicked)
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPicked: (URL) -> Void
-        init(onPicked: @escaping (URL) -> Void) { self.onPicked = onPicked }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let first = urls.first {
-                onPicked(first)
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let picked = urls.first
+        let callback = onPicked
+        onPicked = nil
+        onCancel = nil
+        controller.dismiss(animated: true) {
+            if let url = picked {
+                callback?(url)
+            } else {
+                TransferManager.shared.log("系统目录选择器返回空路径")
             }
         }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        let callback = onCancel
+        onPicked = nil
+        onCancel = nil
+        controller.dismiss(animated: true) {
+            callback?()
+        }
+    }
+}
+
+final class NativeFileExporter: NSObject, UIDocumentPickerDelegate {
+    static let shared = NativeFileExporter()
+    private var onCompleted: (([URL]) -> Void)?
+
+    func export(urls: [URL], onCompleted: (([URL]) -> Void)? = nil) {
+        guard !urls.isEmpty, let presenter = TopVCNavigator.topMostViewController() else { return }
+        self.onCompleted = onCompleted
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+        picker.modalPresentationStyle = .formSheet
+        picker.delegate = self
+        presenter.present(picker, animated: true, completion: nil)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let cb = onCompleted
+        onCompleted = nil
+        controller.dismiss(animated: true) {
+            cb?(urls)
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        onCompleted = nil
+        controller.dismiss(animated: true, completion: nil)
     }
 }
 
