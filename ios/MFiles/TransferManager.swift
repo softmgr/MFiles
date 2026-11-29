@@ -1632,6 +1632,7 @@ final class TransferManager: ObservableObject {
         discoveryLock.unlock()
 
         session.recvLock.lock()
+        let hadIncompleteRecv = (session.recvTaskId != 0 || session.fileHandle != nil || session.tempFileUrl != nil)
         try? session.fileHandle?.close()
         session.fileHandle = nil
         if let leftoverTmp = session.tempFileUrl {
@@ -1640,6 +1641,15 @@ final class TransferManager: ObservableObject {
         }
         session.recvTaskId = 0
         session.recvLock.unlock()
+
+        if hadIncompleteRecv {
+            DispatchQueue.main.async {
+                self.isTransferring = false
+                if UIApplication.shared.applicationState == .background {
+                    self.performBackgroundSuspend()
+                }
+            }
+        }
 
         closeSessionTransport(session)
         if wasActive {
@@ -1736,11 +1746,17 @@ final class TransferManager: ObservableObject {
             self.appendU64BE(&beginPkt, taskId)
             self.appendU32BE(&beginPkt, UInt32(urls.count))
             self.appendU64BE(&beginPkt, totalBytes)
-            targets.forEach { _ = self.sendFrame(session: $0, plain: beginPkt) }
+            var anyBeginSent = false
+            for t in targets {
+                if self.sendFrame(session: t, plain: beginPkt) {
+                    anyBeginSent = true
+                }
+            }
 
             var sentBytes: UInt64 = 0
+            var sendFailed = !anyBeginSent
             for (idx, u) in urls.enumerated() {
-                if self.abortRequested { break }
+                if self.abortRequested || sendFailed { break }
                 guard let fh = try? FileHandle(forReadingFrom: u) else {
                     self.log("无法读取文件（已跳过）：\(u.lastPathComponent)")
                     continue
@@ -1779,6 +1795,7 @@ final class TransferManager: ObservableObject {
                     }
                     if !anySent {
                         fileOk = false
+                        sendFailed = true
                         break
                     }
                     offset += UInt64(chunk.count)
@@ -1786,6 +1803,7 @@ final class TransferManager: ObservableObject {
 
                     let pct = totalBytes > 0 ? Double(sentBytes) / Double(totalBytes) : 1.0
                     DispatchQueue.main.async {
+                        guard !self.abortRequested else { return }
                         self.isTransferring = true
                         self.progressLabel = "正在发送：\(u.lastPathComponent)"
                         self.progressValue = pct
@@ -1793,19 +1811,21 @@ final class TransferManager: ObservableObject {
                     if chunk.isEmpty { break }
                 }
                 try? fh.close()
-                if fileOk && !self.abortRequested {
+                if fileOk && !self.abortRequested && !sendFailed {
                     self.log("已发送文件：\(u.lastPathComponent)")
                 }
             }
 
-            var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
-            self.appendU64BE(&endPkt, taskId)
-            for t in targets {
-                self.sendAbortLock.lock()
-                let skipped = self.abortedSendTargetIds.contains(t.info.deviceId)
-                self.sendAbortLock.unlock()
-                if !skipped {
-                    _ = self.sendFrame(session: t, plain: endPkt)
+            if !sendFailed {
+                var endPkt = Data([self.abortRequested ? 0x07 : 0x06])
+                self.appendU64BE(&endPkt, taskId)
+                for t in targets {
+                    self.sendAbortLock.lock()
+                    let skipped = self.abortedSendTargetIds.contains(t.info.deviceId)
+                    self.sendAbortLock.unlock()
+                    if !skipped {
+                        _ = self.sendFrame(session: t, plain: endPkt)
+                    }
                 }
             }
 
@@ -1826,11 +1846,13 @@ final class TransferManager: ObservableObject {
             for u in urls where u.standardizedFileURL.path.hasPrefix(tmpPrefix) {
                 try? FileManager.default.removeItem(at: u)
             }
-            if !self.abortRequested {
+            if !self.abortRequested && !sendFailed {
                 self.triggerHaptic()
             }
             if self.abortRequested {
                 self.log(wasPeerAborted ? "对方中止了文件传输" : "已中止发送")
+            } else if sendFailed {
+                self.log("发送中断：目标设备已断开连接")
             } else {
                 self.log("文件发送完成（共 \(urls.count) 个）")
             }
@@ -1874,13 +1896,14 @@ final class TransferManager: ObservableObject {
                     _ = self.sendFrame(session: s, plain: pkt)
                 }
             }
-            DispatchQueue.main.async {
-                self.isTransferring = false
-                if UIApplication.shared.applicationState == .background {
-                    self.performBackgroundSuspend()
-                }
-            }
             log("已中止文件接收")
+        }
+
+        DispatchQueue.main.async {
+            self.isTransferring = false
+            if UIApplication.shared.applicationState == .background {
+                self.performBackgroundSuspend()
+            }
         }
     }
 

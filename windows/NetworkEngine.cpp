@@ -803,12 +803,24 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
     }
 
+    bool hadIncompleteRecv = false;
     {
         MutexGuard rlk(g_recvFileMutex);
+        hadIncompleteRecv = (session->recvTaskId != 0 || session->hWriteFile != INVALID_HANDLE_VALUE || !session->currentWritePath.empty());
         CloseSessionFile(*session, true);
         session->recvTaskId = 0;
         g_abortedRecvTaskIds.erase(session->info.deviceId);
     }
+    if (hadIncompleteRecv) {
+        {
+            MutexGuard plk(progressMutex_);
+            if (!progress_.isSending) {
+                progress_.active = false;
+            }
+        }
+        if (onProgressChanged) onProgressChanged();
+    }
+
     bool wasActive = false;
     {
         MutexGuard lk(sessionsMutex_);
@@ -1305,14 +1317,18 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         WriteU64BE(beginPkt, taskId);
         WriteU32BE(beginPkt, static_cast<uint32_t>(filePaths.size()));
         WriteU64BE(beginPkt, totalBytes);
-        for (auto& t : targets) SendEncryptedFrame(*t, beginPkt);
+        bool anyBeginSent = false;
+        for (auto& t : targets) {
+            if (SendEncryptedFrame(*t, beginPkt)) anyBeginSent = true;
+        }
 
         uint64_t sentBytes = 0;
         uint64_t startTick = GetTickCount64();
         std::vector<uint8_t> readBuf(MFilesConst::FILE_CHUNK_SIZE);
+        bool sendFailed = !anyBeginSent;
 
         for (uint32_t idx = 0; idx < static_cast<uint32_t>(filePaths.size()); ++idx) {
-            if (abortRequested_) break;
+            if (abortRequested_ || sendFailed) break;
             const auto& fullPath = filePaths[idx];
             size_t slash = fullPath.find_last_of(L"\\/");
             std::wstring wBaseName = (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
@@ -1363,6 +1379,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
                 }
                 if (!anySent) {
                     fileOk = false;
+                    sendFailed = true;
                     break;
                 }
                 offset += bytesRead;
@@ -1370,33 +1387,35 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
 
                 double elapsed = (GetTickCount64() - startTick) / 1000.0;
                 double speed = (elapsed > 0.05) ? (sentBytes / (1024.0 * 1024.0) / elapsed) : 0.0;
-                {
+                if (!abortRequested_) {
                     MutexGuard plk(progressMutex_);
                     progress_.currentFile = utf8Name;
                     progress_.transferredBytes = sentBytes;
                     progress_.speedMBps = speed;
                 }
-                if (onProgressChanged) onProgressChanged();
+                if (onProgressChanged && !abortRequested_) onProgressChanged();
 
                 if (bytesRead == 0) break;
             } while (offset < fileSize);
 
             CloseHandle(hFile);
-            if (fileOk && !abortRequested_) {
+            if (fileOk && !abortRequested_ && !sendFailed) {
                 AppendLog(L"已发送文件：" + wBaseName);
             }
         }
 
-        std::vector<uint8_t> endPkt;
-        endPkt.push_back(static_cast<uint8_t>(abortRequested_ ? PacketCmd::TaskAbort : PacketCmd::TaskEnd));
-        WriteU64BE(endPkt, taskId);
-        for (auto& t : targets) {
-            bool skipTarget = false;
-            {
-                MutexGuard salk(g_sendAbortMutex);
-                skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
+        if (!sendFailed) {
+            std::vector<uint8_t> endPkt;
+            endPkt.push_back(static_cast<uint8_t>(abortRequested_ ? PacketCmd::TaskAbort : PacketCmd::TaskEnd));
+            WriteU64BE(endPkt, taskId);
+            for (auto& t : targets) {
+                bool skipTarget = false;
+                {
+                    MutexGuard salk(g_sendAbortMutex);
+                    skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
+                }
+                if (!skipTarget) SendEncryptedFrame(*t, endPkt);
             }
-            if (!skipTarget) SendEncryptedFrame(*t, endPkt);
         }
 
         activeTaskId_ = 0;
@@ -1412,6 +1431,8 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
         }
         if (abortRequested_) {
             AppendLog(g_peerAbortedSend.load() ? L"对方中止了文件传输" : L"已中止文件发送");
+        } else if (sendFailed) {
+            AppendLog(L"发送中断：目标设备已断开连接");
         } else {
             AppendLog(L"文件发送完成");
         }
@@ -1447,15 +1468,14 @@ void NetworkEngine::AbortCurrentTransfer() {
             WriteU64BE(abortPkt, item.second);
             SendEncryptedFrame(*item.first, abortPkt);
         }
-        {
-            MutexGuard plk(progressMutex_);
-            if (!progress_.isSending) {
-                progress_.active = false;
-            }
-        }
         AppendLog(L"已中止文件接收");
-        if (onProgressChanged) onProgressChanged();
     }
+
+    {
+        MutexGuard plk(progressMutex_);
+        progress_.active = false;
+    }
+    if (onProgressChanged) onProgressChanged();
 }
 
 ProgressSnapshot NetworkEngine::GetProgress() const {

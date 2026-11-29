@@ -119,7 +119,8 @@ private enum ShareCrypto {
 final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private let frameMagic: UInt16 = 0x4D46
     private let maxFrameSize: UInt32 = 64 * 1024 * 1024
-    private let fileChunkSize: Int = 1024 * 1024
+    // App Extension 内存限制约 120MB，使用 256KB 分块配合 autoreleasepool 防止大文件发送时触发内存强杀
+    private let fileChunkSize: Int = 256 * 1024
     private let defaultTcpPort: UInt16 = 9527
     private let discoveryUdpPort: UInt16 = 9528
 
@@ -135,13 +136,16 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private var isPreparing = true
     private var isBusy = false
     private var isFinished = false
+    private var isSendAborted = false
     private var didStartPreparing = false
     private var udpFd: Int32 = -1
     private var activeNwConn: NWConnection?
     private var activeBsdFd: Int32 = -1
+    private let transportLock = NSLock()
     private var activeTempBookmarks: [URL] = []
 
     // UI 元素
+    private let shadowContainerView = UIView()
     private let cardView = UIView()
     private let subtitleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
@@ -149,6 +153,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private let statusSpinner = UIActivityIndicatorView(style: .medium)
     private let statusLabel = UILabel()
     private let progressView = UIProgressView(progressViewStyle: .default)
+    private let abortTransferButton = UIButton(type: .system)
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private var tableHeightConstraint: NSLayoutConstraint?
 
@@ -196,13 +201,22 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     // MARK: - 构建保存与发送选择面板
 
     private func setupUI() {
-        view.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+        // 保持扩展根视图透明，避免在系统 sheet 容器内产生上下截断的局部黑底框
+        view.backgroundColor = .clear
+
+        shadowContainerView.backgroundColor = .clear
+        shadowContainerView.layer.shadowColor = UIColor.black.cgColor
+        shadowContainerView.layer.shadowOpacity = 0.22
+        shadowContainerView.layer.shadowRadius = 18
+        shadowContainerView.layer.shadowOffset = CGSize(width: 0, height: 6)
+        shadowContainerView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(shadowContainerView)
 
         cardView.backgroundColor = .systemGroupedBackground
         cardView.layer.cornerRadius = 16
         cardView.clipsToBounds = true
         cardView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(cardView)
+        shadowContainerView.addSubview(cardView)
 
         // 顶部标题栏
         let headerView = UIView()
@@ -254,13 +268,23 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
 
+        abortTransferButton.setTitle("中止传送", for: .normal)
+        abortTransferButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+        abortTransferButton.setTitleColor(.systemRed, for: .normal)
+        abortTransferButton.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
+        abortTransferButton.layer.cornerRadius = 8
+        abortTransferButton.isHidden = true
+        abortTransferButton.addTarget(self, action: #selector(handleAbortSend), for: .touchUpInside)
+        abortTransferButton.translatesAutoresizingMaskIntoConstraints = false
+        abortTransferButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+
         let statusRow = UIStackView(arrangedSubviews: [statusSpinner, statusLabel])
         statusRow.axis = .horizontal
         statusRow.alignment = .center
         statusRow.spacing = 8
         statusRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let statusStack = UIStackView(arrangedSubviews: [statusRow, progressView])
+        let statusStack = UIStackView(arrangedSubviews: [statusRow, progressView, abortTransferButton])
         statusStack.axis = .vertical
         statusStack.spacing = 8
         statusStack.translatesAutoresizingMaskIntoConstraints = false
@@ -279,13 +303,18 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         self.tableHeightConstraint = hConstraint
 
         NSLayoutConstraint.activate([
-            cardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            cardView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            cardView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
-            cardView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
-            cardView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            cardView.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -36).withPriority(.defaultHigh),
-            cardView.heightAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.heightAnchor, constant: -32),
+            shadowContainerView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            shadowContainerView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            shadowContainerView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
+            shadowContainerView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
+            shadowContainerView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+            shadowContainerView.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -36).withPriority(.defaultHigh),
+            shadowContainerView.heightAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.heightAnchor, constant: -24),
+
+            cardView.topAnchor.constraint(equalTo: shadowContainerView.topAnchor),
+            cardView.bottomAnchor.constraint(equalTo: shadowContainerView.bottomAnchor),
+            cardView.leadingAnchor.constraint(equalTo: shadowContainerView.leadingAnchor),
+            cardView.trailingAnchor.constraint(equalTo: shadowContainerView.trailingAnchor),
 
             headerView.topAnchor.constraint(equalTo: cardView.topAnchor),
             headerView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
@@ -324,7 +353,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             hConstraint
         ])
 
-        showStatus(text: "正在读取分享内容...", style: .loading, progress: nil)
+        showStatus(text: "正在读取分享内容...", style: .loading, progress: nil, showAbort: false)
     }
 
     private func computePreferredTableHeight() -> CGFloat {
@@ -339,7 +368,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         case success
     }
 
-    private func showStatus(text: String, style: BannerStyle, progress: Float?) {
+    private func showStatus(text: String, style: BannerStyle, progress: Float?, showAbort: Bool = false) {
         statusBanner.isHidden = false
         statusLabel.text = text
         switch style {
@@ -362,12 +391,15 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         } else {
             progressView.isHidden = true
         }
+        abortTransferButton.isHidden = !showAbort
+        abortTransferButton.isEnabled = showAbort
     }
 
     private func hideStatus() {
         statusBanner.isHidden = true
         statusSpinner.stopAnimating()
         progressView.isHidden = true
+        abortTransferButton.isHidden = true
     }
 
     // MARK: - UITableViewDataSource & UITableViewDelegate
@@ -446,12 +478,12 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
     private func handleSaveToLocal() {
         guard let gUrl = groupUrl, let sDir = stagingDir, !stagedEntries.isEmpty else {
-            showStatus(text: "保存失败：分享缓存不可用", style: .error, progress: nil)
+            showStatus(text: "保存失败：分享缓存不可用", style: .error, progress: nil, showAbort: false)
             return
         }
         isBusy = true
         tableView.reloadData()
-        showStatus(text: "正在保存到传送门...", style: .loading, progress: nil)
+        showStatus(text: "正在保存到传送门...", style: .loading, progress: nil, showAbort: false)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -484,7 +516,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.isFinished = true
-                    self.showStatus(text: "已保存 \(savedCount) 个文件至 \(lastLabel)", style: .success, progress: nil)
+                    self.showStatus(text: "已保存 \(savedCount) 个文件至 \(lastLabel)", style: .success, progress: nil, showAbort: false)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                         self.completeExtension()
                     }
@@ -506,7 +538,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.tableView.reloadData()
-                    self.showStatus(text: "保存失败：无法写入共享队列", style: .error, progress: nil)
+                    self.showStatus(text: "保存失败：无法写入共享队列", style: .error, progress: nil, showAbort: false)
                 }
                 return
             }
@@ -514,7 +546,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             DispatchQueue.main.async {
                 self.isBusy = false
                 self.isFinished = true
-                self.showStatus(text: "正在打开传送门完成保存...", style: .loading, progress: nil)
+                self.showStatus(text: "正在打开传送门完成保存...", style: .loading, progress: nil, showAbort: false)
                 self.openHostApp {
                     self.completeExtension()
                 }
@@ -522,28 +554,29 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         }
     }
 
-    // MARK: - 动作 2：连接并发送至已配对设备
+    // MARK: - 动作 2：连接并发送至已配对设备（支持大文件低内存流式发送与中止传送）
 
     private func handleSendToPeer(_ peer: SharedPeerItem) {
         guard let sDir = stagingDir, !stagedEntries.isEmpty else {
-            showStatus(text: "发送失败：未找到待发送文件", style: .error, progress: nil)
+            showStatus(text: "发送失败：未找到待发送文件", style: .error, progress: nil, showAbort: false)
             return
         }
         guard let bridge = bridgeState else {
-            showStatus(text: "发送失败：请先打开一次「传送门」主程序初始化设备信息", style: .error, progress: nil)
+            showStatus(text: "发送失败：请先打开一次「传送门」主程序初始化设备信息", style: .error, progress: nil, showAbort: false)
             return
         }
 
         let targetIp = peer.ip.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetPort = peer.port > 0 ? peer.port : defaultTcpPort
         guard !targetIp.isEmpty else {
-            showStatus(text: "连接失败：目标设备 IP 地址无效，请重新选择", style: .error, progress: nil)
+            showStatus(text: "连接失败：目标设备 IP 地址无效，请重新选择", style: .error, progress: nil, showAbort: false)
             return
         }
 
         isBusy = true
+        isSendAborted = false
         tableView.reloadData()
-        showStatus(text: "正在连接 \(peer.name) (\(targetIp))...", style: .loading, progress: nil)
+        showStatus(text: "正在连接 \(peer.name) (\(targetIp))...", style: .loading, progress: nil, showAbort: true)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -561,16 +594,42 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             let nwRes = self.connectWithNetworkFramework(ip: targetIp, port: targetPort, timeoutSec: 4)
             if let c = nwRes.conn {
                 nwConn = c
+                self.transportLock.lock()
                 self.activeNwConn = c
+                self.transportLock.unlock()
             } else {
                 if !nwRes.errDesc.isEmpty { connectErrMsg = nwRes.errDesc }
                 let bsdRes = self.connectWithBsdTimeout(ip: targetIp, port: targetPort, timeoutSec: 3)
                 if bsdRes.fd >= 0 {
                     bsdFd = bsdRes.fd
+                    self.transportLock.lock()
                     self.activeBsdFd = bsdRes.fd
+                    self.transportLock.unlock()
                 } else if bsdRes.err != 0 {
                     connectErrMsg = String(cString: strerror(bsdRes.err))
                 }
+            }
+
+            let cleanupTransport = {
+                self.transportLock.lock()
+                self.activeNwConn = nil
+                self.activeBsdFd = -1
+                self.transportLock.unlock()
+                if let c = nwConn { c.cancel() }
+                if bsdFd >= 0 {
+                    Darwin.shutdown(bsdFd, SHUT_RDWR)
+                    Darwin.close(bsdFd)
+                }
+            }
+
+            if self.isSendAborted {
+                cleanupTransport()
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.tableView.reloadData()
+                    self.showStatus(text: "已中止连接，可重新选择目标", style: .error, progress: nil, showAbort: false)
+                }
+                return
             }
 
             guard nwConn != nil || bsdFd >= 0 else {
@@ -580,19 +639,14 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                     self.showStatus(
                         text: "连接失败：无法连接 \(peer.name)（\(connectErrMsg)），请重新选择",
                         style: .error,
-                        progress: nil
+                        progress: nil,
+                        showAbort: false
                     )
                 }
                 return
             }
 
             var nwRecvBuf = Data()
-            let cleanupTransport = {
-                if let c = nwConn { c.cancel() }
-                if bsdFd >= 0 { Darwin.close(bsdFd) }
-                self.activeNwConn = nil
-                self.activeBsdFd = -1
-            }
 
             // 2. 加密握手（0x01 请求 -> 0x02 应答）
             let idB = Data(bridge.deviceId.utf8)
@@ -612,13 +666,15 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                   let ack = self.recvEncryptedFrame(key: cryptoKey, nwConn: nwConn, fd: bsdFd, recvBuf: &nwRecvBuf),
                   ack.count >= 6, ack[0] == 0x02 else {
                 cleanupTransport()
+                let aborted = self.isSendAborted
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.tableView.reloadData()
                     self.showStatus(
-                        text: "握手失败：与 \(peer.name) 通信异常或密钥不匹配，请重新选择",
+                        text: aborted ? "已中止传送，可重新选择目标" : "握手失败：与 \(peer.name) 通信异常或密钥不匹配，请重新选择",
                         style: .error,
-                        progress: nil
+                        progress: nil,
+                        showAbort: false
                     )
                 }
                 return
@@ -634,13 +690,14 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                     self.showStatus(
                         text: "连接被拒绝：\(reason)，请重新选择",
                         style: .error,
-                        progress: nil
+                        progress: nil,
+                        showAbort: false
                     )
                 }
                 return
             }
 
-            // 3. 握手成功，立即发送所有文件
+            // 3. 握手成功，流式分块发送所有文件（每块包裹 autoreleasepool 防止扩展内存溢出）
             var filesToSend: [(url: URL, name: String, size: UInt64)] = []
             var totalBytes: UInt64 = 0
             for entry in self.stagedEntries {
@@ -662,15 +719,20 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.tableView.reloadData()
-                    self.showStatus(text: "发送失败：连接已断开，请重新选择", style: .error, progress: nil)
+                    self.showStatus(text: "发送失败：连接已断开，请重新选择", style: .error, progress: nil, showAbort: false)
                 }
                 return
             }
 
             var sentBytes: UInt64 = 0
             var sendSuccess = true
+            var lastUiTick: TimeInterval = 0
 
             for (idx, item) in filesToSend.enumerated() {
+                if self.isSendAborted {
+                    sendSuccess = false
+                    break
+                }
                 guard let fh = try? FileHandle(forReadingFrom: item.url) else {
                     sendSuccess = false
                     break
@@ -679,55 +741,86 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 var offset: UInt64 = 0
 
                 while true {
-                    let chunk = (try? fh.read(upToCount: self.fileChunkSize)) ?? Data()
-                    var pkt = Data([0x05])
-                    self.appendU64BE(&pkt, taskId)
-                    self.appendU32BE(&pkt, UInt32(idx))
-                    pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
-                    pkt.append(UInt8(nameBytes.count & 0xFF))
-                    pkt.append(nameBytes)
-                    self.appendU64BE(&pkt, item.size)
-                    self.appendU64BE(&pkt, offset)
-                    pkt.append(chunk)
+                    var shouldBreak = false
+                    autoreleasepool {
+                        if self.isSendAborted {
+                            sendSuccess = false
+                            shouldBreak = true
+                            return
+                        }
+                        let chunk: Data
+                        do {
+                            chunk = (try fh.read(upToCount: self.fileChunkSize)) ?? Data()
+                        } catch {
+                            sendSuccess = false
+                            shouldBreak = true
+                            return
+                        }
 
-                    if !self.sendEncryptedFrame(plain: pkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd) {
-                        sendSuccess = false
-                        break
+                        var pkt = Data([0x05])
+                        self.appendU64BE(&pkt, taskId)
+                        self.appendU32BE(&pkt, UInt32(idx))
+                        pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
+                        pkt.append(UInt8(nameBytes.count & 0xFF))
+                        pkt.append(nameBytes)
+                        self.appendU64BE(&pkt, item.size)
+                        self.appendU64BE(&pkt, offset)
+                        pkt.append(chunk)
+
+                        if !self.sendEncryptedFrame(plain: pkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd) {
+                            sendSuccess = false
+                            shouldBreak = true
+                            return
+                        }
+
+                        offset += UInt64(chunk.count)
+                        sentBytes += UInt64(chunk.count)
+
+                        let now = Date().timeIntervalSince1970
+                        if chunk.isEmpty || (now - lastUiTick >= 0.08) {
+                            lastUiTick = now
+                            let pct = totalBytes > 0 ? Float(sentBytes) / Float(totalBytes) : 1.0
+                            let pctInt = Int(min(max(pct * 100, 0), 100))
+                            DispatchQueue.main.async {
+                                if !self.isSendAborted {
+                                    self.showStatus(
+                                        text: "正在发送至 \(peer.name)：\(item.name) (\(pctInt)%)",
+                                        style: .loading,
+                                        progress: pct,
+                                        showAbort: true
+                                    )
+                                }
+                            }
+                        }
+
+                        if chunk.isEmpty {
+                            shouldBreak = true
+                        }
                     }
-
-                    offset += UInt64(chunk.count)
-                    sentBytes += UInt64(chunk.count)
-                    let pct = totalBytes > 0 ? Float(sentBytes) / Float(totalBytes) : 1.0
-                    let pctInt = Int(min(max(pct * 100, 0), 100))
-
-                    DispatchQueue.main.async {
-                        self.showStatus(
-                            text: "正在发送至 \(peer.name)：\(item.name) (\(pctInt)%)",
-                            style: .loading,
-                            progress: pct
-                        )
-                    }
-
-                    if chunk.isEmpty { break }
+                    if shouldBreak || !sendSuccess { break }
                 }
                 try? fh.close()
                 if !sendSuccess { break }
             }
 
-            var endPkt = Data([sendSuccess ? 0x06 : 0x07])
-            self.appendU64BE(&endPkt, taskId)
-            _ = self.sendEncryptedFrame(plain: endPkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd)
-            usleep(40_000)
+            if !self.isSendAborted {
+                var endPkt = Data([sendSuccess ? 0x06 : 0x07])
+                self.appendU64BE(&endPkt, taskId)
+                _ = self.sendEncryptedFrame(plain: endPkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd)
+                usleep(40_000)
+            }
             cleanupTransport()
 
-            guard sendSuccess else {
+            let wasAborted = self.isSendAborted
+            guard sendSuccess && !wasAborted else {
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.tableView.reloadData()
                     self.showStatus(
-                        text: "发送中断：与 \(peer.name) 的连接已断开，请重新选择",
+                        text: wasAborted ? "已中止传送，可重新选择目标" : "发送中断：与 \(peer.name) 的连接已断开，请重新选择",
                         style: .error,
-                        progress: nil
+                        progress: nil,
+                        showAbort: false
                     )
                 }
                 return
@@ -745,12 +838,20 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             DispatchQueue.main.async {
                 self.isBusy = false
                 self.isFinished = true
-                self.showStatus(text: "已成功发送至 \(peer.name)", style: .success, progress: 1.0)
+                self.showStatus(text: "已成功发送至 \(peer.name)", style: .success, progress: 1.0, showAbort: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                     self.completeExtension()
                 }
             }
         }
+    }
+
+    @objc private func handleAbortSend() {
+        guard isBusy, !isSendAborted else { return }
+        isSendAborted = true
+        abortTransferButton.isEnabled = false
+        statusLabel.text = "正在中止传送..."
+        cancelActiveTransferTransport()
     }
 
     // MARK: - 局域网实时发现（更新已配对设备最新 IP 与在线状态）
@@ -854,13 +955,19 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func cancelActiveTransferTransport() {
-        if let c = activeNwConn {
+        transportLock.lock()
+        let conn = activeNwConn
+        let fd = activeBsdFd
+        activeNwConn = nil
+        activeBsdFd = -1
+        transportLock.unlock()
+
+        if let c = conn {
             c.cancel()
-            activeNwConn = nil
         }
-        if activeBsdFd >= 0 {
-            Darwin.close(activeBsdFd)
-            activeBsdFd = -1
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
         }
     }
 
@@ -941,7 +1048,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         if !finished { finished = true }
         lock.unlock()
 
-        if waitRes == .timedOut || !ok {
+        if waitRes == .timedOut || !ok || isSendAborted {
             conn.cancel()
             return (nil, msg)
         }
@@ -996,6 +1103,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func sendRaw(_ data: Data, nwConn: NWConnection?, fd: Int32) -> Bool {
+        if isSendAborted { return false }
         if let conn = nwConn {
             let sem = DispatchSemaphore(value: 0)
             var ok = false
@@ -1004,13 +1112,14 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 sem.signal()
             })
             sem.wait()
-            return ok
+            return ok && !isSendAborted
         }
         guard fd >= 0 else { return false }
         return data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var sent = 0
             while sent < data.count {
+                if isSendAborted { return false }
                 let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
                 if n <= 0 { return false }
                 sent += n
@@ -1020,8 +1129,10 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func recvRaw(count: Int, nwConn: NWConnection?, fd: Int32, recvBuf: inout Data) -> Data? {
+        if isSendAborted { return nil }
         if let conn = nwConn {
             while true {
+                if isSendAborted { return nil }
                 if recvBuf.count >= count {
                     let out = Data(recvBuf.prefix(count))
                     recvBuf.removeFirst(count)
@@ -1040,7 +1151,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                     sem.signal()
                 }
                 sem.wait()
-                if failed { return nil }
+                if failed || isSendAborted { return nil }
                 if let c = chunk {
                     recvBuf.append(c)
                 } else {
@@ -1052,6 +1163,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         var buf = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {
+            if isSendAborted { return nil }
             let n = Darwin.recv(fd, &buf[got], count - got, 0)
             if n <= 0 { return nil }
             got += n
@@ -1097,7 +1209,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
                 ? "系统拒绝访问 App Group 共享容器"
                 : "插件未嵌入 App Group 权限声明"
-            showStatus(text: reason, style: .error, progress: nil)
+            showStatus(text: reason, style: .error, progress: nil, showAbort: false)
             return
         }
 
@@ -1142,7 +1254,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 try? FileManager.default.removeItem(at: sDir)
                 self.stagingDir = nil
                 self.subtitleLabel.text = "无可用文件"
-                self.showStatus(text: "未能读取到有效的文件内容", style: .error, progress: nil)
+                self.showStatus(text: "未能读取到有效的文件内容", style: .error, progress: nil, showAbort: false)
                 return
             }
 
@@ -1409,20 +1521,22 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             return
         }
         provider.loadObject(ofClass: UIImage.self) { object, _ in
-            guard let image = object as? UIImage,
-                  let jpegData = image.jpegData(compressionQuality: 0.95) else {
-                completion(nil)
-                return
-            }
-            let base = (provider.suggestedName?.isEmpty == false) ? provider.suggestedName! : "IMG_\(index + 1)"
-            let originalName = (base as NSString).pathExtension.isEmpty ? "\(base).jpg" : base
-            let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
-            let destUrl = stagingDir.appendingPathComponent(stagedName)
-            do {
-                try jpegData.write(to: destUrl, options: .atomic)
-                completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
-            } catch {
-                completion(nil)
+            autoreleasepool {
+                guard let image = object as? UIImage,
+                      let jpegData = image.jpegData(compressionQuality: 0.95) else {
+                    completion(nil)
+                    return
+                }
+                let base = (provider.suggestedName?.isEmpty == false) ? provider.suggestedName! : "IMG_\(index + 1)"
+                let originalName = (base as NSString).pathExtension.isEmpty ? "\(base).jpg" : base
+                let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
+                let destUrl = stagingDir.appendingPathComponent(stagedName)
+                do {
+                    try jpegData.write(to: destUrl, options: .atomic)
+                    completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
+                } catch {
+                    completion(nil)
+                }
             }
         }
     }
@@ -1488,6 +1602,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
     @objc private func handleManualClose() {
         isFinished = true
+        isSendAborted = true
         stopLanDiscovery()
         cancelActiveTransferTransport()
         if let sDir = stagingDir {

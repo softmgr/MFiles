@@ -572,9 +572,14 @@ class TransferService : Service() {
 
     private fun closeSession(sess: PeerSession) {
         sess.alive = false
+        var hadIncompleteRecv = false
         synchronized(sess.recvLock) {
+            hadIncompleteRecv = (sess.recvTaskId != 0L || sess.currentOutStream != null || sess.currentTempUri != null || sess.currentTempFile != null)
             finalizeOrDeleteDownload(sess, commit = false)
             sess.recvTaskId = 0L
+        }
+        if (hadIncompleteRecv) {
+            onProgressUpdated?.invoke(ProgressState(false))
         }
         try { sess.socket.close() } catch (_: Exception) {}
     }
@@ -1198,86 +1203,116 @@ class TransferService : Service() {
             val targets = targetIds.mapNotNull { sessions[it] }.filter { it.alive }
             if (targets.isEmpty()) return@execute
 
-            data class FileEntry(val uri: Uri, val name: String, val size: Long)
-            val entries = uris.map { uri ->
-                var name = "file.bin"
-                var size = 0L
-                contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val si = c.getColumnIndex(OpenableColumns.SIZE)
-                        if (ni >= 0) name = c.getString(ni) ?: name
-                        if (si >= 0) size = c.getLong(si)
-                    }
-                }
-                FileEntry(uri, name, size)
-            }
-            val totalBytes = entries.sumOf { it.size }
-            val taskId = System.currentTimeMillis()
-
-            activeSendTaskId = taskId
-            activeSendTargetIds.clear()
-            activeSendTargetIds.addAll(targets.map { it.info.deviceId })
-            abortedSendTargetIds.clear()
-            peerAbortedSend = false
-
-            val targetLabel = if (targets.size == 1) targets[0].info.ip else "${targets.size} 台设备"
-            log("开始向 $targetLabel 发送 ${entries.size} 个文件")
-
-            val beginPkt = ByteBuffer.allocate(21).apply {
-                put(0x04); putLong(taskId); putInt(entries.size); putLong(totalBytes)
-            }.array()
-            targets.forEach { sendEncryptedFrame(it, beginPkt) }
-
-            var sentBytes = 0L
-            val buf = ByteArray(Constants.FILE_CHUNK_SIZE)
-            for ((idx, entry) in entries.withIndex()) {
-                if (abortRequested.get()) break
-                val nameBytes = entry.name.toByteArray(Charsets.UTF_8)
-                var offset = 0L
-                contentResolver.openInputStream(entry.uri)?.use { ins ->
-                    while (!abortRequested.get()) {
-                        val n = ins.read(buf)
-                        val readLen = if (n < 0) 0 else n
-                        val pkt = ByteBuffer.allocate(31 + nameBytes.size + readLen).apply {
-                            put(0x05)
-                            putLong(taskId)
-                            putInt(idx)
-                            putShort(nameBytes.size.toShort())
-                            put(nameBytes)
-                            putLong(entry.size)
-                            putLong(offset)
-                            if (readLen > 0) put(buf, 0, readLen)
-                        }.array()
-                        targets.forEach {
-                            if (!abortedSendTargetIds.contains(it.info.deviceId)) {
-                                sendEncryptedFrame(it, pkt)
-                            }
+            var sendFailed = false
+            try {
+                data class FileEntry(val uri: Uri, val name: String, val size: Long)
+                val entries = uris.map { uri ->
+                    var name = "file.bin"
+                    var size = 0L
+                    contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val si = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (ni >= 0) name = c.getString(ni) ?: name
+                            if (si >= 0) size = c.getLong(si)
                         }
-                        offset += readLen
-                        sentBytes += readLen
-                        val pct = if (totalBytes > 0) ((sentBytes * 100) / totalBytes).toInt() else 100
-                        onProgressUpdated?.invoke(ProgressState(true, true, "发送：${entry.name}", pct))
-                        if (n <= 0) break
                     }
-                    if (!abortRequested.get()) {
-                        log("已发送文件：${entry.name}")
-                    }
-                } ?: log("无法读取文件（已跳过）：${entry.name}")
-            }
+                    FileEntry(uri, name, size)
+                }
+                val totalBytes = entries.sumOf { it.size }
+                val taskId = System.currentTimeMillis()
 
-            val endCmd: Byte = if (abortRequested.get()) 0x07 else 0x06
-            val endPkt = ByteBuffer.allocate(9).apply { put(endCmd); putLong(taskId) }.array()
-            targets.forEach { sendEncryptedFrame(it, endPkt) }
-            onProgressUpdated?.invoke(ProgressState(false))
-            if (!abortRequested.get()) triggerHaptic()
-            activeSendTaskId = 0L
-            activeSendTargetIds.clear()
-            abortedSendTargetIds.clear()
-            if (abortRequested.get()) {
-                log(if (peerAbortedSend) "对方中止了文件传输" else "已中止发送")
-            } else {
-                log("文件发送完成（共 ${entries.size} 个）")
+                activeSendTaskId = taskId
+                activeSendTargetIds.clear()
+                activeSendTargetIds.addAll(targets.map { it.info.deviceId })
+                abortedSendTargetIds.clear()
+                peerAbortedSend = false
+
+                val targetLabel = if (targets.size == 1) targets[0].info.ip else "${targets.size} 台设备"
+                log("开始向 $targetLabel 发送 ${entries.size} 个文件")
+
+                val beginPkt = ByteBuffer.allocate(21).apply {
+                    put(0x04); putLong(taskId); putInt(entries.size); putLong(totalBytes)
+                }.array()
+                var anyBeginSent = false
+                targets.forEach {
+                    if (sendEncryptedFrame(it, beginPkt)) anyBeginSent = true
+                }
+                if (!anyBeginSent) {
+                    sendFailed = true
+                    log("发送中断：目标设备已断开连接")
+                    return@execute
+                }
+
+                var sentBytes = 0L
+                val buf = ByteArray(Constants.FILE_CHUNK_SIZE)
+                for ((idx, entry) in entries.withIndex()) {
+                    if (abortRequested.get() || sendFailed) break
+                    val nameBytes = entry.name.toByteArray(Charsets.UTF_8)
+                    var offset = 0L
+                    var fileOk = true
+                    contentResolver.openInputStream(entry.uri)?.use { ins ->
+                        while (!abortRequested.get()) {
+                            val n = ins.read(buf)
+                            val readLen = if (n < 0) 0 else n
+                            val pkt = ByteBuffer.allocate(31 + nameBytes.size + readLen).apply {
+                                put(0x05)
+                                putLong(taskId)
+                                putInt(idx)
+                                putShort(nameBytes.size.toShort())
+                                put(nameBytes)
+                                putLong(entry.size)
+                                putLong(offset)
+                                if (readLen > 0) put(buf, 0, readLen)
+                            }.array()
+                            var anySent = false
+                            targets.forEach {
+                                if (!abortedSendTargetIds.contains(it.info.deviceId)) {
+                                    if (sendEncryptedFrame(it, pkt)) {
+                                        anySent = true
+                                    }
+                                }
+                            }
+                            if (!anySent) {
+                                fileOk = false
+                                sendFailed = true
+                                break
+                            }
+                            offset += readLen
+                            sentBytes += readLen
+                            val pct = if (totalBytes > 0) ((sentBytes * 100) / totalBytes).toInt() else 100
+                            if (!abortRequested.get()) {
+                                onProgressUpdated?.invoke(ProgressState(true, true, "发送：${entry.name}", pct))
+                            }
+                            if (n <= 0) break
+                        }
+                        if (fileOk && !abortRequested.get() && !sendFailed) {
+                            log("已发送文件：${entry.name}")
+                        }
+                    } ?: log("无法读取文件（已跳过）：${entry.name}")
+                }
+
+                if (!sendFailed) {
+                    val endCmd: Byte = if (abortRequested.get()) 0x07 else 0x06
+                    val endPkt = ByteBuffer.allocate(9).apply { put(endCmd); putLong(taskId) }.array()
+                    targets.forEach { sendEncryptedFrame(it, endPkt) }
+                }
+
+                if (!abortRequested.get() && !sendFailed) {
+                    triggerHaptic()
+                }
+                when {
+                    abortRequested.get() -> log(if (peerAbortedSend) "对方中止了文件传输" else "已中止发送")
+                    sendFailed -> log("发送中断：目标设备已断开连接")
+                    else -> log("文件发送完成（共 ${entries.size} 个）")
+                }
+            } catch (e: Exception) {
+                log("文件发送异常：${e.message}")
+            } finally {
+                activeSendTaskId = 0L
+                activeSendTargetIds.clear()
+                abortedSendTargetIds.clear()
+                onProgressUpdated?.invoke(ProgressState(false))
             }
         }
     }
@@ -1310,9 +1345,10 @@ class TransferService : Service() {
                     sendEncryptedFrame(sess, abortPkt)
                 }
             }
-            onProgressUpdated?.invoke(ProgressState(false))
             log("已中止文件接收")
         }
+
+        onProgressUpdated?.invoke(ProgressState(false))
     }
 
     fun getConnectedPeers(): List<PeerInfo> = sessions.values.filter { it.alive }.map { it.info }
