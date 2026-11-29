@@ -1,0 +1,326 @@
+// StorageManager.swift
+import Foundation
+import MachO
+import UIKit
+import UniformTypeIdentifiers
+
+final class StorageManager: ObservableObject {
+    static let shared = StorageManager()
+
+    /// 当前是否运行在 LiveContainer 容器中
+    let isLiveContainer: Bool
+
+    @Published private(set) var hasValidAuthorizedFolder: Bool = false
+    @Published private(set) var displayFolderPath: String = "我的iPhone/传送门"
+    @Published var showOneTimeBoundBanner: Bool = false
+
+    private let bookmarkKey = "mfiles_lc_folder_bookmark_v1"
+    private let bannerDismissedKey = "mfiles_lc_folder_banner_dismissed_v1"
+    private let lock = NSLock()
+    private var cachedBookmarkData: Data?
+
+    private init() {
+        let inLC = Self.detectLiveContainer()
+        self.isLiveContainer = inLC
+        if inLC {
+            self.cachedBookmarkData = UserDefaults.standard.data(forKey: bookmarkKey)
+            self.refreshAuthorizationState()
+        } else {
+            self.hasValidAuthorizedFolder = true
+            self.displayFolderPath = "我的iPhone/传送门"
+        }
+    }
+
+    // MARK: - LiveContainer 环境检测
+
+    private static func detectLiveContainer() -> Bool {
+        // 1. 宿主 ObjC 运行时类检测
+        let hostClasses = ["LCSharedUtils", "LCAppInfo", "LCMachOUtils"]
+        if hostClasses.contains(where: { NSClassFromString($0) != nil }) {
+            return true
+        }
+        // 2. LC 注入的进程环境变量
+        if ProcessInfo.processInfo.environment.keys.contains(where: { $0.hasPrefix("LC_") }) {
+            return true
+        }
+        // 3. 沙盒路径嵌套特征（含开启「共享 App」时的 AppGroup 路径）
+        let home = NSHomeDirectory()
+        let bundle = Bundle.main.bundlePath
+        if home.contains("LiveContainer") || home.contains("/Shared/AppGroup/") || bundle.contains("LiveContainer") {
+            return true
+        }
+        // 4. dyld 加载镜像列表检测
+        let count = _dyld_image_count()
+        for i in 0..<count {
+            if let cName = _dyld_get_image_name(i) {
+                let name = String(cString: cName)
+                if name.contains("LiveContainer") || name.contains("TweakLoader") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // MARK: - 书签校验与目录授权
+
+    func refreshAuthorizationState() {
+        guard isLiveContainer else { return }
+        lock.lock()
+        let data = cachedBookmarkData
+        lock.unlock()
+
+        guard let bmData = data, let rootUrl = resolveBookmark(bmData) else {
+            DispatchQueue.main.async {
+                self.hasValidAuthorizedFolder = false
+                self.displayFolderPath = "未绑定外部目录"
+            }
+            return
+        }
+
+        let accessed = rootUrl.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { rootUrl.stopAccessingSecurityScopedResource() }
+        }
+
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: rootUrl.path, isDirectory: &isDir) && isDir.boolValue
+        if !exists {
+            DispatchQueue.main.async {
+                self.hasValidAuthorizedFolder = false
+                self.displayFolderPath = "授权目录已失效"
+            }
+            return
+        }
+
+        let targetDir = ensureMFilesSubdirectory(under: rootUrl)
+        let label = formatDisplayPath(rootUrl: rootUrl, targetDir: targetDir)
+        let dismissed = UserDefaults.standard.bool(forKey: bannerDismissedKey)
+
+        DispatchQueue.main.async {
+            self.hasValidAuthorizedFolder = true
+            self.displayFolderPath = label
+            if !dismissed {
+                self.showOneTimeBoundBanner = true
+            }
+        }
+    }
+
+    /// 保存用户在系统目录选择器中选定的父目录，并自动创建 MFiles 子目录
+    @discardableResult
+    func saveAuthorizedRootFolder(_ pickedUrl: URL) -> Bool {
+        let accessed = pickedUrl.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { pickedUrl.stopAccessingSecurityScopedResource() }
+        }
+
+        do {
+            // iOS 上使用 .minimalBookmark 即可自动包含安全作用域权限
+            let bmData = try pickedUrl.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            let targetDir = ensureMFilesSubdirectory(under: pickedUrl)
+            let label = formatDisplayPath(rootUrl: pickedUrl, targetDir: targetDir)
+
+            lock.lock()
+            cachedBookmarkData = bmData
+            lock.unlock()
+
+            UserDefaults.standard.set(bmData, forKey: bookmarkKey)
+            UserDefaults.standard.set(false, forKey: bannerDismissedKey)
+
+            // 若授权前有暂存在容器 Documents 的文件，自动迁移到外部 MFiles 目录
+            migratePendingFallbackFiles(to: targetDir)
+
+            DispatchQueue.main.async {
+                self.hasValidAuthorizedFolder = true
+                self.displayFolderPath = label
+                self.showOneTimeBoundBanner = true
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func dismissOneTimeBanner() {
+        UserDefaults.standard.set(true, forKey: bannerDismissedKey)
+        DispatchQueue.main.async {
+            self.showOneTimeBoundBanner = false
+        }
+    }
+
+    // MARK: - 接收文件统一落盘入口
+
+    /// 将临时区接收完毕的文件写入最终目标目录（兼容原生 Documents 与 LC 外部安全作用域目录）
+    func commitReceivedFile(
+        fromTempUrl tempUrl: URL,
+        originalName: String,
+        onLog: ((String) -> Void)? = nil
+    ) -> (savedName: String, locationLabel: String)? {
+        let sanitizedName = sanitizeIncomingFileName(originalName, onLog: onLog)
+
+        // 1. 原生环境：直接写入 App 自身 Documents
+        if !isLiveContainer {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+            let destUrl = uniqueFileUrl(in: docs, fileName: sanitizedName)
+            do {
+                try FileManager.default.moveItem(at: tempUrl, to: destUrl)
+                return (destUrl.lastPathComponent, "我的iPhone/传送门")
+            } catch {
+                try? FileManager.default.removeItem(at: tempUrl)
+                return nil
+            }
+        }
+
+        // 2. LC 环境：解析书签并写入用户授权的 <目录>/MFiles
+        lock.lock()
+        let bmData = cachedBookmarkData
+        lock.unlock()
+
+        if let data = bmData, let rootUrl = resolveBookmark(data) {
+            let accessed = rootUrl.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { rootUrl.stopAccessingSecurityScopedResource() }
+            }
+
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: rootUrl.path, isDirectory: &isDir), isDir.boolValue {
+                let targetDir = ensureMFilesSubdirectory(under: rootUrl)
+                let destUrl = uniqueFileUrl(in: targetDir, fileName: sanitizedName)
+                let label = formatDisplayPath(rootUrl: rootUrl, targetDir: targetDir)
+
+                if writeCoordinatedFile(from: tempUrl, to: destUrl) {
+                    return (destUrl.lastPathComponent, label)
+                }
+            }
+        }
+
+        // 3. 兜底：若用户在 LC 中尚未授权外部目录，先暂存至容器 Documents 避免丢包，并提示绑定
+        DispatchQueue.main.async {
+            self.hasValidAuthorizedFolder = false
+        }
+        let fallbackDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: fallbackDocs, withIntermediateDirectories: true)
+        let fallbackUrl = uniqueFileUrl(in: fallbackDocs, fileName: sanitizedName)
+        do {
+            try FileManager.default.moveItem(at: tempUrl, to: fallbackUrl)
+            onLog?("提示：尚未绑定「文件」外部目录，文件已暂存至容器内部，请点击上方提示绑定目录")
+            return (fallbackUrl.lastPathComponent, "LC容器内部暂存")
+        } catch {
+            try? FileManager.default.removeItem(at: tempUrl)
+            return nil
+        }
+    }
+
+    // MARK: - 内部辅助方法
+
+    private func resolveBookmark(_ data: Data) -> URL? {
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return nil
+        }
+        if isStale {
+            let accessed = url.startAccessingSecurityScopedResource()
+            if let refreshed = try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                lock.lock()
+                cachedBookmarkData = refreshed
+                lock.unlock()
+                UserDefaults.standard.set(refreshed, forKey: bookmarkKey)
+            }
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        return url
+    }
+
+    private func ensureMFilesSubdirectory(under rootUrl: URL) -> URL {
+        // 如果用户直接选中了名为 MFiles 的文件夹，则不再套娃创建 MFiles/MFiles
+        if rootUrl.lastPathComponent.caseInsensitiveCompare("MFiles") == .orderedSame {
+            return rootUrl
+        }
+        let sub = rootUrl.appendingPathComponent("MFiles", isDirectory: true)
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: sub.path, isDirectory: &isDir) || !isDir.boolValue {
+            try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        }
+        return sub
+    }
+
+    private func formatDisplayPath(rootUrl: URL, targetDir: URL) -> String {
+        let rootName = rootUrl.lastPathComponent
+        if rootUrl.standardizedFileURL == targetDir.standardizedFileURL {
+            return rootName
+        }
+        return "\(rootName)/\(targetDir.lastPathComponent)"
+    }
+
+    /// 使用 NSFileCoordinator 写入外部目录，确保系统「文件」App 实时刷新可见
+    private func writeCoordinatedFile(from srcUrl: URL, to destUrl: URL) -> Bool {
+        var coordError: NSError?
+        var writeOk = false
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: destUrl, options: .forReplacing, error: &coordError) { target in
+            do {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+                try FileManager.default.copyItem(at: srcUrl, to: target)
+                try? FileManager.default.removeItem(at: srcUrl)
+                writeOk = true
+            } catch {
+                writeOk = false
+            }
+        }
+        return writeOk && coordError == nil
+    }
+
+    private func migratePendingFallbackFiles(to targetDir: URL) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items where item.pathExtension != "mfiles_part_tmp" {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), !isDir.boolValue {
+                let dest = uniqueFileUrl(in: targetDir, fileName: item.lastPathComponent)
+                _ = writeCoordinatedFile(from: item, to: dest)
+            }
+        }
+    }
+
+    private func sanitizeIncomingFileName(_ baseName: String, onLog: ((String) -> Void)?) -> String {
+        var clean = baseName.isEmpty ? "received.bin" : baseName
+        // iOS 「文件」 会自动隐藏以 "." 开头的文件，自动转为 "_." 前缀
+        if clean.hasPrefix(".") {
+            let trimmed = String(clean.drop(while: { $0 == "." }))
+            clean = trimmed.isEmpty ? "dotfile.bin" : "_.\(trimmed)"
+            onLog?("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在「文件」中查看")
+        }
+        return clean
+    }
+
+    private func uniqueFileUrl(in directory: URL, fileName: String) -> URL {
+        var url = directory.appendingPathComponent(fileName)
+        var idx = 1
+        while FileManager.default.fileExists(atPath: url.path) {
+            let stem = (fileName as NSString).deletingPathExtension
+            let ext = (fileName as NSString).pathExtension
+            let next = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            url = directory.appendingPathComponent(next)
+            idx += 1
+        }
+        return url
+    }
+}

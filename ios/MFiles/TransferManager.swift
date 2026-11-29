@@ -243,10 +243,15 @@ final class TransferManager: ObservableObject {
         }
 
         DispatchQueue.global(qos: .background).async {
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            if let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
-                for item in items where item.pathExtension == "mfiles_part_tmp" {
-                    try? FileManager.default.removeItem(at: item)
+            let dirs = [
+                FileManager.default.temporaryDirectory,
+                FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            ]
+            for dir in dirs {
+                if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    for item in items where item.pathExtension == "mfiles_part_tmp" {
+                        try? FileManager.default.removeItem(at: item)
+                    }
                 }
             }
         }
@@ -1471,20 +1476,21 @@ final class TransferManager: ObservableObject {
                         try? oldFh.close()
                         session.fileHandle = nil
                         if let tmpUrl = session.tempFileUrl {
-                            let finalUrl = uniqueSaveUrl(baseName: session.savedFileName.isEmpty ? "received.bin" : session.savedFileName)
-                            do {
-                                try FileManager.default.moveItem(at: tmpUrl, to: finalUrl)
-                                log("文件已保存至“文件”（我的iPhone/MFiles）：\(finalUrl.lastPathComponent)")
-                            } catch {
-                                try? FileManager.default.removeItem(at: tmpUrl)
+                            let orig = session.savedFileName.isEmpty ? "received.bin" : session.savedFileName
+                            if let saved = StorageManager.shared.commitReceivedFile(
+                                fromTempUrl: tmpUrl,
+                                originalName: orig,
+                                onLog: { [weak self] msg in self?.log(msg) }
+                            ) {
+                                log("文件已保存至「文件」（\(saved.locationLabel)）：\(saved.savedName)")
                             }
                             session.tempFileUrl = nil
                         }
                     }
                     session.recvFileIdx = fileIdx
-                    let targetFinalUrl = uniqueSaveUrl(baseName: baseName)
-                    session.savedFileName = targetFinalUrl.lastPathComponent
-                    let tmpUrl = targetFinalUrl.appendingPathExtension("mfiles_part_tmp")
+                    session.savedFileName = baseName
+                    let tmpUrl = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(UUID().uuidString).mfiles_part_tmp")
                     try? FileManager.default.removeItem(at: tmpUrl)
                     session.tempFileUrl = tmpUrl
                     FileManager.default.createFile(atPath: tmpUrl.path, contents: nil)
@@ -1517,15 +1523,14 @@ final class TransferManager: ObservableObject {
                 session.savedFileName = ""
                 session.recvFileIdx = UInt32.max
                 session.recvTaskId = 0
-                var committedName = fallbackName
+                var committedInfo: (savedName: String, locationLabel: String)?
                 if let tmpUrl = session.tempFileUrl {
-                    let finalUrl = uniqueSaveUrl(baseName: fallbackName.isEmpty ? "received.bin" : fallbackName)
-                    do {
-                        try FileManager.default.moveItem(at: tmpUrl, to: finalUrl)
-                        committedName = finalUrl.lastPathComponent
-                    } catch {
-                        try? FileManager.default.removeItem(at: tmpUrl)
-                    }
+                    let orig = fallbackName.isEmpty ? "received.bin" : fallbackName
+                    committedInfo = StorageManager.shared.commitReceivedFile(
+                        fromTempUrl: tmpUrl,
+                        originalName: orig,
+                        onLog: { [weak self] msg in self?.log(msg) }
+                    )
                     session.tempFileUrl = nil
                 }
                 session.recvLock.unlock()
@@ -1537,8 +1542,8 @@ final class TransferManager: ObservableObject {
                 }
                 triggerHaptic()
                 wakeScreenOnceOnReceive()
-                if !committedName.isEmpty {
-                    log("文件已保存至“文件”（我的iPhone/MFiles）：\(committedName)")
+                if let info = committedInfo {
+                    log("文件已保存至「文件」（\(info.locationLabel)）：\(info.savedName)")
                 }
             } else if cmd == 0x07 {
                 let pktTaskId = pkt.count >= 9 ? readU64BE(pkt, 1) : 0
@@ -1636,11 +1641,11 @@ final class TransferManager: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
         var clean = baseName.isEmpty ? "received.bin" : baseName
-        // iOS “文件” 会自动隐藏以 "." 开头的文件导致无法查看或删除，自动转为 "_." 前缀
+        // iOS 「文件」 会自动隐藏以 "." 开头的文件导致无法查看或删除，自动转为 "_." 前缀
         if clean.hasPrefix(".") {
             let trimmed = String(clean.drop(while: { $0 == "." }))
             clean = trimmed.isEmpty ? "dotfile.bin" : "_.\(trimmed)"
-            log("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在“文件”中查看")
+            log("已自动将隐藏文件“\(baseName)”重命名为“\(clean)”以便在「文件」中查看")
         }
         var url = docs.appendingPathComponent(clean)
         var idx = 1
@@ -1801,6 +1806,10 @@ final class TransferManager: ObservableObject {
                 if UIApplication.shared.applicationState == .background {
                     self.performBackgroundSuspend()
                 }
+            }
+            let tmpPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path
+            for u in urls where u.standardizedFileURL.path.hasPrefix(tmpPrefix) {
+                try? FileManager.default.removeItem(at: u)
             }
             if !self.abortRequested {
                 self.triggerHaptic()

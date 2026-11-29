@@ -20,12 +20,16 @@ private enum TopVCNavigator {
 
 struct ContentView: View {
     @ObservedObject var mgr = TransferManager.shared
+    @ObservedObject private var storage = StorageManager.shared
     @State private var ipInput = ""
     @State private var codeInput = ""
     @State private var focusCodeField = false
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showZoomedQr = false
+    @State private var showLcSetupAlert = false
+    @State private var showFolderPicker = false
+    @State private var hasCheckedLcOnLaunch = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
@@ -224,6 +228,56 @@ struct ContentView: View {
                                 RoundedRectangle(cornerRadius: 8)
                                     .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
                             )
+                    }
+                }
+
+                // LiveContainer 专属目录状态与一次性提示栏（原生环境不显示）
+                if storage.isLiveContainer {
+                    if !storage.hasValidAuthorizedFolder {
+                        HStack(spacing: 8) {
+                            Text("LC 容器模式：请先绑定「文件」保存目录")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("立即设置") {
+                                showFolderPicker = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.18))
+                            .foregroundColor(.orange)
+                            .cornerRadius(6)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(8)
+                    } else if storage.showOneTimeBoundBanner {
+                        HStack(spacing: 8) {
+                            Text("已绑定「文件」目录：\(storage.displayFolderPath)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("更改") {
+                                showFolderPicker = true
+                            }
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+
+                            Button("知道了") {
+                                storage.dismissOneTimeBanner()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(8)
                     }
                 }
 
@@ -434,6 +488,15 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn
             mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
+            if !hasCheckedLcOnLaunch {
+                hasCheckedLcOnLaunch = true
+                storage.refreshAuthorizationState()
+                if storage.isLiveContainer && !storage.hasValidAuthorizedFolder {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        showLcSetupAlert = true
+                    }
+                }
+            }
         }
         .onChange(of: mgr.keepScreenOn) { newVal in
             UIApplication.shared.isIdleTimerDisabled = newVal
@@ -491,6 +554,28 @@ struct ContentView: View {
                 secondaryButton: .cancel(Text("取消"))
             )
         }
+        .background(
+            Color.clear
+                .alert(isPresented: $showLcSetupAlert) {
+                    Alert(
+                        title: Text("检测到运行于 LiveContainer"),
+                        message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的 iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」文件夹用于后续读写。"),
+                        primaryButton: .default(Text("去选择文件夹")) {
+                            showFolderPicker = true
+                        },
+                        secondaryButton: .cancel(Text("暂不设置"))
+                    )
+                }
+                .sheet(isPresented: $showFolderPicker) {
+                    FolderPicker { url in
+                        if storage.saveAuthorizedRootFolder(url) {
+                            mgr.log("已绑定「文件」保存目录：\(storage.displayFolderPath)")
+                        } else {
+                            mgr.log("绑定目录失败，请重新选择「下载」或「我的 iPhone」下的文件夹")
+                        }
+                    }
+                }
+        )
     }
 
     private func dispatchSend(urls: [URL], clip: String?) {
@@ -647,6 +732,34 @@ struct MultiFilePicker: UIViewControllerRepresentable {
         init(onPicked: @escaping ([URL]) -> Void) { self.onPicked = onPicked }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             onPicked(urls)
+        }
+    }
+}
+
+struct FolderPicker: UIViewControllerRepresentable {
+    var onPicked: (URL) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPicked: (URL) -> Void
+        init(onPicked: @escaping (URL) -> Void) { self.onPicked = onPicked }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let first = urls.first {
+                onPicked(first)
+            }
         }
     }
 }
