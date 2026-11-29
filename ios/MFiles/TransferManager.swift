@@ -258,7 +258,7 @@ final class TransferManager: ObservableObject {
             }
         }
         refreshLocalNetworkInfoIfNeeded()
-        log("\(Constants.APP_NAME) \(Constants.APP_VERSION) 服务已启动，本机固定配对码：\(identity.pairCode)")
+        log("\(Constants.APP_NAME) \(Constants.APP_VERSION) 服务已启动，配对码：\(identity.pairCode)")
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
             self.reconnectLastPeerIfNeeded()
         }

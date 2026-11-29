@@ -145,8 +145,6 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private var activeTempBookmarks: [URL] = []
 
     // UI 元素
-    private let shadowContainerView = UIView()
-    private let cardView = UIView()
     private let subtitleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
     private let statusBanner = UIView()
@@ -155,7 +153,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private let progressView = UIProgressView(progressViewStyle: .default)
     private let abortTransferButton = UIButton(type: .system)
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
-    private var tableHeightConstraint: NSLayoutConstraint?
+    private var tableTopToHeaderConstraint: NSLayoutConstraint?
+    private var tableTopToBannerConstraint: NSLayoutConstraint?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -198,51 +197,42 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         }
     }
 
-    // MARK: - 构建保存与发送选择面板
+    // MARK: - 构建全铺满保存与发送选择面板
 
     private func setupUI() {
-        // 保持扩展根视图透明，避免在系统 sheet 容器内产生上下截断的局部黑底框
-        view.backgroundColor = .clear
-
-        shadowContainerView.backgroundColor = .clear
-        shadowContainerView.layer.shadowColor = UIColor.black.cgColor
-        shadowContainerView.layer.shadowOpacity = 0.22
-        shadowContainerView.layer.shadowRadius = 18
-        shadowContainerView.layer.shadowOffset = CGSize(width: 0, height: 6)
-        shadowContainerView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(shadowContainerView)
-
-        cardView.backgroundColor = .systemGroupedBackground
-        cardView.layer.cornerRadius = 16
-        cardView.clipsToBounds = true
-        cardView.translatesAutoresizingMaskIntoConstraints = false
-        shadowContainerView.addSubview(cardView)
+        // 铺满系统表单容器，完全遮盖底层半透明底框
+        view.backgroundColor = .systemGroupedBackground
 
         // 顶部标题栏
         let headerView = UIView()
         headerView.backgroundColor = .secondarySystemGroupedBackground
         headerView.translatesAutoresizingMaskIntoConstraints = false
-        cardView.addSubview(headerView)
+        view.addSubview(headerView)
 
         let titleLabel = UILabel()
         titleLabel.text = "传送门"
         titleLabel.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
         titleLabel.textColor = .label
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         subtitleLabel.text = "正在读取分享内容..."
         subtitleLabel.font = UIFont.systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabel
         subtitleLabel.lineBreakMode = .byTruncatingMiddle
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        titleStack.axis = .vertical
+        titleStack.alignment = .leading
+        titleStack.spacing = 2
+        titleStack.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.setTitle("关闭", for: .normal)
         closeButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        closeButton.setContentHuggingPriority(.required, for: .horizontal)
+        closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         closeButton.addTarget(self, action: #selector(handleManualClose), for: .touchUpInside)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
 
-        headerView.addSubview(titleLabel)
-        headerView.addSubview(subtitleLabel)
+        headerView.addSubview(titleStack)
         headerView.addSubview(closeButton)
 
         let headerSep = UIView()
@@ -255,7 +245,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         statusBanner.layer.cornerRadius = 10
         statusBanner.isHidden = true
         statusBanner.translatesAutoresizingMaskIntoConstraints = false
-        cardView.addSubview(statusBanner)
+        view.addSubview(statusBanner)
 
         statusSpinner.hidesWhenStopped = true
         statusSpinner.translatesAutoresizingMaskIntoConstraints = false
@@ -290,46 +280,29 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         statusStack.translatesAutoresizingMaskIntoConstraints = false
         statusBanner.addSubview(statusStack)
 
-        // 选项列表（第 0 组：保存到传送门；第 1 组：已配对设备列表）
+        // 选项列表（铺满下半部分直至屏幕底部）
         tableView.dataSource = self
         tableView.delegate = self
         tableView.backgroundColor = .clear
         tableView.translatesAutoresizingMaskIntoConstraints = false
-        cardView.addSubview(tableView)
+        view.addSubview(tableView)
 
-        let desiredHeight = computePreferredTableHeight()
-        let hConstraint = tableView.heightAnchor.constraint(equalToConstant: desiredHeight)
-        hConstraint.priority = .defaultHigh
-        self.tableHeightConstraint = hConstraint
+        let topToHeader = tableView.topAnchor.constraint(equalTo: headerView.bottomAnchor)
+        let topToBanner = tableView.topAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: 4)
+        self.tableTopToHeaderConstraint = topToHeader
+        self.tableTopToBannerConstraint = topToBanner
 
         NSLayoutConstraint.activate([
-            shadowContainerView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            shadowContainerView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            shadowContainerView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
-            shadowContainerView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
-            shadowContainerView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            shadowContainerView.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -36).withPriority(.defaultHigh),
-            shadowContainerView.heightAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.heightAnchor, constant: -24),
+            headerView.topAnchor.constraint(equalTo: view.topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            cardView.topAnchor.constraint(equalTo: shadowContainerView.topAnchor),
-            cardView.bottomAnchor.constraint(equalTo: shadowContainerView.bottomAnchor),
-            cardView.leadingAnchor.constraint(equalTo: shadowContainerView.leadingAnchor),
-            cardView.trailingAnchor.constraint(equalTo: shadowContainerView.trailingAnchor),
+            titleStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            titleStack.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -12),
+            titleStack.bottomAnchor.constraint(equalTo: headerView.bottomAnchor, constant: -12),
 
-            headerView.topAnchor.constraint(equalTo: cardView.topAnchor),
-            headerView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
-            headerView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
-
-            titleLabel.topAnchor.constraint(equalTo: headerView.topAnchor, constant: 12),
-            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
-
-            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
-            subtitleLabel.bottomAnchor.constraint(equalTo: headerView.bottomAnchor, constant: -10),
-
-            closeButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            closeButton.centerYAnchor.constraint(equalTo: titleStack.centerYAnchor),
             closeButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -16),
 
             headerSep.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
@@ -338,28 +311,21 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             headerSep.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale),
 
             statusBanner.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 10),
-            statusBanner.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
-            statusBanner.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+            statusBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            statusBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
 
             statusStack.topAnchor.constraint(equalTo: statusBanner.topAnchor, constant: 10),
             statusStack.bottomAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: -10),
             statusStack.leadingAnchor.constraint(equalTo: statusBanner.leadingAnchor, constant: 12),
             statusStack.trailingAnchor.constraint(equalTo: statusBanner.trailingAnchor, constant: -12),
 
-            tableView.topAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: 2),
-            tableView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
-            tableView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -6),
-            hConstraint
+            topToBanner,
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
         showStatus(text: "正在读取分享内容...", style: .loading, progress: nil, showAbort: false)
-    }
-
-    private func computePreferredTableHeight() -> CGFloat {
-        let peerRows = max(peers.count, 1)
-        let raw = CGFloat(64 + 44 + peerRows * 54 + 48)
-        return min(max(raw, 210), 420)
     }
 
     private enum BannerStyle {
@@ -370,6 +336,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
     private func showStatus(text: String, style: BannerStyle, progress: Float?, showAbort: Bool = false) {
         statusBanner.isHidden = false
+        tableTopToHeaderConstraint?.isActive = false
+        tableTopToBannerConstraint?.isActive = true
         statusLabel.text = text
         switch style {
         case .loading:
@@ -397,6 +365,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
     private func hideStatus() {
         statusBanner.isHidden = true
+        tableTopToBannerConstraint?.isActive = false
+        tableTopToHeaderConstraint?.isActive = true
         statusSpinner.stopAnimating()
         progressView.isHidden = true
         abortTransferButton.isHidden = true
@@ -1616,12 +1586,5 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         stopLanDiscovery()
         releaseTempBookmarks()
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
-    }
-}
-
-private extension NSLayoutConstraint {
-    func withPriority(_ priority: UILayoutPriority) -> NSLayoutConstraint {
-        self.priority = priority
-        return self
     }
 }

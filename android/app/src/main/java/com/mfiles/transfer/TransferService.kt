@@ -322,7 +322,7 @@ class TransferService : Service() {
                     reuseAddress = true
                     bind(InetSocketAddress(Constants.DEFAULT_PORT))
                 }
-                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 服务已启动，本机固定配对码：${identity.pairCode}")
+                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 服务已启动，配对码：${identity.pairCode}")
                 reconnectLastPeerIfNeeded()
                 while (running.get()) {
                     val cs = serverSocket?.accept() ?: break

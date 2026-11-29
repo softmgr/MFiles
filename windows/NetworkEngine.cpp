@@ -142,7 +142,7 @@ bool NetworkEngine::Start(uint16_t port) {
     }
 
     AppendLog(std::wstring(MFilesConst::APP_NAME) + L" " + Utf8ToWide(MFILES_VERSION_STR) +
-        L" 服务已启动，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
+        L" 服务已启动，配对码：" + Utf8ToWide(identity_.pairCode));
 
     std::thread([]() {
         std::wstring saveDir = AppConfig::Instance().GetSaveDir();
