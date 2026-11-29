@@ -145,6 +145,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private var activeTempBookmarks: [URL] = []
 
     // UI 元素
+    private let headerSpinner = UIActivityIndicatorView(style: .medium)
     private let subtitleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
     private let statusBanner = UIView()
@@ -214,12 +215,22 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         titleLabel.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
         titleLabel.textColor = .label
 
+        headerSpinner.hidesWhenStopped = true
+        headerSpinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+        headerSpinner.startAnimating()
+
         subtitleLabel.text = "正在读取分享内容..."
         subtitleLabel.font = UIFont.systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabel
         subtitleLabel.lineBreakMode = .byTruncatingMiddle
 
-        let titleStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        let subtitleRow = UIStackView(arrangedSubviews: [headerSpinner, subtitleLabel])
+        subtitleRow.axis = .horizontal
+        subtitleRow.alignment = .center
+        subtitleRow.spacing = 4
+        subtitleRow.heightAnchor.constraint(equalToConstant: 18).isActive = true
+
+        let titleStack = UIStackView(arrangedSubviews: [titleLabel, subtitleRow])
         titleStack.axis = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 2
@@ -240,7 +251,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         headerSep.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(headerSep)
 
-        // 状态与进度提示区
+        // 状态与进度提示区（初始隐藏，仅在保存/发送/报错时显示，避免列表跳动）
         statusBanner.backgroundColor = .secondarySystemGroupedBackground
         statusBanner.layer.cornerRadius = 10
         statusBanner.isHidden = true
@@ -319,13 +330,11 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             statusStack.leadingAnchor.constraint(equalTo: statusBanner.leadingAnchor, constant: 12),
             statusStack.trailingAnchor.constraint(equalTo: statusBanner.trailingAnchor, constant: -12),
 
-            topToBanner,
+            topToHeader,
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-
-        showStatus(text: "正在读取分享内容...", style: .loading, progress: nil, showAbort: false)
     }
 
     private enum BannerStyle {
@@ -1176,6 +1185,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private func prepareIncomingAttachments() {
         guard let gUrl = groupUrl else {
             isPreparing = false
+            headerSpinner.stopAnimating()
+            subtitleLabel.text = "读取失败"
             let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
                 ? "系统拒绝访问 App Group 共享容器"
                 : "插件未嵌入 App Group 权限声明"
@@ -1216,6 +1227,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         group.notify(queue: .main) { [weak self] in
             guard let self = self else { return }
             self.isPreparing = false
+            self.headerSpinner.stopAnimating()
             let sorted = entries.sorted { $0.index < $1.index }.map { $0.entry }
             self.stagedEntries = sorted
             self.tableView.reloadData()
@@ -1233,7 +1245,6 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             } else {
                 self.subtitleLabel.text = "共 \(sorted.count) 个文件：\(sorted[0].originalName) 等"
             }
-            self.hideStatus()
         }
     }
 
