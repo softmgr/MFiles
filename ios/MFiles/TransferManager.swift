@@ -263,9 +263,10 @@ final class TransferManager: ObservableObject {
     }
 
     private func startNetworkPathMonitor() {
+        guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self = self else { return }
+            guard let self = self, !self.isInBackgroundSuspended else { return }
             let currentIps = self.getLocalIPAddresses()
             let currentSet = Set(currentIps)
             let prevSet = self.lastKnownLocalIps
@@ -288,6 +289,11 @@ final class TransferManager: ObservableObject {
         }
         pathMonitor = monitor
         monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func stopNetworkPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
     }
 
     private func dropAllSessionsForNetworkLoss() {
@@ -1006,6 +1012,9 @@ final class TransferManager: ObservableObject {
             if udpFd < 0 {
                 startUdpDiscovery()
             }
+            if pathMonitor == nil {
+                startNetworkPathMonitor()
+            }
             startHeartbeatTimer()
         }
         lifecycleLock.unlock()
@@ -1054,6 +1063,7 @@ final class TransferManager: ObservableObject {
         }
         isInBackgroundSuspended = true
         heartbeatGen += 1
+        stopNetworkPathMonitor()
 
         sessionsLock.lock()
         let activeList = Array(sessions.values)
@@ -1077,6 +1087,9 @@ final class TransferManager: ObservableObject {
         endBgTaskIfNeeded()
         lifecycleLock.unlock()
 
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         URLCache.shared.removeAllCachedResponses()
         refreshDeviceListsUI()
     }
