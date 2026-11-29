@@ -12,6 +12,13 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 
+#if __has_include("version.h")
+#include "version.h"
+#endif
+#ifndef MFILES_VERSION_STR
+#define MFILES_VERSION_STR "1.0.0"
+#endif
+
 using MutexGuard = std::lock_guard<std::mutex>;
 static std::mutex g_recvFileMutex;
 static std::map<std::string, uint64_t> g_abortedRecvTaskIds;
@@ -134,7 +141,8 @@ bool NetworkEngine::Start(uint16_t port) {
         bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
     }
 
-    AppendLog(L"服务已启动，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
+    AppendLog(std::wstring(MFilesConst::APP_NAME) + L" " + Utf8ToWide(MFILES_VERSION_STR) +
+        L" 服务已启动，本机固定配对码：" + Utf8ToWide(identity_.pairCode));
 
     std::thread([]() {
         std::wstring saveDir = AppConfig::Instance().GetSaveDir();

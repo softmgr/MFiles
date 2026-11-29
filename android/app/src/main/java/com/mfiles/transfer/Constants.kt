@@ -1,6 +1,8 @@
 package com.mfiles.transfer
 
 object Constants {
+    const val APP_NAME   = "传送门"
+    const val APP_AUTHOR = "softmgr"
     // ================= 维护修改区（修改后重新编译即可） =================
     const val DEFAULT_PORT: Int       = 9527
     const val DISCOVERY_UDP_PORT: Int = 9528

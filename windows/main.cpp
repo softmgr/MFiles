@@ -26,6 +26,13 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "gdi32.lib")
 
+#if __has_include("version.h")
+#include "version.h"
+#endif
+#ifndef MFILES_VERSION_STR
+#define MFILES_VERSION_STR "1.0.0"
+#endif
+
 namespace {
     constexpr UINT WM_TRAYICON          = WM_APP + 1;
     constexpr UINT WM_UPDATE_PEERS      = WM_APP + 2;
@@ -562,18 +569,19 @@ namespace {
     }
 
     // ==================== 3. 连接与设备管理窗口（移除端口框 + 最近连接置顶 + 倒序日志框） ====================
-    constexpr int IDC_DISC_LIST   = 501;
-    constexpr int IDC_EDIT_IP     = 502;
-    constexpr int IDC_EDIT_CODE   = 504;
-    constexpr int IDC_BTN_CONNECT = 505;
-    constexpr int IDC_PEER_LIST   = 506;
-    constexpr int IDC_BTN_RECONN  = 507;
-    constexpr int IDC_BTN_DISCONN = 508;
-    constexpr int IDC_BTN_DELPEER = 509;
-    constexpr int IDC_LOG_EDIT    = 510;
-    constexpr int IDC_QR_PIC      = 511;
-    constexpr int IDC_INFO_IP     = 512;
-    constexpr int IDC_INFO_CODE   = 513;
+    constexpr int IDC_DISC_LIST     = 501;
+    constexpr int IDC_EDIT_IP       = 502;
+    constexpr int IDC_EDIT_CODE     = 504;
+    constexpr int IDC_BTN_CONNECT   = 505;
+    constexpr int IDC_PEER_LIST     = 506;
+    constexpr int IDC_BTN_RECONN    = 507;
+    constexpr int IDC_BTN_DISCONN   = 508;
+    constexpr int IDC_BTN_DELPEER   = 509;
+    constexpr int IDC_LOG_EDIT      = 510;
+    constexpr int IDC_QR_PIC        = 511;
+    constexpr int IDC_INFO_IP       = 512;
+    constexpr int IDC_INFO_CODE     = 513;
+    constexpr int IDC_QR_ZOOM_TITLE = 514;
     HFONT g_hConnFont = nullptr;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
@@ -677,16 +685,45 @@ namespace {
         EnumChildWindows(hwnd, [](HWND hChild, LPARAM lParam) -> BOOL {
             bool isZoomed = (lParam != 0);
             int cid = GetDlgCtrlID(hChild);
-            if (cid != IDC_QR_PIC) {
+            if (cid != IDC_QR_PIC && cid != IDC_QR_ZOOM_TITLE) {
                 ShowWindow(hChild, isZoomed ? SW_HIDE : SW_SHOW);
             }
             return TRUE;
         }, zoom ? 1 : 0);
+
         HWND hQr = GetDlgItem(hwnd, IDC_QR_PIC);
+        HWND hZoomTitle = GetDlgItem(hwnd, IDC_QR_ZOOM_TITLE);
+
         if (zoom) {
-            int qrDim = std::min(cw, ch) - DpiScale(36, dpi);
+            int titleH = DpiScale(42, dpi);
+            int gap = DpiScale(8, dpi);
+            int maxQrW = cw - DpiScale(36, dpi);
+            int maxQrH = ch - DpiScale(26, dpi) - titleH - gap;
+            int qrDim = std::max(DpiScale(120, dpi), std::min(maxQrW, maxQrH));
+            int totalH = titleH + gap + qrDim;
+            int startY = std::max(DpiScale(10, dpi), (ch - totalH) / 2);
             int x = (cw - qrDim) / 2;
-            int y = (ch - qrDim) / 2;
+            int y = startY + titleH + gap;
+
+            if (!hZoomTitle) {
+                hZoomTitle = CreateWindowExW(0, L"STATIC", L"",
+                    WS_CHILD | SS_CENTER | SS_NOPREFIX,
+                    0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_QR_ZOOM_TITLE), g_hInst, nullptr);
+                for (HWND hC = GetWindow(hwnd, GW_CHILD); hC; hC = GetWindow(hC, GW_HWNDNEXT)) {
+                    if (hC != hZoomTitle) {
+                        HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hC, WM_GETFONT, 0, 0));
+                        if (hFont) {
+                            SendMessageW(hZoomTitle, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), FALSE);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::wstring topTitle = std::wstring(MFilesConst::APP_NAME) + L" " +
+                Utf8ToWide(MFILES_VERSION_STR) + L"\n作者 " + MFilesConst::APP_AUTHOR;
+            SetWindowTextW(hZoomTitle, topTitle.c_str());
+            SetWindowPos(hZoomTitle, HWND_TOP, DpiScale(12, dpi), startY, cw - DpiScale(24, dpi), titleH, SWP_SHOWWINDOW);
+
             auto ips = NetworkEngine::Instance().GetLocalIPv4s();
             std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
             uint16_t port = AppConfig::Instance().GetListenPort();
@@ -701,6 +738,9 @@ namespace {
             SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_hZoomedQrBmp));
             SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
         } else {
+            if (hZoomTitle) {
+                ShowWindow(hZoomTitle, SW_HIDE);
+            }
             int smallDim = DpiScale(106, dpi);
             SetWindowPos(hQr, HWND_TOP, DpiScale(14, dpi), DpiScale(12, dpi), smallDim, smallDim, SWP_SHOWWINDOW);
             HBITMAP hSmall = GetOrUpdateCachedQrBitmap(smallDim);

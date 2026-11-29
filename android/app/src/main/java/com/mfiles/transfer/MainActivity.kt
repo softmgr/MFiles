@@ -493,7 +493,10 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            }
         }
         scrollContent.addView(tvLogs)
         mainScroll.addView(scrollContent)
@@ -636,6 +639,14 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(0xE6000000.toInt())
             setPadding(dp(24), dp(24), dp(24), dp(24))
         }
+        val headerTitle = TextView(this).apply {
+            text = "${Constants.APP_NAME} ${BuildConfig.VERSION_NAME}\n作者 ${Constants.APP_AUTHOR}"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(18))
+        }
         val bigDim = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 0.72f).toInt()
         val bigQr = ImageView(this).apply {
             setImageBitmap(bmp)
@@ -651,9 +662,11 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(18), 0, 0)
         }
+        container.addView(headerTitle)
         container.addView(bigQr)
         container.addView(tip)
         container.setOnClickListener { dlg.dismiss() }
+        headerTitle.setOnClickListener { dlg.dismiss() }
         bigQr.setOnClickListener { dlg.dismiss() }
         dlg.setOnDismissListener {
             activeZoomQrDialog = null

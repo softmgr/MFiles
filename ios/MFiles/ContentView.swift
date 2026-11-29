@@ -515,6 +515,10 @@ struct ContentView: View {
                     Color.black.opacity(0.85)
                         .ignoresSafeArea()
                     VStack(spacing: 16) {
+                        Text("\(Constants.APP_NAME) \(Constants.APP_VERSION)\n作者 \(Constants.APP_AUTHOR)")
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                            .foregroundColor(.white)
                         Image(uiImage: qr)
                             .resizable()
                             .interpolation(.none)
