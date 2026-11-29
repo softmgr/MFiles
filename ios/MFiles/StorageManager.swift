@@ -23,7 +23,7 @@ final class StorageManager: ObservableObject {
         let inLC = Self.detectLiveContainer()
         self.isLiveContainer = inLC
         if inLC {
-            self.cachedBookmarkData = UserDefaults.standard.data(forKey: bookmarkKey)
+            self.cachedBookmarkData = Self.loadPersistedBookmark()
             self.refreshAuthorizationState()
         } else {
             self.hasValidAuthorizedFolder = true
@@ -62,18 +62,73 @@ final class StorageManager: ObservableObject {
         return false
     }
 
+    // MARK: - 书签持久化存储（原子文件 + UserDefaults 双写）
+
+    private static var bookmarkFileUrl: URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        return appSupport.appendingPathComponent("mfiles_lc_bookmark.dat")
+    }
+
+    private static func loadPersistedBookmark() -> Data? {
+        if let fileUrl = bookmarkFileUrl,
+           let fileData = try? Data(contentsOf: fileUrl),
+           !fileData.isEmpty {
+            return fileData
+        }
+        if let udData = UserDefaults.standard.data(forKey: "mfiles_lc_folder_bookmark_v1"),
+           !udData.isEmpty {
+            return udData
+        }
+        return nil
+    }
+
+    private func persistBookmarkData(_ data: Data) {
+        lock.lock()
+        cachedBookmarkData = data
+        lock.unlock()
+
+        if let fileUrl = Self.bookmarkFileUrl {
+            try? data.write(to: fileUrl, options: .atomic)
+        }
+        UserDefaults.standard.set(data, forKey: bookmarkKey)
+        UserDefaults.standard.synchronize()
+    }
+
+    private func updateUIState(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
     // MARK: - 书签校验与目录授权
 
     func refreshAuthorizationState() {
         guard isLiveContainer else { return }
         lock.lock()
-        let data = cachedBookmarkData
+        var data = cachedBookmarkData
+        if data == nil {
+            data = Self.loadPersistedBookmark()
+            cachedBookmarkData = data
+        }
         lock.unlock()
 
-        guard let bmData = data, let rootUrl = resolveBookmark(bmData) else {
-            DispatchQueue.main.async {
+        guard let bmData = data else {
+            updateUIState {
                 self.hasValidAuthorizedFolder = false
                 self.displayFolderPath = "未绑定外部目录"
+            }
+            return
+        }
+
+        guard let rootUrl = resolveBookmark(bmData) else {
+            updateUIState {
+                self.hasValidAuthorizedFolder = false
+                self.displayFolderPath = "授权目录已失效"
             }
             return
         }
@@ -86,7 +141,7 @@ final class StorageManager: ObservableObject {
         var isDir: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: rootUrl.path, isDirectory: &isDir) && isDir.boolValue
         if !exists {
-            DispatchQueue.main.async {
+            updateUIState {
                 self.hasValidAuthorizedFolder = false
                 self.displayFolderPath = "授权目录已失效"
             }
@@ -97,12 +152,10 @@ final class StorageManager: ObservableObject {
         let label = formatDisplayPath(rootUrl: rootUrl, targetDir: targetDir)
         let dismissed = UserDefaults.standard.bool(forKey: bannerDismissedKey)
 
-        DispatchQueue.main.async {
+        updateUIState {
             self.hasValidAuthorizedFolder = true
             self.displayFolderPath = label
-            if !dismissed {
-                self.showOneTimeBoundBanner = true
-            }
+            self.showOneTimeBoundBanner = !dismissed
         }
     }
 
@@ -115,26 +168,33 @@ final class StorageManager: ObservableObject {
         }
 
         do {
-            // iOS 上使用 .minimalBookmark 即可自动包含安全作用域权限
-            let bmData = try pickedUrl.bookmarkData(
-                options: .minimalBookmark,
+            // iOS 上必须使用空选项 [] 才能持久化安全作用域权限（.minimalBookmark 会剥离跨重启权限）
+            let bmData: Data
+            if let fullData = try? pickedUrl.bookmarkData(
+                options: [],
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
-            )
+            ) {
+                bmData = fullData
+            } else {
+                bmData = try pickedUrl.bookmarkData(
+                    options: .minimalBookmark,
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+            }
+
             let targetDir = ensureMFilesSubdirectory(under: pickedUrl)
             let label = formatDisplayPath(rootUrl: pickedUrl, targetDir: targetDir)
 
-            lock.lock()
-            cachedBookmarkData = bmData
-            lock.unlock()
-
-            UserDefaults.standard.set(bmData, forKey: bookmarkKey)
+            persistBookmarkData(bmData)
             UserDefaults.standard.set(false, forKey: bannerDismissedKey)
+            UserDefaults.standard.synchronize()
 
             // 若授权前有暂存在容器 Documents 的文件，自动迁移到外部 MFiles 目录
             migratePendingFallbackFiles(to: targetDir)
 
-            DispatchQueue.main.async {
+            updateUIState {
                 self.hasValidAuthorizedFolder = true
                 self.displayFolderPath = label
                 self.showOneTimeBoundBanner = true
@@ -147,7 +207,8 @@ final class StorageManager: ObservableObject {
 
     func dismissOneTimeBanner() {
         UserDefaults.standard.set(true, forKey: bannerDismissedKey)
-        DispatchQueue.main.async {
+        UserDefaults.standard.synchronize()
+        updateUIState {
             self.showOneTimeBoundBanner = false
         }
     }
@@ -192,7 +253,11 @@ final class StorageManager: ObservableObject {
 
         // 2. LC 环境：解析书签并写入用户授权的 <目录>/MFiles
         lock.lock()
-        let bmData = cachedBookmarkData
+        var bmData = cachedBookmarkData
+        if bmData == nil {
+            bmData = Self.loadPersistedBookmark()
+            cachedBookmarkData = bmData
+        }
         lock.unlock()
 
         if let data = bmData, let rootUrl = resolveBookmark(data) {
@@ -214,7 +279,7 @@ final class StorageManager: ObservableObject {
         }
 
         // 3. 兜底：若用户在 LC 中尚未授权外部目录，先暂存至容器 Documents 避免丢包，并提示绑定
-        DispatchQueue.main.async {
+        updateUIState {
             self.hasValidAuthorizedFolder = false
         }
         let fallbackDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -244,15 +309,17 @@ final class StorageManager: ObservableObject {
         }
         if isStale {
             let accessed = url.startAccessingSecurityScopedResource()
-            if let refreshed = try? url.bookmarkData(
+            let refreshed = (try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )) ?? (try? url.bookmarkData(
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
-            ) {
-                lock.lock()
-                cachedBookmarkData = refreshed
-                lock.unlock()
-                UserDefaults.standard.set(refreshed, forKey: bookmarkKey)
+            ))
+            if let newData = refreshed {
+                persistBookmarkData(newData)
             }
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
