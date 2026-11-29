@@ -1027,15 +1027,12 @@ class TransferService : Service() {
     }
 
     private fun openTempDownloadStream(sess: PeerSession, finalFileName: String): OutputStream? {
-        val ext = finalFileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
-        val mimeType = if (ext == "apk") {
-            "application/vnd.android.package-archive"
-        } else {
-            android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        }
+        val candidates: List<String> = buildCandidateFileNames(finalFileName)
+        @Suppress("DEPRECATION")
+        val downloadDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            for (candidate in candidates) {
+            for (candidate: String in candidates) {
                 if (File(downloadDir, candidate).exists() || isMediaStoreNameOccupied(candidate)) {
                     continue
                 }
@@ -1069,14 +1066,14 @@ class TransferService : Service() {
         // 兼容 Android 9 及以下，或 MediaStore 不可用时的直接文件写入
         try {
             downloadDir.mkdirs()
-            for (candidate in candidates) {
-                val f = File(downloadDir, candidate)
-                if (f.exists()) continue
+            for (candidate: String in candidates) {
+                val targetFile = File(downloadDir, candidate)
+                if (targetFile.exists()) continue
                 try {
-                    val fos = FileOutputStream(f)
+                    val fos = FileOutputStream(targetFile)
                     sess.currentTempUri = null
-                    sess.currentTempFile = f
-                    sess.currentSavedName = f.name
+                    sess.currentTempFile = targetFile
+                    sess.currentSavedName = targetFile.name
                     return fos
                 } catch (_: Exception) {}
             }
@@ -1132,8 +1129,8 @@ class TransferService : Service() {
             // 若系统在发布阶段阻止原文件名，将已写入的数据转存到新的备用文件名
             @Suppress("DEPRECATION")
             val downloadDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
-            val fallbackCandidates = buildCandidateFileNames(desiredName).drop(1)
-            for (altName in fallbackCandidates) {
+            val fallbackCandidates: List<String> = buildCandidateFileNames(desiredName).drop(1)
+            for (altName: String in fallbackCandidates) {
                 if (File(downloadDir, altName).exists() || isMediaStoreNameOccupied(altName)) continue
                 try {
                     val altValues = ContentValues().apply {
