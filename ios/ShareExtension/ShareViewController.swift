@@ -192,11 +192,20 @@ private enum ShareCrypto {
         return SymmetricKey(data: digest)
     }
 
-    static func encrypt(_ plain: Data, key: SymmetricKey) -> Data? {
+    /// 预分配连续缓冲区，将 6 字节帧头 + Nonce + 密文 + Tag 一次性封装，减少拷贝与系统调用次数
+    static func encryptFrame(_ plain: Data, magic: UInt16, key: SymmetricKey) -> Data? {
         do {
             let nonce = AES.GCM.Nonce()
             let sealed = try AES.GCM.seal(plain, using: key, nonce: nonce)
+            let payloadLen = UInt32(12 + sealed.ciphertext.count + 16)
             var out = Data()
+            out.reserveCapacity(6 + Int(payloadLen))
+            out.append(UInt8((magic >> 8) & 0xFF))
+            out.append(UInt8(magic & 0xFF))
+            out.append(UInt8((payloadLen >> 24) & 0xFF))
+            out.append(UInt8((payloadLen >> 16) & 0xFF))
+            out.append(UInt8((payloadLen >> 8) & 0xFF))
+            out.append(UInt8(payloadLen & 0xFF))
             out.append(contentsOf: nonce)
             out.append(sealed.ciphertext)
             out.append(sealed.tag)
@@ -224,8 +233,8 @@ private enum ShareCrypto {
 final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private let frameMagic: UInt16 = 0x4D46
     private let maxFrameSize: UInt32 = 64 * 1024 * 1024
-    // App Extension 内存限制约 120MB，使用 256KB 分块配合 autoreleasepool 防止大文件发送时触发内存强杀
-    private let fileChunkSize: Int = 256 * 1024
+    // 512KB 分块配合 autoreleasepool：内存峰值低于 20MB（远低于扩展 120MB 上限），同时减少一半加密与发送次数
+    private let fileChunkSize: Int = 512 * 1024
     private let defaultTcpPort: UInt16 = 9527
     private let discoveryUdpPort: UInt16 = 9528
 
@@ -638,7 +647,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         }
     }
 
-    // MARK: - 动作 2：连接并发送至已配对设备（支持大文件低内存流式发送与中止传送）
+    // MARK: - 动作 2：连接并发送至已配对设备（内核 Socket 零卡顿高速直传）
 
     private func handleSendToPeer(_ peer: SharedPeerItem) {
         guard let sDir = stagingDir, !stagedEntries.isEmpty else {
@@ -662,35 +671,67 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         tableView.reloadData()
         showStatus(text: "正在连接 \(peer.name) (\(targetIp))...", style: .loading, progress: nil, showAbort: true)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
+
+            // 防止扩展进程在密集加密与磁盘读取期间被 iOS 降频限速
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled],
+                reason: "MFiles Share Extension High-Speed Transfer"
+            )
+            defer {
+                ProcessInfo.processInfo.endActivity(activity)
+            }
 
             let psk = bridge.pskSecret.isEmpty
                 ? ((Bundle.main.object(forInfoDictionaryKey: "MFILES_PSK_SECRET") as? String) ?? "ChuanSongMen-Public-Release-Key-2026")
                 : bridge.pskSecret
             let cryptoKey = ShareCrypto.symmetricKey(psk: psk)
 
-            // 1. 建立 TCP 连接（优先 Network.framework，失败回退 BSD Socket）
+            // 1. 建立 TCP 连接：私网 IP 优先使用内核 BSD Socket（零 AWDL 探测卡顿、全速吞吐），失败再回退 NWConnection
             var nwConn: NWConnection?
             var bsdFd: Int32 = -1
             var connectErrMsg = "连接超时或目标离线"
 
-            let nwRes = self.connectWithNetworkFramework(ip: targetIp, port: targetPort, timeoutSec: 4)
-            if let c = nwRes.conn {
-                nwConn = c
-                self.transportLock.lock()
-                self.activeNwConn = c
-                self.transportLock.unlock()
-            } else {
-                if !nwRes.errDesc.isEmpty { connectErrMsg = nwRes.errDesc }
-                let bsdRes = self.connectWithBsdTimeout(ip: targetIp, port: targetPort, timeoutSec: 3)
+            if self.isPrivateLanIp(targetIp) {
+                let bsdRes = self.connectWithBsdTimeout(ip: targetIp, port: targetPort, timeoutSec: 2)
                 if bsdRes.fd >= 0 {
                     bsdFd = bsdRes.fd
                     self.transportLock.lock()
                     self.activeBsdFd = bsdRes.fd
                     self.transportLock.unlock()
-                } else if bsdRes.err != 0 {
-                    connectErrMsg = String(cString: strerror(bsdRes.err))
+                } else {
+                    if bsdRes.err != 0 {
+                        connectErrMsg = String(cString: strerror(bsdRes.err))
+                    }
+                    if !self.isSendAborted {
+                        let nwRes = self.connectWithNetworkFramework(ip: targetIp, port: targetPort, timeoutSec: 3)
+                        if let c = nwRes.conn {
+                            nwConn = c
+                            self.transportLock.lock()
+                            self.activeNwConn = c
+                            self.transportLock.unlock()
+                        } else if !nwRes.errDesc.isEmpty {
+                            connectErrMsg = nwRes.errDesc
+                        }
+                    }
+                }
+            } else {
+                let nwRes = self.connectWithNetworkFramework(ip: targetIp, port: targetPort, timeoutSec: 3)
+                if let c = nwRes.conn {
+                    nwConn = c
+                    self.transportLock.lock()
+                    self.activeNwConn = c
+                    self.transportLock.unlock()
+                } else {
+                    if !nwRes.errDesc.isEmpty { connectErrMsg = nwRes.errDesc }
+                    let bsdRes = self.connectWithBsdTimeout(ip: targetIp, port: targetPort, timeoutSec: 2)
+                    if bsdRes.fd >= 0 {
+                        bsdFd = bsdRes.fd
+                        self.transportLock.lock()
+                        self.activeBsdFd = bsdRes.fd
+                        self.transportLock.unlock()
+                    }
                 }
             }
 
@@ -841,7 +882,9 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                             return
                         }
 
-                        var pkt = Data([0x05])
+                        var pkt = Data()
+                        pkt.reserveCapacity(15 + nameBytes.count + 16 + chunk.count)
+                        pkt.append(0x05)
                         self.appendU64BE(&pkt, taskId)
                         self.appendU32BE(&pkt, UInt32(idx))
                         pkt.append(UInt8((nameBytes.count >> 8) & 0xFF))
@@ -861,7 +904,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                         sentBytes += UInt64(chunk.count)
 
                         let now = Date().timeIntervalSince1970
-                        if chunk.isEmpty || (now - lastUiTick >= 0.08) {
+                        if chunk.isEmpty || (now - lastUiTick >= 0.12) {
                             lastUiTick = now
                             let pct = totalBytes > 0 ? Float(sentBytes) / Float(totalBytes) : 1.0
                             let pctInt = Int(min(max(pct * 100, 0), 100))
@@ -948,6 +991,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             guard fd >= 0 else { return }
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
             var addr = sockaddr_in()
@@ -1077,7 +1121,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         if isPrivateLanIp(ip) {
             params.prohibitedInterfaceTypes = [.cellular]
         }
-        params.includePeerToPeer = true
+        // 显式禁用 AWDL 点对点接口探测，避免 SideStore 沙盒下连接前卡顿 2 秒
+        params.includePeerToPeer = false
 
         let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
         let queue = DispatchQueue(label: "com.mfiles.share.nwconn.\(UUID().uuidString)")
@@ -1142,8 +1187,17 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private func connectWithBsdTimeout(ip: String, port: UInt16, timeoutSec: Int) -> (fd: Int32, err: Int32) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return (-1, errno) }
+
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var noDelay: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+
+        // 扩大内核发送与接收缓冲区至 1MB，打满局域网 Wi-Fi 吞吐
+        var bufSize: Int32 = 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -1183,6 +1237,11 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             }
         }
         _ = fcntl(fd, F_SETFL, flags)
+
+        var ioTimeout = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
+
         return (fd, 0)
     }
 
@@ -1256,16 +1315,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func sendEncryptedFrame(plain: Data, key: SymmetricKey, nwConn: NWConnection?, fd: Int32) -> Bool {
-        guard let blob = ShareCrypto.encrypt(plain, key: key) else { return false }
-        var hdr = Data()
-        hdr.append(UInt8((frameMagic >> 8) & 0xFF))
-        hdr.append(UInt8(frameMagic & 0xFF))
-        let len = UInt32(blob.count)
-        hdr.append(UInt8((len >> 24) & 0xFF))
-        hdr.append(UInt8((len >> 16) & 0xFF))
-        hdr.append(UInt8((len >> 8) & 0xFF))
-        hdr.append(UInt8(len & 0xFF))
-        return sendRaw(hdr, nwConn: nwConn, fd: fd) && sendRaw(blob, nwConn: nwConn, fd: fd)
+        guard let frame = ShareCrypto.encryptFrame(plain, magic: frameMagic, key: key) else { return false }
+        return sendRaw(frame, nwConn: nwConn, fd: fd)
     }
 
     private func recvEncryptedFrame(key: SymmetricKey, nwConn: NWConnection?, fd: Int32, recvBuf: inout Data) -> Data? {

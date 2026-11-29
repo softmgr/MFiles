@@ -28,6 +28,13 @@
     <string>1</string>
     <key>MFILES_PSK_SECRET</key>
     <string>ChuanSongMen-Public-Release-Key-2026</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于在局域网内发现已配对设备并高速传输文件。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mfiles._tcp</string>
+        <string>_mfiles._udp</string>
+    </array>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSExtension</key>
