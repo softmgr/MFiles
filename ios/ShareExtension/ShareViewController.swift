@@ -20,6 +20,10 @@ private enum ShareAppGroupLocator {
         return nil
     }
 
+    static func hasEmbeddedGroupEntitlement() -> Bool {
+        return !(readEmbeddedAppGroups()?.isEmpty ?? true)
+    }
+
     private static func candidateGroupIds() -> [String] {
         var ids: [String] = []
         if let embedded = readEmbeddedAppGroups() {
@@ -60,6 +64,7 @@ final class ShareViewController: UIViewController {
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var didStartProcessing = false
+    private var didCompleteExtension = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -91,7 +96,7 @@ final class ShareViewController: UIViewController {
         statusLabel.text = "正在保存至 传送门 ..."
         statusLabel.font = UIFont.systemFont(ofSize: 15, weight: .medium)
         statusLabel.textAlignment = .center
-        statusLabel.numberOfLines = 2
+        statusLabel.numberOfLines = 3
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = UIStackView(arrangedSubviews: [spinner, statusLabel])
@@ -106,8 +111,8 @@ final class ShareViewController: UIViewController {
         NSLayoutConstraint.activate([
             card.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+            card.widthAnchor.constraint(lessThanOrEqualToConstant: 290),
 
             stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
@@ -118,7 +123,10 @@ final class ShareViewController: UIViewController {
 
     private func processIncomingAttachments() {
         guard let groupUrl = ShareAppGroupLocator.sharedContainerURL() else {
-            finishWithNotice("未检测到 App Group 共享容器权限")
+            let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
+                ? "系统拒绝访问 App Group 共享容器"
+                : "插件未嵌入 App Group 权限声明"
+            finishWithNotice(reason)
             return
         }
 
@@ -206,7 +214,7 @@ final class ShareViewController: UIViewController {
                         completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
                         return
                     } catch {
-                        // 若拷贝失败则继续尝试 UIImage 兜底
+                        // 拷贝失败时继续尝试 UIImage 兜底
                     }
                 }
 
@@ -289,29 +297,42 @@ final class ShareViewController: UIViewController {
             completion()
             return
         }
+        var completed = false
+        let finishOnce = {
+            guard !completed else { return }
+            completed = true
+            completion()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            finishOnce()
+        }
+
         let selector = #selector(URLOpeningApplication.open(_:options:completionHandler:))
         var responder: UIResponder? = self
         while let current = responder {
             if current.responds(to: selector), let app = current as? AnyObject {
                 app.open(url, options: [:]) { _ in
-                    completion()
+                    finishOnce()
                 }
                 return
             }
             responder = current.next
         }
-        completion()
+        finishOnce()
     }
 
     private func finishWithNotice(_ message: String) {
         spinner.stopAnimating()
         statusLabel.text = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.completeExtension()
         }
     }
 
     private func completeExtension() {
+        guard !didCompleteExtension else { return }
+        didCompleteExtension = true
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
 }

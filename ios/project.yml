@@ -29,6 +29,15 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+    postBuildScripts:
+      - name: Embed Entitlements for Unsigned Build
+        script: |
+          if [ "$CODE_SIGNING_ALLOWED" = "NO" ]; then
+            if [ -d "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}/PlugIns/Share.appex" ]; then
+              /usr/bin/codesign --force --sign - --entitlements "${SRCROOT}/ShareExtension/ShareExtension.entitlements" --timestamp=none "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}/PlugIns/Share.appex"
+            fi
+            /usr/bin/codesign --force --sign - --entitlements "${SRCROOT}/MFiles/MFiles.entitlements" --timestamp=none "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
+          fi
 
   ShareExtension:
     type: app-extension
@@ -54,3 +63,9 @@ targets:
         CODE_SIGNING_REQUIRED: NO
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+    postBuildScripts:
+      - name: Embed Entitlements for Unsigned Build
+        script: |
+          if [ "$CODE_SIGNING_ALLOWED" = "NO" ]; then
+            /usr/bin/codesign --force --sign - --entitlements "${SRCROOT}/ShareExtension/ShareExtension.entitlements" --timestamp=none "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
+          fi
