@@ -3,11 +3,6 @@ import UIKit
 import UniformTypeIdentifiers
 import MachO
 
-@objc private protocol URLOpeningApplication {
-    @objc(openURL:options:completionHandler:)
-    func open(_ url: URL, options: [UIApplication.OpenExternalURLOptionsKey: Any], completionHandler completion: ((Bool) -> Void)?)
-}
-
 private enum ShareAppGroupLocator {
     static let defaultGroupId = "group.com.mfiles.transfer"
 
@@ -126,7 +121,7 @@ final class ShareViewController: UIViewController {
             let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
                 ? "系统拒绝访问 App Group 共享容器"
                 : "插件未嵌入 App Group 权限声明"
-            finishWithNotice(reason)
+            finishWithNotice(reason, delay: 1.2)
             return
         }
 
@@ -160,15 +155,50 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        group.notify(queue: .main) { [weak self] in
+        group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self = self else { return }
             guard !entries.isEmpty else {
                 try? FileManager.default.removeItem(at: stagingDir)
-                self.finishWithNotice("未读取到可保存的文件内容")
+                DispatchQueue.main.async {
+                    self.finishWithNotice("未读取到可保存的文件内容", delay: 1.1)
+                }
                 return
             }
 
-            let manifest = BatchManifest(items: entries)
+            // 尝试直接写入主程序默认目录（TrollStore 全权限或已授权目录书签场景下可立即生效）
+            var remainingEntries: [BatchManifest.Entry] = []
+            var directSavedCount = 0
+            var lastLocationLabel = "我的iPhone/传送门"
+
+            for entry in entries {
+                let stagedFileUrl = stagingDir.appendingPathComponent(entry.stagedName)
+                guard FileManager.default.fileExists(atPath: stagedFileUrl.path) else { continue }
+                if let saved = self.tryDirectSaveToDefaultFolder(
+                    fromTempUrl: stagedFileUrl,
+                    originalName: entry.originalName,
+                    groupUrl: groupUrl
+                ) {
+                    directSavedCount += 1
+                    lastLocationLabel = saved.locationLabel
+                    self.recordShareLog(
+                        "已从系统分享保存至“文件”（\(saved.locationLabel)）：\(saved.savedName)",
+                        groupUrl: groupUrl
+                    )
+                } else {
+                    remainingEntries.append(entry)
+                }
+            }
+
+            if remainingEntries.isEmpty {
+                try? FileManager.default.removeItem(at: stagingDir)
+                DispatchQueue.main.async {
+                    self.finishWithNotice("已保存 \(directSavedCount) 个文件至 \(lastLocationLabel)", delay: 0.65)
+                }
+                return
+            }
+
+            // 若当前受限于标准容器沙盒无法跨目录直写，则写入 ShareInbox 队列等待主程序打开时入库
+            let manifest = BatchManifest(items: remainingEntries)
             if let data = try? JSONEncoder().encode(manifest) {
                 let manifestUrl = stagingDir.appendingPathComponent("manifest.json")
                 try? data.write(to: manifestUrl, options: .atomic)
@@ -179,16 +209,136 @@ final class ShareViewController: UIViewController {
                 try FileManager.default.moveItem(at: stagingDir, to: readyDir)
             } catch {
                 try? FileManager.default.removeItem(at: stagingDir)
-                self.finishWithNotice("写入共享缓存失败")
+                DispatchQueue.main.async {
+                    self.finishWithNotice("写入共享缓存失败", delay: 1.1)
+                }
                 return
             }
 
-            self.statusLabel.text = "已接收 \(entries.count) 个文件，正在写入目录..."
-            self.openHostApp {
-                self.completeExtension()
+            DispatchQueue.main.async {
+                self.finishWithNotice("已加入队列，打开「传送门」自动保存", delay: 1.0)
             }
         }
     }
+
+    // MARK: - 直接写入默认目标目录
+
+    private func tryDirectSaveToDefaultFolder(
+        fromTempUrl tempUrl: URL,
+        originalName: String,
+        groupUrl: URL
+    ) -> (savedName: String, locationLabel: String)? {
+        let cleanName = sanitizeIncomingFileName(originalName)
+
+        // 1. 优先尝试外部安全作用域书签目录（若存在）
+        let bmFileUrl = groupUrl.appendingPathComponent("lc_folder_bookmark.dat")
+        if let bmData = try? Data(contentsOf: bmFileUrl), !bmData.isEmpty {
+            var isStale = false
+            if let rootUrl = try? URL(
+                resolvingBookmarkData: bmData,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let accessed = rootUrl.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { rootUrl.stopAccessingSecurityScopedResource() }
+                }
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: rootUrl.path, isDirectory: &isDir), isDir.boolValue {
+                    let targetDir = ensureMFilesSubdirectory(under: rootUrl)
+                    let destUrl = uniqueFileUrl(in: targetDir, fileName: cleanName)
+                    if writeCoordinatedFile(from: tempUrl, to: destUrl) {
+                        let label = (rootUrl.standardizedFileURL == targetDir.standardizedFileURL)
+                            ? rootUrl.lastPathComponent
+                            : "\(rootUrl.lastPathComponent)/\(targetDir.lastPathComponent)"
+                        return (destUrl.lastPathComponent, label)
+                    }
+                }
+            }
+        }
+
+        // 2. 尝试直接写入宿主主程序的 Documents 目录（我的iPhone/传送门）
+        let markerUrl = groupUrl.appendingPathComponent("host_documents_path.txt")
+        if let rawPath = try? String(contentsOf: markerUrl, encoding: .utf8) {
+            let docsPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            var isDir: ObjCBool = false
+            if !docsPath.isEmpty,
+               FileManager.default.fileExists(atPath: docsPath, isDirectory: &isDir),
+               isDir.boolValue {
+                let docsUrl = URL(fileURLWithPath: docsPath, isDirectory: true)
+                let destUrl = uniqueFileUrl(in: docsUrl, fileName: cleanName)
+                if writeCoordinatedFile(from: tempUrl, to: destUrl) {
+                    return (destUrl.lastPathComponent, "我的iPhone/传送门")
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func ensureMFilesSubdirectory(under rootUrl: URL) -> URL {
+        if rootUrl.lastPathComponent.caseInsensitiveCompare("MFiles") == .orderedSame {
+            return rootUrl
+        }
+        let sub = rootUrl.appendingPathComponent("MFiles", isDirectory: true)
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: sub.path, isDirectory: &isDir) || !isDir.boolValue {
+            try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        }
+        return sub
+    }
+
+    private func writeCoordinatedFile(from srcUrl: URL, to destUrl: URL) -> Bool {
+        var coordError: NSError?
+        var writeOk = false
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: destUrl, options: .forReplacing, error: &coordError) { target in
+            do {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+                try FileManager.default.copyItem(at: srcUrl, to: target)
+                try? FileManager.default.removeItem(at: srcUrl)
+                writeOk = true
+            } catch {
+                writeOk = false
+            }
+        }
+        return writeOk && coordError == nil
+    }
+
+    private func recordShareLog(_ message: String, groupUrl: URL) {
+        let logsDir = groupUrl.appendingPathComponent("ShareLogs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let ts = String(format: "%.6f", Date().timeIntervalSince1970)
+        let logFile = logsDir.appendingPathComponent("\(ts)_\(UUID().uuidString).txt")
+        try? message.write(to: logFile, atomically: true, encoding: .utf8)
+    }
+
+    private func sanitizeIncomingFileName(_ baseName: String) -> String {
+        var clean = baseName.isEmpty ? "received.bin" : baseName
+        if clean.hasPrefix(".") {
+            let trimmed = String(clean.drop(while: { $0 == "." }))
+            clean = trimmed.isEmpty ? "dotfile.bin" : "_.\(trimmed)"
+        }
+        return clean
+    }
+
+    private func uniqueFileUrl(in directory: URL, fileName: String) -> URL {
+        var url = directory.appendingPathComponent(fileName)
+        var idx = 1
+        while FileManager.default.fileExists(atPath: url.path) {
+            let stem = (fileName as NSString).deletingPathExtension
+            let ext = (fileName as NSString).pathExtension
+            let next = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            url = directory.appendingPathComponent(next)
+            idx += 1
+        }
+        return url
+    }
+
+    // MARK: - 提取分享内容（兼容媒体实体与 Telegram 等第三方 file-url 包装）
 
     private func extractProvider(
         _ provider: NSItemProvider,
@@ -196,10 +346,8 @@ final class ShareViewController: UIViewController {
         into stagingDir: URL,
         completion: @escaping (BatchManifest.Entry?) -> Void
     ) {
-        let preferredType = selectBestTypeIdentifier(for: provider)
-
-        if let typeId = preferredType {
-            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+        if let concreteTypeId = selectConcreteDataTypeIdentifier(for: provider) {
+            provider.loadFileRepresentation(forTypeIdentifier: concreteTypeId) { url, _ in
                 if let srcUrl = url {
                     let accessed = srcUrl.startAccessingSecurityScopedResource()
                     defer {
@@ -214,15 +362,105 @@ final class ShareViewController: UIViewController {
                         completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
                         return
                     } catch {
+                        // 继续尝试 file-url 解包或 UIImage 兜底
+                    }
+                }
+                self.extractFromFileURLOrImage(provider: provider, index: index, into: stagingDir, completion: completion)
+            }
+        } else {
+            extractFromFileURLOrImage(provider: provider, index: index, into: stagingDir, completion: completion)
+        }
+    }
+
+    /// 仅选择非 URL 的实体文件/媒体类型标识，避免对 public.file-url 调用 loadFileRepresentation 得到 bplist00
+    private func selectConcreteDataTypeIdentifier(for provider: NSItemProvider) -> String? {
+        let registered = provider.registeredTypeIdentifiers
+        let nonUrlTypes = registered.filter { id in
+            if id == UTType.fileURL.identifier || id == UTType.url.identifier {
+                return false
+            }
+            if let ut = UTType(id), ut.conforms(to: .url) {
+                return false
+            }
+            return true
+        }
+
+        // 1. 优先匹配视频
+        if let movieId = nonUrlTypes.first(where: { UTType($0)?.conforms(to: .movie) == true }) {
+            return movieId
+        }
+        // 2. 匹配图片
+        if let imageId = nonUrlTypes.first(where: { UTType($0)?.conforms(to: .image) == true }) {
+            return imageId
+        }
+        // 3. 匹配非纯文本的实体数据/自定义文件类型（如 .deb / .zip / .pdf / public.data）
+        if let dataId = nonUrlTypes.first(where: { id in
+            if let ut = UTType(id) {
+                return !ut.conforms(to: .plainText)
+            }
+            return true
+        }) {
+            return dataId
+        }
+        return nil
+    }
+
+    private func extractFromFileURLOrImage(
+        provider: NSItemProvider,
+        index: Int,
+        into stagingDir: URL,
+        completion: @escaping (BatchManifest.Entry?) -> Void
+    ) {
+        let fileUrlTypeId = provider.registeredTypeIdentifiers.first(where: { id in
+            id == UTType.fileURL.identifier || UTType(id)?.conforms(to: .fileURL) == true
+        })
+
+        if let urlType = fileUrlTypeId {
+            provider.loadItem(forTypeIdentifier: urlType, options: nil) { item, _ in
+                if let resolvedUrl = self.unwrapFileURL(from: item), resolvedUrl.isFileURL {
+                    let accessed = resolvedUrl.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { resolvedUrl.stopAccessingSecurityScopedResource() }
+                    }
+
+                    let originalName = self.resolveFileName(provider: provider, fileUrl: resolvedUrl, index: index)
+                    let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
+                    let destUrl = stagingDir.appendingPathComponent(stagedName)
+                    do {
+                        try FileManager.default.copyItem(at: resolvedUrl, to: destUrl)
+                        completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
+                        return
+                    } catch {
                         // 拷贝失败时继续尝试 UIImage 兜底
                     }
                 }
-
                 self.fallbackLoadImage(provider: provider, index: index, into: stagingDir, completion: completion)
             }
         } else {
             fallbackLoadImage(provider: provider, index: index, into: stagingDir, completion: completion)
         }
+    }
+
+    private func unwrapFileURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL {
+            return url
+        }
+        if let nsUrl = item as? NSURL {
+            return nsUrl as URL
+        }
+        if let str = item as? String {
+            return URL(string: str)
+        }
+        if let data = item as? Data {
+            if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [Any],
+               let firstStr = plist.first as? String {
+                return URL(string: firstStr)
+            }
+            if let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return URL(string: str)
+            }
+        }
+        return nil
     }
 
     private func fallbackLoadImage(
@@ -254,78 +492,34 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private func selectBestTypeIdentifier(for provider: NSItemProvider) -> String? {
-        let registered = provider.registeredTypeIdentifiers
-        // 1. 优先匹配视频（兼容实况照片附带视频或相册视频直传）
-        if let movieId = registered.first(where: { UTType($0)?.conforms(to: .movie) == true }) {
-            return movieId
-        }
-        // 2. 匹配原图（HEIC / JPEG / PNG 等）
-        if let imageId = registered.first(where: { UTType($0)?.conforms(to: .image) == true }) {
-            return imageId
-        }
-        // 3. 匹配文件 URL
-        if let fileUrlId = registered.first(where: { UTType($0)?.conforms(to: .fileURL) == true }) {
-            return fileUrlId
-        }
-        // 4. 匹配任意通用文件数据
-        if let itemId = registered.first(where: { UTType($0)?.conforms(to: .item) == true }) {
-            return itemId
-        }
-        return registered.first
-    }
-
     private func resolveFileName(provider: NSItemProvider, fileUrl: URL, index: Int) -> String {
         let urlName = fileUrl.lastPathComponent
         let ext = fileUrl.pathExtension
+        let genericNames: Set<String> = ["文件URL", "File URL", "URL", "data", "item"]
+
         if let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !suggested.isEmpty {
+           !suggested.isEmpty,
+           !genericNames.contains(suggested) {
             let safeSuggested = (suggested as NSString).lastPathComponent
-            if (safeSuggested as NSString).pathExtension.isEmpty && !ext.isEmpty {
-                return "\(safeSuggested).\(ext)"
+            if !(safeSuggested as NSString).pathExtension.isEmpty {
+                return safeSuggested
             }
-            return safeSuggested
+            if !urlName.isEmpty && !genericNames.contains(urlName) {
+                return urlName
+            }
+            return ext.isEmpty ? safeSuggested : "\(safeSuggested).\(ext)"
         }
-        if !urlName.isEmpty {
+
+        if !urlName.isEmpty && !genericNames.contains(urlName) {
             return urlName
         }
         return ext.isEmpty ? "shared_\(index + 1).bin" : "shared_\(index + 1).\(ext)"
     }
 
-    private func openHostApp(completion: @escaping () -> Void) {
-        guard let url = URL(string: "mfiles://share-import") else {
-            completion()
-            return
-        }
-        var completed = false
-        let finishOnce = {
-            guard !completed else { return }
-            completed = true
-            completion()
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            finishOnce()
-        }
-
-        let selector = #selector(URLOpeningApplication.open(_:options:completionHandler:))
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: selector), let app = current as? AnyObject {
-                app.open(url, options: [:]) { _ in
-                    finishOnce()
-                }
-                return
-            }
-            responder = current.next
-        }
-        finishOnce()
-    }
-
-    private func finishWithNotice(_ message: String) {
+    private func finishWithNotice(_ message: String, delay: TimeInterval) {
         spinner.stopAnimating()
         statusLabel.text = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.completeExtension()
         }
     }
