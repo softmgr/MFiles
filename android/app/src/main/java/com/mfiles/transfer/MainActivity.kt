@@ -190,10 +190,35 @@ class MainActivity : ComponentActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun makeRoundedBg(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, radiusDp: Int = 8): android.graphics.drawable.Drawable {
+        val gd = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(1), strokeColor)
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x26888888),
+                gd,
+                null
+            )
+        } else {
+            gd
+        }
+    }
+
     private fun buildUI() {
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
         val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
+        val borderColor = if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        val accentStroke = if (night) 0x660A84FF.toInt() else 0x55007AFF.toInt()
+        val destructiveBg = 0x24FF3B30.toInt()
+        val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
 
         val screenRoot = FrameLayout(this)
 
@@ -211,7 +236,7 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            setBackgroundColor(cardBgColor)
+            background = makeRoundedBg(cardBgColor)
         }
 
         val qrSize = dp(88)
@@ -309,7 +334,7 @@ class MainActivity : ComponentActivity() {
             setImageResource(R.drawable.btn_scan)
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(2), 0, dp(2), dp(2))
+            setPadding(dp(2), 0, 0, dp(2))
             layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
                 gravity = Gravity.END
             }
@@ -330,7 +355,6 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.END
-                rightMargin = dp(2)
             }
         }
         val tvKeepLabel = TextView(this).apply {
@@ -390,22 +414,44 @@ class MainActivity : ComponentActivity() {
         topCard.addView(rightCol)
         root.addView(topCard)
 
-        // 手动连接区
+        // 手动连接区（0dp 水平内边距，左右边缘与上下卡片齐平）
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(4))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(5))
         }
         etIp = EditText(this).apply {
             hint = "目标 IP 地址"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2.2f)
+            textSize = 14f
+            isSingleLine = true
+            background = makeRoundedBg(cardBgColor, borderColor)
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 2.2f).apply {
+                rightMargin = dp(8)
+            }
         }
         etCode = EditText(this).apply {
             hint = "6位配对码"
+            textSize = 14f
+            isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
+            background = makeRoundedBg(cardBgColor, borderColor)
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.35f).apply {
+                rightMargin = dp(8)
+            }
         }
         btnConnect = Button(this).apply {
             text = "连接"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(accentColor)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(68), dp(40))
             setOnClickListener {
                 val ip = etIp.text.toString().trim()
                 val code = etCode.text.toString().trim()
@@ -419,19 +465,35 @@ class MainActivity : ComponentActivity() {
         inputRow.addView(etIp); inputRow.addView(etCode); inputRow.addView(btnConnect)
         root.addView(inputRow)
 
-        // 操作按钮栏
+        // 操作按钮栏（左右各占一半，0dp 水平外边距，边缘与上下卡片齐平）
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(5), 0, dp(10))
         }
         val btnSendFiles = Button(this).apply {
             text = "传送文件"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(accentColor)
+            setPadding(0, 0, 0, 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                rightMargin = dp(5)
+            }
             setOnClickListener { filePicker.launch(arrayOf("*/*")) }
         }
         val btnSendClip = Button(this).apply {
             text = "传送剪贴板"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            textSize = 14f
+            setTextColor(accentColor)
+            background = makeRoundedBg(cardBgColor, accentStroke)
+            setPadding(0, 0, 0, 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                leftMargin = dp(5)
+            }
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
@@ -488,14 +550,12 @@ class MainActivity : ComponentActivity() {
         tvLogs = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setBackgroundColor(cardBgColor)
+            background = makeRoundedBg(cardBgColor)
             setPadding(dp(10), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                rightMargin = dp(4)
-            }
+            )
         }
         scrollContent.addView(tvLogs)
         mainScroll.addView(scrollContent)
@@ -506,12 +566,7 @@ class MainActivity : ComponentActivity() {
         progressLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(cardBgColor)
-                setStroke(dp(1), if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-            }
+            background = makeRoundedBg(cardBgColor, borderColor, 12)
             elevation = dp(8).toFloat()
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = FrameLayout.LayoutParams(
@@ -545,9 +600,14 @@ class MainActivity : ComponentActivity() {
         val btnAbort = Button(this).apply {
             text = "中止传送"
             textSize = 13.5f
+            setTextColor(destructiveText)
+            background = makeRoundedBg(destructiveBg)
+            setPadding(0, 0, 0, 0)
+            minHeight = 0
+            minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(
                 dp(168),
-                dp(44)
+                dp(42)
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = dp(8)
@@ -679,6 +739,13 @@ class MainActivity : ComponentActivity() {
         val svc = service ?: return
         refreshLocalIpAndQrIfNeeded()
 
+        val night = isNightMode()
+        val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        val toggleBg = if (night) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
+        val destructiveBg = 0x24FF3B30.toInt()
+        val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
+
         val savedPeers = svc.getSavedPeers()
         val activePeer = savedPeers.firstOrNull { it.connected }
         val locked = (activePeer != null)
@@ -690,7 +757,10 @@ class MainActivity : ComponentActivity() {
         }
         etIp.isEnabled = !locked
         etCode.isEnabled = !locked
+        etIp.alpha = if (locked) 0.6f else 1.0f
+        etCode.alpha = if (locked) 0.6f else 1.0f
         btnConnect.isEnabled = !locked
+        btnConnect.background = makeRoundedBg(if (locked) 0x598E8E93.toInt() else accentColor)
         // 保持扫码按钮始终可用，支持继续扫码连接多台设备
         btnScan.isEnabled = true
         btnScan.alpha = 1.0f
@@ -703,7 +773,12 @@ class MainActivity : ComponentActivity() {
                 text = "暂无已配对设备"
                 textSize = 12f
                 alpha = 0.65f
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = makeRoundedBg(cardBgColor)
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             })
         } else {
             for (p in savedPeers) {
@@ -715,7 +790,14 @@ class MainActivity : ComponentActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(4), 0, dp(4))
+                    background = makeRoundedBg(cardBgColor)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(6)
+                    }
                 }
                 val label = TextView(this).apply {
                     text = "$statusTag ${p.name}\n(${p.ip})"
@@ -723,19 +805,23 @@ class MainActivity : ComponentActivity() {
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        rightMargin = dp(6)
+                        rightMargin = dp(8)
                     }
                 }
                 // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
                 val btnHeight = dp(44)
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
-                    textSize = 13.5f
-                    minWidth = dp(52)
-                    minimumWidth = dp(52)
-                    setPadding(dp(10), 0, dp(10), 0)
+                    textSize = 13f
+                    setTextColor(accentColor)
+                    background = makeRoundedBg(toggleBg, radiusDp = 6)
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(12), 0, dp(12), 0)
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight).apply {
-                        rightMargin = dp(4)
+                        rightMargin = dp(6)
                     }
                     setOnClickListener {
                         if (p.connected) svc.disconnectPeer(p.deviceId)
@@ -744,10 +830,14 @@ class MainActivity : ComponentActivity() {
                 }
                 val btnDel = Button(this).apply {
                     text = "删除"
-                    textSize = 13.5f
-                    minWidth = dp(52)
-                    minimumWidth = dp(52)
-                    setPadding(dp(10), 0, dp(10), 0)
+                    textSize = 13f
+                    setTextColor(destructiveText)
+                    background = makeRoundedBg(destructiveBg, radiusDp = 6)
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(12), 0, dp(12), 0)
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight)
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
@@ -766,6 +856,10 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshDiscovered() {
         val svc = service ?: return
+        val night = isNightMode()
+        val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+
         discoveredContainer.removeAllViews()
         val list = svc.getDiscoveredDevices()
         if (list.isEmpty()) {
@@ -773,15 +867,28 @@ class MainActivity : ComponentActivity() {
                 text = "暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）"
                 textSize = 12f
                 alpha = 0.65f
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = makeRoundedBg(cardBgColor)
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             })
             return
         }
         val locked = svc.getConnectedPeers().isNotEmpty()
         for (d in list) {
-            val btn = Button(this).apply {
-                text = "${d.name} (${d.ip})"
-                textSize = 13f
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = makeRoundedBg(cardBgColor)
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
                 setOnClickListener {
                     if (locked) return@setOnClickListener
                     etIp.setText(d.ip)
@@ -791,7 +898,19 @@ class MainActivity : ComponentActivity() {
                     imm.showSoftInput(etCode, InputMethodManager.SHOW_IMPLICIT)
                 }
             }
-            discoveredContainer.addView(btn)
+            val tvName = TextView(this).apply {
+                text = "${d.name} (${d.ip})"
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvFill = TextView(this).apply {
+                text = "填入"
+                textSize = 12f
+                setTextColor(accentColor)
+            }
+            row.addView(tvName)
+            row.addView(tvFill)
+            discoveredContainer.addView(row)
         }
     }
 

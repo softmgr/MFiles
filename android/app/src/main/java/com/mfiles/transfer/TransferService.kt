@@ -960,26 +960,38 @@ class TransferService : Service() {
     }
 
     private fun openTempDownloadStream(sess: PeerSession, finalFileName: String): OutputStream? {
-        val tempName = "$finalFileName.mfiles_part_tmp"
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, tempName)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            sess.currentTempUri = uri
-            sess.currentTempFile = null
-            contentResolver.openOutputStream(uri)
-        } else {
+        val neutralTempName = "mfiles_tmp_${System.nanoTime()}.part"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, neutralTempName)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MFiles")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    val os = contentResolver.openOutputStream(uri)
+                    if (os != null) {
+                        sess.currentTempUri = uri
+                        sess.currentTempFile = null
+                        return os
+                    }
+                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
+        return try {
             @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
             dir.mkdirs()
-            val f = File(dir, tempName)
+            val f = File(dir, neutralTempName)
             if (f.exists()) f.delete()
             sess.currentTempUri = null
             sess.currentTempFile = f
             FileOutputStream(f)
+        } catch (e: Exception) {
+            log("创建本地下载文件失败（${finalFileName}）：${e.message}")
+            null
         }
     }
 
@@ -1007,40 +1019,104 @@ class TransferService : Service() {
         }
 
         if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val ext = desiredName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+            val mimeType = if (ext == "apk") {
+                "application/vnd.android.package-archive"
+            } else {
+                android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            }
+
+            var committedDirect = false
+            var actualName = desiredName
             try {
                 val updateValues = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, desiredName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
-                contentResolver.update(uri, updateValues, null, null)
-                var actualName = desiredName
-                contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-                        if (idx >= 0) actualName = c.getString(idx) ?: desiredName
+                val rows = contentResolver.update(uri, updateValues, null, null)
+                if (rows > 0) {
+                    contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nameIdx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            val sizeIdx = c.getColumnIndex(MediaStore.Downloads.SIZE)
+                            if (nameIdx >= 0) actualName = c.getString(nameIdx) ?: desiredName
+                            val sz = if (sizeIdx >= 0) c.getLong(sizeIdx) else 1L
+                            if (sz > 0L) committedDirect = true
+                        }
                     }
                 }
+            } catch (_: Exception) {}
+
+            if (committedDirect) {
                 log("文件已保存至系统下载目录 Download/MFiles：$actualName")
-            } catch (_: Exception) {
-                log("文件已保存至系统下载目录 Download/MFiles：$desiredName")
+                return
             }
+
+            // 系统安全组件限制直接写入 .apk 时，自动将已写入的临时流提交为 .zip 后缀防止丢文件
+            val fallbackZipName = "$desiredName.zip"
+            try {
+                val zipValues = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fallbackZipName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                val rows = contentResolver.update(uri, zipValues, null, null)
+                if (rows > 0) {
+                    var savedZip = fallbackZipName
+                    contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (idx >= 0) savedZip = c.getString(idx) ?: fallbackZipName
+                        }
+                    }
+                    log("系统限制直接保存 .apk，已自动保存至 Download/MFiles：$savedZip（重命名去掉 .zip 即可安装）")
+                    return
+                }
+            } catch (_: Exception) {}
+
+            try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            log("文件保存失败（系统拒绝写入）：$desiredName")
         } else if (file != null) {
             @Suppress("DEPRECATION")
             val dir = file.parentFile ?: File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MFiles")
-            var target = File(dir, desiredName)
-            if (target.exists()) {
-                val dot = desiredName.lastIndexOf('.')
-                val stem = if (dot > 0) desiredName.substring(0, dot) else desiredName
-                val ext = if (dot > 0) desiredName.substring(dot) else ""
-                var idx = 1
-                while (target.exists()) {
-                    target = File(dir, "$stem ($idx)$ext")
-                    idx++
+            fun resolveUniqueTarget(baseName: String): File {
+                var target = File(dir, baseName)
+                if (target.exists()) {
+                    val dot = baseName.lastIndexOf('.')
+                    val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+                    val ext = if (dot > 0) baseName.substring(dot) else ""
+                    var idx = 1
+                    while (target.exists()) {
+                        target = File(dir, "$stem ($idx)$ext")
+                        idx++
+                    }
+                }
+                return target
+            }
+
+            val primaryTarget = resolveUniqueTarget(desiredName)
+            if (file.renameTo(primaryTarget)) {
+                MediaScannerConnection.scanFile(this, arrayOf(primaryTarget.absolutePath), null, null)
+                log("文件已保存至系统下载目录 Download/MFiles：${primaryTarget.name}")
+            } else {
+                val fallbackTarget = resolveUniqueTarget("$desiredName.zip")
+                if (file.renameTo(fallbackTarget)) {
+                    MediaScannerConnection.scanFile(this, arrayOf(fallbackTarget.absolutePath), null, null)
+                    log("系统限制直接保存 .apk，已自动保存至 Download/MFiles：${fallbackTarget.name}（重命名去掉 .zip 即可安装）")
+                } else {
+                    try { file.delete() } catch (_: Exception) {}
+                    log("文件保存失败：$desiredName")
                 }
             }
-            val finalFile = if (file.renameTo(target)) target else file
-            MediaScannerConnection.scanFile(this, arrayOf(finalFile.absolutePath), null, null)
-            log("文件已保存至系统下载目录 Download/MFiles：${finalFile.name}")
+        } else {
+            log("文件保存失败（未创建本地文件）：$desiredName")
         }
     }
 
