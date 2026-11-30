@@ -816,7 +816,7 @@ namespace {
                 DpiScale(132, dpi), DpiScale(78, dpi), DpiScale(412, dpi), DpiScale(22, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
 
-            CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未配对设备（双击自动填入下方）：", WS_CHILD | WS_VISIBLE,
+            CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未配对设备（双击自动填入）：", WS_CHILD | WS_VISIBLE,
                 DpiScale(14, dpi), DpiScale(128, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,

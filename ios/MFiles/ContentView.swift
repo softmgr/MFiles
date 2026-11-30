@@ -155,28 +155,39 @@ struct ContentView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
 
-                    VStack(alignment: .trailing, spacing: 0) {
+                    VStack(alignment: .trailing, spacing: 2) {
                         Button {
                             presentQrScannerNative()
                         } label: {
                             Image("btn_scan")
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 42, height: 42)
-                                .padding(2)
+                                .frame(width: 36, height: 36)
                         }
 
-                        Spacer()
+                        Spacer(minLength: 0)
+
+                        HStack(spacing: 4) {
+                            Text("后台")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Toggle("后台保活", isOn: $mgr.keepAliveInBackground)
+                                .toggleStyle(SwitchToggleStyle())
+                                .labelsHidden()
+                                .scaleEffect(0.75)
+                        }
+                        .frame(height: 22)
 
                         HStack(spacing: 4) {
                             Text("常亮")
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundColor(.secondary)
                             Toggle("保持屏幕常亮", isOn: $mgr.keepScreenOn)
                                 .toggleStyle(SwitchToggleStyle())
                                 .labelsHidden()
-                                .scaleEffect(0.82)
+                                .scaleEffect(0.75)
                         }
+                        .frame(height: 22)
                     }
                     .frame(height: 92)
                 }

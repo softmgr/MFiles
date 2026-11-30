@@ -47,6 +47,10 @@
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>传送门 跨路由局域网文件与剪贴板互通，用于发现周边设备并安全传输文件与剪贴板内容。</string>
     <key>NSBonjourServices</key>

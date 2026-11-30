@@ -2,6 +2,7 @@
 import Foundation
 import Darwin
 import UIKit
+import AVFoundation
 import CoreImage
 import Network
 
@@ -42,6 +43,20 @@ final class TransferManager: ObservableObject {
             UserDefaults.standard.set(keepScreenOn, forKey: keepScreenOnKey)
             DispatchQueue.main.async {
                 UIApplication.shared.isIdleTimerDisabled = self.keepScreenOn
+            }
+        }
+    }
+    private let keepAliveBgKey = "mfiles_keep_alive_bg_v1"
+    @Published var keepAliveInBackground: Bool {
+        didSet {
+            UserDefaults.standard.set(keepAliveInBackground, forKey: keepAliveBgKey)
+            if !keepAliveInBackground {
+                BackgroundAudioKeepAlive.shared.stop()
+                if UIApplication.shared.applicationState == .background {
+                    performBackgroundSuspend()
+                }
+            } else if UIApplication.shared.applicationState == .background {
+                _ = BackgroundAudioKeepAlive.shared.start()
             }
         }
     }
@@ -120,6 +135,11 @@ final class TransferManager: ObservableObject {
     private var lastUnpairPushTime: [String: Date] = [:]
 
     private init() {
+        if UserDefaults.standard.object(forKey: keepAliveBgKey) == nil {
+            self.keepAliveInBackground = true
+        } else {
+            self.keepAliveInBackground = UserDefaults.standard.bool(forKey: keepAliveBgKey)
+        }
         loadSavedPeers()
         let stored = UserDefaults.standard.string(forKey: customDeviceNameKey) ?? ""
         let trimmedStored = Self.sanitizeDeviceName(stored).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -223,6 +243,9 @@ final class TransferManager: ObservableObject {
             self.isScreenLocked = true
             self.resumeWorkItem?.cancel()
             self.resumeWorkItem = nil
+            if self.keepAliveInBackground && (BackgroundAudioKeepAlive.shared.isRunning || BackgroundAudioKeepAlive.shared.start()) {
+                return
+            }
             if !self.isTransferring {
                 self.performBackgroundSuspend()
             }
@@ -983,21 +1006,24 @@ final class TransferManager: ObservableObject {
     }
 
     func scheduleResumeFromInactive() {
+        BackgroundAudioKeepAlive.shared.stop()
         lifecycleLock.lock()
+        bgSuspendWorkItem?.cancel()
+        bgSuspendWorkItem = nil
+        endBgTaskIfNeeded()
         resumeWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if UIApplication.shared.applicationState == .active && !self.isScreenLocked {
-                self.onAppBecameActive()
-            }
+        let work = DispatchWorkItem { [weak self] in
+            self?.onAppBecameActive()
         }
-        resumeWorkItem = item
+        resumeWorkItem = work
         lifecycleLock.unlock()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     /// App 冷启动或从后台/解锁切回前台时调用：清理死连接并自动重连上次连接过的设备
     func onAppBecameActive() {
+        BackgroundAudioKeepAlive.shared.stop()
         lifecycleLock.lock()
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
@@ -1031,19 +1057,31 @@ final class TransferManager: ObservableObject {
         resumeWorkItem = nil
         bgSuspendWorkItem?.cancel()
         bgSuspendWorkItem = nil
+        lifecycleLock.unlock()
 
-        // 未在传输文件时，不申请任何后台任务，直接立即释放套接字并安全挂起，避免锁屏/解锁时触发 RunningBoard 强杀
-        if !isTransferring {
-            lifecycleLock.unlock()
-            performBackgroundSuspend()
+        if keepAliveInBackground && BackgroundAudioKeepAlive.shared.start() {
+            log("后台保活已启动：锁屏与后台期间维持心跳连接")
             return
         }
 
-        endBgTaskIfNeeded()
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesActiveTransfer") { [weak self] in
+        // 未开启后台保活或音频会话未激活时，走原有安全挂起流程防止被系统强杀
+        lifecycleLock.lock()
+        if isInBackgroundSuspended {
+            lifecycleLock.unlock()
+            return
+        }
+        if bgTaskId == .invalid {
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "MFilesSuspend") { [weak self] in
+                self?.performBackgroundSuspend()
+            }
+        }
+        let work = DispatchWorkItem { [weak self] in
             self?.performBackgroundSuspend()
         }
+        bgSuspendWorkItem = work
         lifecycleLock.unlock()
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     private func endBgTaskIfNeeded() {
@@ -2242,5 +2280,118 @@ final class TransferManager: ObservableObject {
         var v: UInt32 = 0
         for i in 0..<4 { v = (v << 8) | UInt32(d[off + i]) }
         return v
+    }
+}
+
+final class BackgroundAudioKeepAlive {
+    static let shared = BackgroundAudioKeepAlive()
+
+    private var player: AVAudioPlayer?
+    private let lock = NSLock()
+    private(set) var isRunning = false
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if isRunning, let p = player, p.isPlaying {
+            return true
+        }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+
+            let wavData = Self.makeSilentWavData()
+            let audioPlayer = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+            audioPlayer.numberOfLoops = -1
+            audioPlayer.volume = 0.0
+            audioPlayer.prepareToPlay()
+            guard audioPlayer.play() else {
+                return false
+            }
+            self.player = audioPlayer
+            self.isRunning = true
+            return true
+        } catch {
+            self.player = nil
+            self.isRunning = false
+            return false
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        player?.stop()
+        player = nil
+        isRunning = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+            return
+        }
+        if type == .ended {
+            if UIApplication.shared.applicationState == .background && TransferManager.shared.keepAliveInBackground {
+                _ = start()
+            }
+        }
+    }
+
+    /// 生成 1 秒 8kHz 单声道 16-bit 零振幅静音 WAV 数据（16,044 字节）
+    private static func makeSilentWavData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let dataSize: UInt32 = byteRate
+        let riffChunkSize: UInt32 = 36 + dataSize
+
+        var data = Data()
+        data.reserveCapacity(44 + Int(dataSize))
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendU32LE(&data, riffChunkSize)
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendU32LE(&data, 16)
+        appendU16LE(&data, 1) // PCM
+        appendU16LE(&data, numChannels)
+        appendU32LE(&data, sampleRate)
+        appendU32LE(&data, byteRate)
+        appendU16LE(&data, blockAlign)
+        appendU16LE(&data, bitsPerSample)
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendU32LE(&data, dataSize)
+        data.append(Data(count: Int(dataSize)))
+        return data
+    }
+
+    private static func appendU16LE(_ d: inout Data, _ v: UInt16) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    private static func appendU32LE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 24) & 0xFF))
     }
 }
