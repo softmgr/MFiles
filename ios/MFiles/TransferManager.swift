@@ -250,6 +250,12 @@ final class TransferManager: ObservableObject {
             self.isScreenLocked = true
             self.resumeWorkItem?.cancel()
             self.resumeWorkItem = nil
+            // 无 Wi-Fi 连接（仅数据流量或完全断网）时，锁屏立即停止后台活动
+            if !self.hasActiveLanInterface() && !self.isTransferring {
+                BackgroundAudioKeepAlive.shared.stop()
+                self.performBackgroundSuspend()
+                return
+            }
             if self.keepAliveInBackground && (BackgroundAudioKeepAlive.shared.isRunning || BackgroundAudioKeepAlive.shared.start()) {
                 return
             }
@@ -257,6 +263,7 @@ final class TransferManager: ObservableObject {
                 self.performBackgroundSuspend()
             }
         }
+
         NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil,
@@ -298,7 +305,7 @@ final class TransferManager: ObservableObject {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self = self, !self.isInBackgroundSuspended else { return }
+            guard let self = self else { return }
             let currentIps = self.getLocalIPAddresses()
             let currentSet = Set(currentIps)
             let prevSet = self.lastKnownLocalIps
@@ -306,9 +313,25 @@ final class TransferManager: ObservableObject {
 
             self.refreshLocalNetworkInfoIfNeeded()
 
+            let isBackgroundOrLocked = self.isScreenLocked || (UIApplication.shared.applicationState == .background)
+
             if path.status != .satisfied || currentSet.isEmpty {
                 self.dropAllSessionsForNetworkLoss()
-            } else if !prevSet.isEmpty && prevSet != currentSet {
+                if isBackgroundOrLocked && !self.isTransferring {
+                    BackgroundAudioKeepAlive.shared.stop()
+                    self.performBackgroundSuspend()
+                }
+                return
+            }
+
+            if self.isInBackgroundSuspended {
+                if !isBackgroundOrLocked || self.keepAliveInBackground {
+                    self.scheduleResumeFromInactive()
+                }
+                return
+            }
+
+            if !prevSet.isEmpty && prevSet != currentSet {
                 self.dropSessionsNotMatchingLocalSubnets(currentIps)
                 if !self.isInBackgroundSuspended {
                     self.reconnectLastPeerIfNeeded()
@@ -969,9 +992,18 @@ final class TransferManager: ObservableObject {
     }
 
     func connectToPeer(ip: String, port: UInt16, pairCode: String, isAutoReconnect: Bool = false, isFreshPair: Bool = false) {
-        let cleanIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInput = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawInput.isEmpty else { return }
+        var cleanIp = rawInput
+        var resolvedPort = port
+        if let colonIdx = rawInput.firstIndex(of: ":") {
+            cleanIp = String(rawInput[..<colonIdx])
+            if let p = UInt16(rawInput[rawInput.index(after: colonIdx)...]), p > 0 {
+                resolvedPort = p
+            }
+        }
         guard !cleanIp.isEmpty else { return }
-        let endpointKey = "\(cleanIp):\(port)"
+        let endpointKey = "\(cleanIp):\(resolvedPort)"
 
         sessionsLock.lock()
         if connectingEndpoints.contains(endpointKey) {
@@ -1003,7 +1035,7 @@ final class TransferManager: ObservableObject {
             }
 
             // 1. 优先使用 Network.framework 建立连接
-            let nwAttempt = self.connectWithNetworkFramework(ip: cleanIp, port: port, timeoutSec: 3)
+            let nwAttempt = self.connectWithNetworkFramework(ip: cleanIp, port: resolvedPort, timeoutSec: 3)
             if let conn = nwAttempt.conn {
                 self.handleSocket(fd: -1, nwConn: conn, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
                 return
@@ -1011,7 +1043,7 @@ final class TransferManager: ObservableObject {
 
             // 2. 自动回退至同网段绑定 BSD Socket 重试
             let ifIdx = self.findInterfaceIndexForIp(cleanIp)
-            let bsdAttempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 2, bindWifiIfIndex: ifIdx)
+            let bsdAttempt = self.connectWithTimeout(ip: cleanIp, port: resolvedPort, timeoutSec: 2, bindWifiIfIndex: ifIdx)
             if bsdAttempt.fd >= 0 {
                 self.handleSocket(fd: bsdAttempt.fd, nwConn: nil, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
                 return
@@ -1144,11 +1176,13 @@ final class TransferManager: ObservableObject {
         bgSuspendWorkItem = nil
         lifecycleLock.unlock()
 
-        if keepAliveInBackground && BackgroundAudioKeepAlive.shared.start() {
+        // 无 Wi-Fi（纯蜂窝流量或完全断网）时停止后台活动，省电防强杀
+        if keepAliveInBackground && hasActiveLanInterface() && BackgroundAudioKeepAlive.shared.start() {
             return
         }
 
         // 未开启后台保活或音频会话未激活时，走原有安全挂起流程防止被系统强杀
+        BackgroundAudioKeepAlive.shared.stop()
         lifecycleLock.lock()
         if isInBackgroundSuspended {
             lifecycleLock.unlock()
@@ -2074,6 +2108,11 @@ final class TransferManager: ObservableObject {
             freeifaddrs(ifaddr)
         }
         return en0Ips + otherIps
+    }
+
+    /// 检测当前是否存在可用的本地局域网/Wi-Fi IPv4 接口（纯数据流量或断网时返回 false）
+    func hasActiveLanInterface() -> Bool {
+        return !getLocalIPAddresses().isEmpty
     }
 
     func refreshLocalNetworkInfoIfNeeded() {

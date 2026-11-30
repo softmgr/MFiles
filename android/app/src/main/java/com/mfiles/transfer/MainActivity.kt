@@ -159,6 +159,16 @@ class MainActivity : ComponentActivity() {
         bindService(intent, conn, Context.BIND_AUTO_CREATE)
     }
 
+    override fun onStart() {
+        super.onStart()
+        service?.setAppInBackground(false)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        service?.setAppInBackground(true)
+    }
+
     override fun onResume() {
         super.onResume()
         refreshLocalIpAndQrIfNeeded()
@@ -600,7 +610,7 @@ class MainActivity : ComponentActivity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dp(2), 0, 0, dp(2))
-            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
                 gravity = Gravity.END
             }
             contentDescription = "扫描二维码"
@@ -611,71 +621,30 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
         }
 
-        // iOS 风格左右滑块开关（42dp × 24dp，启动时自动同步 keepScreenOn 状态）
-        val keepRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val btnAbout = Button(this).apply {
+            text = "关于"
+            textSize = 12f
+            setTextColor(accentColor)
+            background = makeRoundedBg(if (night) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt(), radiusDp = 12)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(12), 0, dp(12), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                dp(26)
             ).apply {
                 gravity = Gravity.END
             }
+            setOnClickListener { showAboutDialog() }
         }
-        val tvKeepLabel = TextView(this).apply {
-            text = "常亮"
-            textSize = 12.5f
-            setTextColor(secondaryTextColor)
-            setPadding(0, 0, dp(6), 0)
-        }
-        val switchTrackDrawable = android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
-            setColor(
-                if (keepScreenOn) 0xFF34C759.toInt()
-                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-            )
-        }
-        val switchThumbDrawable = android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.OVAL
-            setColor(Color.WHITE)
-        }
-        val switchContainer = FrameLayout(this).apply {
-            background = switchTrackDrawable
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(24))
-        }
-        val switchThumb = View(this).apply {
-            background = switchThumbDrawable
-            translationX = if (keepScreenOn) dp(18).toFloat() else 0f
-            layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
-        }
-        switchContainer.addView(switchThumb)
-
-        val toggleKeepAction = View.OnClickListener {
-            keepScreenOn = !keepScreenOn
-            getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
-                .edit().putBoolean("keep_screen_on", keepScreenOn).apply()
-            switchTrackDrawable.setColor(
-                if (keepScreenOn) 0xFF34C759.toInt()
-                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-            )
-            switchThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
-            if (keepScreenOn) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-        }
-        tvKeepLabel.setOnClickListener(toggleKeepAction)
-        switchContainer.setOnClickListener(toggleKeepAction)
-
-        keepRow.addView(tvKeepLabel)
-        keepRow.addView(switchContainer)
 
         rightCol.addView(btnScan)
         rightCol.addView(rightSpacer)
-        rightCol.addView(keepRow)
+        rightCol.addView(btnAbout)
         topCard.addView(rightCol)
         root.addView(topCard)
 
@@ -771,6 +740,130 @@ class MainActivity : ComponentActivity() {
         }
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
         root.addView(actionRow)
+
+        fun makeIosStyleSwitch(initialOn: Boolean): Triple<FrameLayout, android.graphics.drawable.GradientDrawable, View> {
+            val track = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(
+                    if (initialOn) 0xFF34C759.toInt()
+                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                )
+            }
+            val thumb = View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.WHITE)
+                }
+                translationX = if (initialOn) dp(18).toFloat() else 0f
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
+            }
+            val box = FrameLayout(this).apply {
+                background = track
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(24))
+                addView(thumb)
+            }
+            return Triple(box, track, thumb)
+        }
+
+        val quickToggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        // 左列：后台保活（忽略电池优化白名单状态与引导）
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        var isIgnoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } else true
+
+        val (bgSwitchBox, bgTrack, bgThumb) = makeIosStyleSwitch(isIgnoringBatteryOpt)
+        val bgCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeRoundedBg(cardBgColor)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(5)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "后台保活"
+                textSize = 13f
+                setTextColor(if (night) Color.WHITE else Color.BLACK)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(bgSwitchBox)
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val curIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                    if (!curIgnored) {
+                        try {
+                            @SuppressLint("BatteryLife")
+                            val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            } catch (_: Exception) {}
+                        }
+                    } else {
+                        try {
+                            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Exception) {}
+                    }
+                    // 延迟刷新一次状态显示
+                    postDelayed({
+                        isIgnoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                        bgTrack.setColor(
+                            if (isIgnoringBatteryOpt) 0xFF34C759.toInt()
+                            else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                        )
+                        bgThumb.translationX = if (isIgnoringBatteryOpt) dp(18).toFloat() else 0f
+                    }, 800L)
+                }
+            }
+        }
+
+        // 右列：屏幕常亮
+        val (keepSwitchBox, keepTrack, keepThumb) = makeIosStyleSwitch(keepScreenOn)
+        val keepCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeRoundedBg(cardBgColor)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(5)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "屏幕常亮"
+                textSize = 13f
+                setTextColor(if (night) Color.WHITE else Color.BLACK)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(keepSwitchBox)
+            setOnClickListener {
+                keepScreenOn = !keepScreenOn
+                getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+                    .edit().putBoolean("keep_screen_on", keepScreenOn).apply()
+                keepTrack.setColor(
+                    if (keepScreenOn) 0xFF34C759.toInt()
+                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                )
+                keepThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+
+        quickToggleRow.addView(bgCard)
+        quickToggleRow.addView(keepCard)
+        root.addView(quickToggleRow)
 
         // 中下部整体上下滚动区域：同层局域网设备 + 已配对/在线设备 + 运行日志框
         mainScroll = ScrollView(this).apply {
@@ -1675,5 +1768,177 @@ class MainActivity : ComponentActivity() {
         activeImageReader = null
         try { cameraThread?.quitSafely() } catch (_: Exception) {}
         cameraThread = null
+    }
+
+    private fun showAboutDialog() {
+        val night = isNightMode()
+        val cardBg = if (night) 0xFF1C1C1E.toInt() else 0xFFFFFFFF.toInt()
+        val primaryText = if (night) Color.WHITE else Color.BLACK
+        val secondaryText = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = makeRoundedBg(cardBg, radiusDp = 16)
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+            layoutParams = ViewGroup.LayoutParams(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+
+        val ivLogo = ImageView(this).apply {
+            setImageResource(R.mipmap.mfiles)
+            layoutParams = LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+                bottomMargin = dp(12)
+            }
+        }
+
+        val tvName = TextView(this).apply {
+            text = Constants.APP_NAME
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(primaryText)
+            gravity = Gravity.CENTER
+        }
+
+        val tvVer = TextView(this).apply {
+            text = "版本：${BuildConfig.VERSION_NAME}"
+            textSize = 13.5f
+            setTextColor(secondaryText)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(2))
+        }
+
+        val tvAuthor = TextView(this).apply {
+            text = "作者：${Constants.APP_AUTHOR}"
+            textSize = 13.5f
+            setTextColor(secondaryText)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(14))
+        }
+
+        val tvStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(secondaryText)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val btnCheck = Button(this).apply {
+            text = "检查更新"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(accentColor, radiusDp = 8)
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(dp(180), dp(40)).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        val btnClose = Button(this).apply {
+            text = "关闭"
+            textSize = 13.5f
+            setTextColor(secondaryText)
+            background = makeRoundedBg(if (night) 0xFF2C2C2E.toInt() else 0xFFF2F2F7.toInt(), radiusDp = 8)
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(dp(180), dp(36))
+            setOnClickListener { dlg.dismiss() }
+        }
+
+        btnCheck.setOnClickListener {
+            btnCheck.isEnabled = false
+            btnCheck.text = "正在检查更新..."
+            tvStatus.visibility = View.GONE
+
+            Thread {
+                try {
+                    val url = java.net.URL("https://api.github.com/repos/${Constants.GITHUB_REPO}/releases/latest")
+                    val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                    }
+                    val code = conn.responseCode
+                    if (code != 200) {
+                        runOnUiThread {
+                            btnCheck.isEnabled = true
+                            btnCheck.text = "检查更新"
+                            tvStatus.text = "检查更新失败（HTTP $code）"
+                            tvStatus.visibility = View.VISIBLE
+                        }
+                        return@Thread
+                    }
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val json = org.json.JSONObject(body)
+                    val tagName = json.optString("tag_name", "").trim()
+                    val htmlUrl = json.optString("html_url", "https://github.com/${Constants.GITHUB_REPO}/releases")
+                    val hasNew = isRemoteVersionNewer(tagName, BuildConfig.VERSION_NAME)
+
+                    runOnUiThread {
+                        btnCheck.isEnabled = true
+                        btnCheck.text = "检查更新"
+                        if (hasNew) {
+                            tvStatus.text = "发现新版本：$tagName"
+                            tvStatus.visibility = View.VISIBLE
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("发现新版本 $tagName")
+                                .setMessage("当前版本：${BuildConfig.VERSION_NAME}\n是否立即前往更新页面下载？")
+                                .setPositiveButton("立即前往") { _, _ ->
+                                    try {
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl)))
+                                    } catch (_: Exception) {}
+                                }
+                                .setNegativeButton("稍后再说", null)
+                                .show()
+                        } else {
+                            tvStatus.text = "已是最新版"
+                            tvStatus.visibility = View.VISIBLE
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        btnCheck.isEnabled = true
+                        btnCheck.text = "检查更新"
+                        tvStatus.text = "检查更新失败：${e.message}"
+                        tvStatus.visibility = View.VISIBLE
+                    }
+                }
+            }.start()
+        }
+
+        root.addView(ivLogo)
+        root.addView(tvName)
+        root.addView(tvVer)
+        root.addView(tvAuthor)
+        root.addView(tvStatus)
+        root.addView(btnCheck)
+        root.addView(btnClose)
+
+        dlg.setContentView(root)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.show()
+    }
+
+    private fun isRemoteVersionNewer(remote: String, local: String): Boolean {
+        fun parse(v: String): List<Int> {
+            var s = v.trim().removePrefix("v").removePrefix("V")
+            val dash = s.indexOf('-')
+            if (dash >= 0) s = s.substring(0, dash)
+            return s.split('.').mapNotNull { it.toIntOrNull() }
+        }
+        val r = parse(remote).toMutableList()
+        val l = parse(local).toMutableList()
+        val n = maxOf(r.size, l.size)
+        while (r.size < n) r.add(0)
+        while (l.size < n) l.add(0)
+        for (i in 0 until n) {
+            if (r[i] > l[i]) return true
+            if (r[i] < l[i]) return false
+        }
+        return false
     }
 }

@@ -4,8 +4,9 @@
 #include "build_secrets.h"
 
 namespace MFilesConst {
-    constexpr const wchar_t* APP_NAME   = L"传送门";
-    constexpr const wchar_t* APP_AUTHOR = L"softmgr";
+    constexpr const wchar_t* APP_NAME    = L"传送门";
+    constexpr const wchar_t* APP_AUTHOR  = L"softmgr";
+    constexpr const wchar_t* GITHUB_REPO = L"softmgr/MFiles"; // GitHub 仓库 owner/repo（用于检查更新）
     // ================= 维护修改区（修改后重新编译即可） =================
     constexpr uint16_t DEFAULT_PORT       = 9527;   // 默认 TCP 监听与连接端口
     constexpr uint16_t DISCOVERY_UDP_PORT = 9528;   // 同层局域网 UDP 发现广播端口

@@ -9,10 +9,12 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <winhttp.h>
 #include <string>
 #include <utility>
 #include <vector>
 #include <algorithm>
+#include <thread>
 #include <cstdio>
 #include <cmath>
 #include "Constants.h"
@@ -26,6 +28,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 #if __has_include("version.h")
 #include "version.h"
@@ -44,6 +47,7 @@ namespace {
     constexpr UINT WM_UPDATE_LOGS       = WM_APP + 7;
     constexpr UINT WM_SHOW_BALLOON      = WM_APP + 8;
     constexpr UINT WM_PEER_CONNECTED    = WM_APP + 9;
+    constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 10;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -51,7 +55,8 @@ namespace {
         IDM_SEND_CLIP       = 1003,
         IDM_OPEN_RECV_DIR   = 1004,
         IDM_SETTINGS        = 1005,
-        IDM_EXIT            = 1006,
+        IDM_ABOUT           = 1006,
+        IDM_EXIT            = 1007,
         IDM_DISCONNECT_BASE = 2000
     };
 
@@ -59,6 +64,7 @@ namespace {
     HWND g_hMainWnd     = nullptr;
     HWND g_hConnectWnd  = nullptr;
     HWND g_hSettingsWnd = nullptr;
+    HWND g_hAboutWnd    = nullptr;
     HWND g_hTargetWnd   = nullptr;
     HWND g_hProgressWnd = nullptr;
     HICON g_hColorIcon  = nullptr;
@@ -113,8 +119,8 @@ namespace {
         return rc;
     }
 
-    HFONT CreateDpiFont(UINT dpi) {
-        return CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    HFONT CreateDpiFont(UINT dpi, int sizePx = 14, int weight = FW_NORMAL) {
+        return CreateFontW(-DpiScale(sizePx, dpi), 0, 0, 0, weight, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     }
 
@@ -139,6 +145,19 @@ namespace {
         std::string out(len, '\0');
         WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
         return out;
+    }
+
+    // 解析 "192.168.1.5" 或 "192.168.1.5:9528"
+    void ParseIpAndPort(const std::string& rawInput, std::string& outIp, uint16_t& outPort) {
+        outPort = MFilesConst::DEFAULT_PORT;
+        size_t colon = rawInput.find(':');
+        if (colon != std::string::npos) {
+            outIp = rawInput.substr(0, colon);
+            int p = std::atoi(rawInput.substr(colon + 1).c_str());
+            if (p > 0 && p <= 65535) outPort = static_cast<uint16_t>(p);
+        } else {
+            outIp = rawInput;
+        }
     }
 
     std::string GetJoinedLocalIps() {
@@ -194,6 +213,9 @@ namespace {
         if (preferredOwner && IsWindow(preferredOwner) && IsWindowVisible(preferredOwner)) {
             return preferredOwner;
         }
+        if (g_hAboutWnd && IsWindow(g_hAboutWnd) && IsWindowVisible(g_hAboutWnd)) {
+            return g_hAboutWnd;
+        }
         if (g_hConnectWnd && IsWindow(g_hConnectWnd) && IsWindowVisible(g_hConnectWnd)) {
             return g_hConnectWnd;
         }
@@ -229,6 +251,153 @@ namespace {
         }
         LocalFree(argv);
         return silent;
+    }
+
+    // ==================== GitHub Release 自动检查更新 ====================
+    struct UpdateCheckResult {
+        bool success = false;
+        bool hasNewVersion = false;
+        std::string latestVersion;
+        std::string htmlUrl;
+        std::string errorMsg;
+    };
+
+    std::vector<int> ParseVersionSegments(const std::string& ver) {
+        std::vector<int> nums;
+        std::string clean = ver;
+        if (!clean.empty() && (clean[0] == 'v' || clean[0] == 'V')) {
+            clean.erase(0, 1);
+        }
+        size_t dash = clean.find('-');
+        if (dash != std::string::npos) clean = clean.substr(0, dash);
+        int cur = 0;
+        bool inDigit = false;
+        for (char c : clean) {
+            if (c >= '0' && c <= '9') {
+                cur = cur * 10 + (c - '0');
+                inDigit = true;
+            } else {
+                if (inDigit) {
+                    nums.push_back(cur);
+                    cur = 0;
+                    inDigit = false;
+                }
+            }
+        }
+        if (inDigit) nums.push_back(cur);
+        return nums;
+    }
+
+    bool IsRemoteVersionNewer(const std::string& remoteVer, const std::string& localVer) {
+        auto r = ParseVersionSegments(remoteVer);
+        auto l = ParseVersionSegments(localVer);
+        size_t n = std::max(r.size(), l.size());
+        r.resize(n, 0);
+        l.resize(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            if (r[i] > l[i]) return true;
+            if (r[i] < l[i]) return false;
+        }
+        return false;
+    }
+
+    std::string ExtractJsonStringField(const std::string& json, const std::string& key) {
+        std::string pattern = "\"" + key + "\"";
+        size_t kpos = json.find(pattern);
+        if (kpos == std::string::npos) return {};
+        size_t colon = json.find(':', kpos + pattern.size());
+        if (colon == std::string::npos) return {};
+        size_t q1 = json.find('"', colon + 1);
+        if (q1 == std::string::npos) return {};
+        std::string val;
+        for (size_t i = q1 + 1; i < json.size(); ++i) {
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                val.push_back(json[i + 1]);
+                ++i;
+            } else if (json[i] == '"') {
+                break;
+            } else {
+                val.push_back(json[i]);
+            }
+        }
+        return val;
+    }
+
+    UpdateCheckResult FetchLatestGithubRelease() {
+        UpdateCheckResult res;
+        HINTERNET hSession = WinHttpOpen(L"MFiles-Updater/1.0",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) {
+            res.errorMsg = "初始化网络组件失败";
+            return res;
+        }
+        WinHttpSetTimeouts(hSession, 6000, 6000, 8000, 8000);
+
+        HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!hConnect) {
+            WinHttpCloseHandle(hSession);
+            res.errorMsg = "无法连接 GitHub 服务器";
+            return res;
+        }
+
+        std::wstring path = std::wstring(L"/repos/") + MFilesConst::GITHUB_REPO + L"/releases/latest";
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(),
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!hRequest) {
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            res.errorMsg = "创建更新请求失败";
+            return res;
+        }
+
+        WinHttpAddRequestHeaders(hRequest, L"Accept: application/vnd.github+json\r\n", -1L, WINHTTP_ADDREQ_FLAG_ADD);
+        BOOL bSent = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if (!bSent || !WinHttpReceiveResponse(hRequest, nullptr)) {
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            res.errorMsg = "请求 GitHub Releases 超时或失败";
+            return res;
+        }
+
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_DEFAULT, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+
+        std::string body;
+        DWORD dwSize = 0;
+        while (WinHttpQueryDataAvailable(hRequest, &dwSize) && dwSize > 0) {
+            std::vector<char> buf(dwSize + 1, 0);
+            DWORD dwDownloaded = 0;
+            if (WinHttpReadData(hRequest, buf.data(), dwSize, &dwDownloaded) && dwDownloaded > 0) {
+                body.append(buf.data(), dwDownloaded);
+            }
+        }
+
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+
+        if (statusCode != 200) {
+            res.errorMsg = "未检测到已发布的 Release（HTTP " + std::to_string(statusCode) + "）";
+            return res;
+        }
+
+        std::string tag = ExtractJsonStringField(body, "tag_name");
+        std::string url = ExtractJsonStringField(body, "html_url");
+        if (tag.empty()) {
+            res.errorMsg = "解析版本信息失败";
+            return res;
+        }
+
+        res.success = true;
+        res.latestVersion = tag;
+        res.htmlUrl = url.empty()
+            ? ("https://github.com/" + WideToUtf8(MFilesConst::GITHUB_REPO) + "/releases")
+            : url;
+        res.hasNewVersion = IsRemoteVersionNewer(tag, MFILES_VERSION_STR);
+        return res;
     }
 
     // 生成去色灰度托盘图标（未连接设备时使用）
@@ -368,7 +537,7 @@ namespace {
                 const auto& p = g_pendingSend.candidates[i];
                 std::wstring line = Utf8ToWide(p.name + "  (" + p.ip + ")");
                 SendMessageW(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
-                SendMessageW(hList, LB_SETSEL, TRUE, static_cast<LPARAM>(i)); // 默认全选
+                // SendMessageW(hList, LB_SETSEL, TRUE, static_cast<LPARAM>(i)); // 全选
             }
 
             CreateWindowExW(0, L"BUTTON", L"反选", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -849,13 +1018,8 @@ namespace {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 
-    bool IsVistaAndAbove() {
-        return IsWindowsVistaOrGreater();
-    }
-
-    bool IsWin7AndAbove() {
-        return IsWindows7OrGreater();
-    }
+    bool IsVistaAndAbove() { return IsWindowsVistaOrGreater(); }
+    bool IsWin7AndAbove() { return IsWindows7OrGreater(); }
 
     void EnableAdminDragDrop(HWND hwnd) {
         if (!hwnd) return;
@@ -929,7 +1093,7 @@ namespace {
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 DpiScale(88, dpi), DpiScale(247, dpi), DpiScale(195, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), g_hInst, nullptr);
-            SendMessageW(GetDlgItem(hwnd, IDC_EDIT_IP), EM_SETLIMITTEXT, 15, 0);
+            SendMessageW(GetDlgItem(hwnd, IDC_EDIT_IP), EM_SETLIMITTEXT, 21, 0);
 
             CreateWindowExW(0, L"STATIC", L"6位配对码：", WS_CHILD | WS_VISIBLE,
                 DpiScale(294, dpi), DpiScale(250, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
@@ -1121,7 +1285,10 @@ namespace {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_DISC_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiDiscovered.size())) {
                     const auto& d = g_uiDiscovered[sel];
-                    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_IP), Utf8ToWide(d.ip).c_str());
+                    std::string ipText = (d.port > 0 && d.port != MFilesConst::DEFAULT_PORT)
+                        ? (d.ip + ":" + std::to_string(d.port))
+                        : d.ip;
+                    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_IP), Utf8ToWide(ipText).c_str());
                     PeerInfo saved;
                     if (AppConfig::Instance().FindSavedPeer(d.deviceId, saved) && !saved.pairCode.empty()) {
                         SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_CODE), Utf8ToWide(saved.pairCode).c_str());
@@ -1132,13 +1299,16 @@ namespace {
                 wchar_t ipW[64] = { 0 }, codeW[16] = { 0 };
                 GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_IP), ipW, 64);
                 GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_CODE), codeW, 16);
-                std::string ip = WideToUtf8(ipW);
+                std::string rawIp = WideToUtf8(ipW);
                 std::string pairCode = WideToUtf8(codeW);
-                if (ip.empty() || pairCode.empty()) {
+                if (rawIp.empty() || pairCode.empty()) {
                     ShowForegroundMessageBox(hwnd, L"请填写目标设备的 IP 地址以及 6 位配对码。", L"传送门", MB_ICONINFORMATION);
                     return 0;
                 }
-                NetworkEngine::Instance().ConnectToPeer(ip, MFilesConst::DEFAULT_PORT, pairCode);
+                std::string targetIp;
+                uint16_t targetPort = MFilesConst::DEFAULT_PORT;
+                ParseIpAndPort(rawIp, targetIp, targetPort);
+                NetworkEngine::Instance().ConnectToPeer(targetIp, targetPort, pairCode);
             } else if (id == IDC_BTN_RECONN) {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
@@ -1244,7 +1414,7 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 4. 极简设置窗口（新增“开机自动启动”与“自动传送剪贴板文本”复选框） ====================
+    // ==================== 4. 极简设置窗口 ====================
     constexpr int IDC_SET_DIR       = 601;
     constexpr int IDC_SET_BROWSE    = 602;
     constexpr int IDC_SET_PORT      = 603;
@@ -1355,7 +1525,97 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 5. 托盘菜单与主消息循环 ====================
+    // ==================== 5. 关于窗口（图标 + 软件名/版本/作者 + 自动检查更新） ====================
+    constexpr int IDC_ABOUT_ICON      = 701;
+    constexpr int IDC_ABOUT_TITLE     = 702;
+    constexpr int IDC_ABOUT_VER       = 703;
+    constexpr int IDC_ABOUT_AUTHOR    = 704;
+    constexpr int IDC_BTN_CHECK_UPD   = 705;
+    HFONT g_hAboutFont = nullptr;
+    HFONT g_hAboutBoldFont = nullptr;
+    HICON g_hAboutLargeIcon = nullptr;
+    bool  g_isCheckingUpdate = false;
+
+    LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        switch (msg) {
+        case WM_CREATE: {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            if (g_hAboutFont) DeleteObject(g_hAboutFont);
+            if (g_hAboutBoldFont) DeleteObject(g_hAboutBoldFont);
+            g_hAboutFont = CreateDpiFont(dpi, 14, FW_NORMAL);
+            g_hAboutBoldFont = CreateDpiFont(dpi, 17, FW_BOLD);
+
+            int iconPx = DpiScale(64, dpi);
+            if (g_hAboutLargeIcon) DestroyIcon(g_hAboutLargeIcon);
+            g_hAboutLargeIcon = static_cast<HICON>(LoadImageW(
+                g_hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, iconPx, iconPx, LR_DEFAULTCOLOR));
+            if (!g_hAboutLargeIcon) g_hAboutLargeIcon = g_hColorIcon;
+
+            HWND hIcon = CreateWindowExW(0, L"STATIC", nullptr,
+                WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE,
+                (DpiScale(320, dpi) - iconPx) / 2, DpiScale(22, dpi), iconPx, iconPx,
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_ICON), g_hInst, nullptr);
+            SendMessageW(hIcon, STM_SETICON, reinterpret_cast<WPARAM>(g_hAboutLargeIcon), 0);
+
+            HWND hTitle = CreateWindowExW(0, L"STATIC", MFilesConst::APP_NAME,
+                WS_CHILD | WS_VISIBLE | SS_CENTER,
+                DpiScale(16, dpi), DpiScale(98, dpi), DpiScale(288, dpi), DpiScale(26, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_TITLE), g_hInst, nullptr);
+
+            std::wstring verText = L"版本：" + Utf8ToWide(MFILES_VERSION_STR);
+            CreateWindowExW(0, L"STATIC", verText.c_str(),
+                WS_CHILD | WS_VISIBLE | SS_CENTER,
+                DpiScale(16, dpi), DpiScale(130, dpi), DpiScale(288, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_VER), g_hInst, nullptr);
+
+            std::wstring authorText = std::wstring(L"作者：") + MFilesConst::APP_AUTHOR;
+            CreateWindowExW(0, L"STATIC", authorText.c_str(),
+                WS_CHILD | WS_VISIBLE | SS_CENTER,
+                DpiScale(16, dpi), DpiScale(156, dpi), DpiScale(288, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_AUTHOR), g_hInst, nullptr);
+
+            CreateWindowExW(0, L"BUTTON", L"检查更新",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                DpiScale(44, dpi), DpiScale(196, dpi), DpiScale(110, dpi), DpiScale(30, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_CHECK_UPD), g_hInst, nullptr);
+
+            CreateWindowExW(0, L"BUTTON", L"关闭",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                DpiScale(166, dpi), DpiScale(196, dpi), DpiScale(110, dpi), DpiScale(30, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDCANCEL), g_hInst, nullptr);
+
+            ApplyFontToChildren(hwnd, g_hAboutFont);
+            SendMessageW(hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_hAboutBoldFont), TRUE);
+            return 0;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_BTN_CHECK_UPD) {
+                if (g_isCheckingUpdate) return 0;
+                g_isCheckingUpdate = true;
+                HWND hBtn = GetDlgItem(hwnd, IDC_BTN_CHECK_UPD);
+                EnableWindow(hBtn, FALSE);
+                SetWindowTextW(hBtn, L"正在检查...");
+                std::thread([]() {
+                    auto* res = new UpdateCheckResult(FetchLatestGithubRelease());
+                    PostMessageW(g_hMainWnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(res));
+                }).detach();
+            } else if (id == IDCANCEL || id == IDOK) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            g_hAboutWnd = nullptr;
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    // ==================== 6. 托盘菜单与主消息循环 ====================
     std::vector<PeerInfo> g_menuConnectedPeers;
 
     void ShowTrayContextMenu(HWND hwnd) {
@@ -1384,6 +1644,7 @@ namespace {
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_OPEN_RECV_DIR, L"打开接收目录(&O)");
         AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"设置(&S)...");
+        AppendMenuW(hMenu, MF_STRING, IDM_ABOUT, L"关于(&A)...");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出应用(&X)");
 
@@ -1472,6 +1733,7 @@ namespace {
                 ShowTrayContextMenu(hwnd);
             } else if (lParam == WM_LBUTTONDBLCLK) {
                 SendMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0);
+                PostMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0); // 防止双击后没有成为前台窗口
             }
             return 0;
 
@@ -1552,6 +1814,21 @@ namespace {
                 } else {
                     SetForegroundWindow(g_hSettingsWnd);
                 }
+            } else if (id == IDM_ABOUT) {
+                if (!g_hAboutWnd || !IsWindow(g_hAboutWnd)) {
+                    UINT dpi = GetWindowDpiSafe(hwnd);
+                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+                    RECT wrc = CalcWindowRectForClient(320, 244, style, 0, dpi);
+                    int w = wrc.right - wrc.left;
+                    int h = wrc.bottom - wrc.top;
+                    RECT wa{};
+                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                    g_hAboutWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesAboutClass", L"关于 传送门",
+                        style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
+                        hwnd, nullptr, g_hInst, nullptr);
+                } else {
+                    SetForegroundWindow(g_hAboutWnd);
+                }
             } else if (id == IDM_EXIT) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (!peers.empty()) {
@@ -1563,6 +1840,35 @@ namespace {
                 DestroyWindow(hwnd);
             } else if (id >= IDM_DISCONNECT_BASE && id < IDM_DISCONNECT_BASE + g_menuConnectedPeers.size()) {
                 NetworkEngine::Instance().DisconnectPeer(g_menuConnectedPeers[id - IDM_DISCONNECT_BASE].deviceId);
+            }
+            return 0;
+        }
+
+        case WM_UPDATE_CHECK_DONE: {
+            g_isCheckingUpdate = false;
+            if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
+                HWND hBtn = GetDlgItem(g_hAboutWnd, IDC_BTN_CHECK_UPD);
+                if (hBtn) {
+                    EnableWindow(hBtn, TRUE);
+                    SetWindowTextW(hBtn, L"检查更新");
+                }
+            }
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
+            if (res) {
+                HWND owner = (g_hAboutWnd && IsWindow(g_hAboutWnd)) ? g_hAboutWnd : hwnd;
+                if (!res->success) {
+                    ShowForegroundMessageBox(owner, L"检查更新失败：" + Utf8ToWide(res->errorMsg), L"传送门", MB_ICONWARNING);
+                } else if (res->hasNewVersion) {
+                    std::wstring prompt = L"发现新版本：" + Utf8ToWide(res->latestVersion) +
+                        L"\n当前版本：" + Utf8ToWide(MFILES_VERSION_STR) +
+                        L"\n\n是否立即前往下载页面更新？";
+                    if (ShowForegroundMessageBox(owner, prompt, L"发现新版本", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                        ShellExecuteW(nullptr, L"open", Utf8ToWide(res->htmlUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                } else {
+                    ShowForegroundMessageBox(owner, L"已是最新版", L"传送门", MB_ICONINFORMATION);
+                }
+                delete res;
             }
             return 0;
         }
@@ -1666,6 +1972,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     regClass(L"MFilesMainClass", MainWndProc);
     regClass(L"MFilesConnectClass", ConnectWndProc);
     regClass(L"MFilesSettingsClass", SettingsWndProc);
+    regClass(L"MFilesAboutClass", AboutWndProc);
     regClass(L"MFilesTargetSelectClass", TargetSelectProc);
     regClass(L"MFilesProgressClass", ProgressWndProc);
 
@@ -1712,7 +2019,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         HWND hActive = GetActiveWindow();
-        if (hActive && (hActive == g_hConnectWnd || hActive == g_hSettingsWnd || hActive == g_hTargetWnd || hActive == g_hProgressWnd)) {
+        if (hActive && (hActive == g_hConnectWnd || hActive == g_hSettingsWnd || hActive == g_hAboutWnd || hActive == g_hTargetWnd || hActive == g_hProgressWnd)) {
             if (IsDialogMessageW(hActive, &msg)) {
                 continue;
             }
@@ -1722,6 +2029,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     if (g_hGrayIcon) DestroyIcon(g_hGrayIcon);
+    if (g_hAboutLargeIcon && g_hAboutLargeIcon != g_hColorIcon) DestroyIcon(g_hAboutLargeIcon);
     if (hMutex) CloseHandle(hMutex);
     CoUninitialize();
     return 0;

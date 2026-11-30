@@ -28,6 +28,7 @@ struct ContentView: View {
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showZoomedQr = false
+    @State private var showAboutSheet = false
     @State private var showLcSetupAlert = false
     @State private var hasCheckedLcOnLaunch = false
     @State private var pendingUrls: [URL] = []
@@ -127,13 +128,13 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 10) {
-                // 顶部信息卡片：左侧二维码 + 中间无边框设备名称输入框/IP/配对码 + 右侧扫码图标与开关
-                HStack(alignment: .top, spacing: 10) {
+                // 顶部信息卡片：左侧二维码 + 中间设备名/IP/配对码 + 右侧扫码图标与「关于」入口
+                HStack(alignment: .center, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
                             .resizable()
                             .interpolation(.none)
-                            .frame(width: 92, height: 92)
+                            .frame(width: 88, height: 88)
                             .cornerRadius(6)
                             .onTapGesture {
                                 dismissKeyboard()
@@ -164,53 +165,44 @@ struct ContentView: View {
                             .font(.headline)
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
 
-                    VStack(alignment: .trailing, spacing: 2) {
+                    VStack(alignment: .trailing, spacing: 8) {
                         Button {
                             presentQrScannerNative()
                         } label: {
                             Image("btn_scan")
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 36, height: 36)
+                                .frame(width: 44, height: 44)
                         }
 
                         Spacer(minLength: 0)
 
-                        HStack(spacing: 4) {
-                            Text("后台")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            Toggle("后台保活", isOn: $mgr.keepAliveInBackground)
-                                .toggleStyle(SwitchToggleStyle())
-                                .labelsHidden()
-                                .scaleEffect(0.75)
+                        Button {
+                            dismissKeyboard()
+                            showAboutSheet = true
+                        } label: {
+                            Text("关于")
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Color(.tertiarySystemFill))
+                                .cornerRadius(12)
                         }
-                        .frame(height: 22)
-
-                        HStack(spacing: 4) {
-                            Text("常亮")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            Toggle("保持屏幕常亮", isOn: $mgr.keepScreenOn)
-                                .toggleStyle(SwitchToggleStyle())
-                                .labelsHidden()
-                                .scaleEffect(0.75)
-                        }
-                        .frame(height: 22)
                     }
-                    .frame(height: 92)
+                    .frame(height: 88)
                 }
                 .padding(10)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(8)
 
-                // 连接输入栏（严格限制宽度与间距，兼容 iOS 14 ~ 27）
+                // 连接输入栏
                 HStack(spacing: 10) {
                     TextField("目标 IP 地址", text: $ipInput)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                         .disabled(isInputsLocked)
                         .frame(minWidth: 0, maxWidth: .infinity)
 
@@ -280,6 +272,39 @@ struct ContentView: View {
                                     .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
                             )
                     }
+                }
+
+                // 双列快捷开关栏：后台保活 + 屏幕常亮（与 Android 端保持一致）
+                HStack(spacing: 10) {
+                    HStack {
+                        Text("后台保活")
+                            .font(.footnote)
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Toggle("", isOn: $mgr.keepAliveInBackground)
+                            .labelsHidden()
+                            .scaleEffect(0.85)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+
+                    HStack {
+                        Text("屏幕常亮")
+                            .font(.footnote)
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Toggle("", isOn: $mgr.keepScreenOn)
+                            .labelsHidden()
+                            .scaleEffect(0.85)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
                 }
 
                 // LiveContainer 专属目录状态与一次性提示栏（原生环境不显示）
@@ -366,7 +391,9 @@ struct ContentView: View {
                                     ForEach(mgr.discoveredDevices) { d in
                                         Button {
                                             guard !isInputsLocked else { return }
-                                            ipInput = d.ip
+                                            ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
+                                                ? "\(d.ip):\(d.port)"
+                                                : d.ip
                                             focusCodeField = true
                                         } label: {
                                             HStack {
@@ -469,6 +496,9 @@ struct ContentView: View {
                     },
                     secondaryButton: .cancel(Text("取消"))
                 )
+            }
+            .sheet(isPresented: $showAboutSheet) {
+                AboutSheetView()
             }
 
             // 浮动文件传输进度条（悬浮于主窗口底部，文件名全宽 + 进度条 + 居中大号中止按钮）
@@ -630,6 +660,154 @@ struct ContentView: View {
         pendingClip = clip
         selectedTargetIds = Set(active.map { $0.deviceId })
         showTargetSheet = true
+    }
+}
+
+// MARK: - 关于界面与 GitHub Release 检查更新
+private struct AboutSheetView: View {
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var isChecking = false
+    @State private var statusMessage: String?
+    @State private var newVersionTag: String?
+    @State private var releaseUrl: URL?
+    @State private var showNewVersionAlert = false
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 16) {
+                Spacer().frame(height: 16)
+
+                if let logo = UIImage(named: "QrLogo") {
+                    Image(uiImage: logo)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 84, height: 84)
+                        .cornerRadius(18)
+                        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 3)
+                }
+
+                Text(Constants.APP_NAME)
+                    .font(.title2.weight(.bold))
+
+                VStack(spacing: 6) {
+                    Text("版本：\(Constants.APP_VERSION)")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Text("作者：\(Constants.APP_AUTHOR)")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+
+                Button {
+                    checkGithubUpdate()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isChecking {
+                            ProgressView()
+                        }
+                        Text(isChecking ? "正在检查更新..." : "检查更新")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(width: 180, height: 42)
+                    .background(Color.accentColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(10)
+                }
+                .disabled(isChecking)
+                .padding(.top, 8)
+
+                if let msg = statusMessage {
+                    Text(msg)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("关于")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+            }
+            .alert(isPresented: $showNewVersionAlert) {
+                Alert(
+                    title: Text("发现新版本 \(newVersionTag ?? "")"),
+                    message: Text("当前版本：\(Constants.APP_VERSION)\n是否立即前往更新页面下载？"),
+                    primaryButton: .default(Text("立即前往")) {
+                        if let url = releaseUrl {
+                            UIApplication.shared.open(url)
+                        }
+                    },
+                    secondaryButton: .cancel(Text("稍后再说"))
+                )
+            }
+        }
+    }
+
+    private func checkGithubUpdate() {
+        guard !isChecking,
+              let url = URL(string: "https://api.github.com/repos/\(Constants.GITHUB_REPO)/releases/latest") else {
+            return
+        }
+        isChecking = true
+        statusMessage = nil
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            DispatchQueue.main.async {
+                isChecking = false
+                if let error = error {
+                    statusMessage = "检查更新失败：\(error.localizedDescription)"
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tagName = json["tag_name"] as? String else {
+                    statusMessage = "未能获取最新版本信息"
+                    return
+                }
+
+                let htmlUrlStr = (json["html_url"] as? String) ?? "https://github.com/\(Constants.GITHUB_REPO)/releases"
+                if Self.isRemoteVersionNewer(remote: tagName, local: Constants.APP_VERSION) {
+                    newVersionTag = tagName
+                    releaseUrl = URL(string: htmlUrlStr)
+                    statusMessage = "发现新版本：\(tagName)"
+                    showNewVersionAlert = true
+                } else {
+                    statusMessage = "已是最新版"
+                }
+            }
+        }.resume()
+    }
+
+    private static func isRemoteVersionNewer(remote: String, local: String) -> Bool {
+        func parse(_ v: String) -> [Int] {
+            var s = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+            if let dash = s.firstIndex(of: "-") { s = String(s[..<dash]) }
+            return s.split(separator: ".").compactMap { Int($0) }
+        }
+        var r = parse(remote)
+        var l = parse(local)
+        let n = max(r.count, l.count)
+        while r.count < n { r.append(0) }
+        while l.count < n { l.append(0) }
+        for i in 0..<n {
+            if r[i] > l[i] { return true }
+            if r[i] < l[i] { return false }
+        }
+        return false
     }
 }
 

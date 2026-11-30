@@ -57,11 +57,18 @@ class TransferService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
+    @Volatile private var hasWifiOrLan = true
+    @Volatile private var isAppInBackground = false
+    @Volatile private var isSuspendedForPower = false
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
-    private fun updateConnectionPowerLocks() {
-        val hasActive = sessions.values.any { it.alive }
+    /**
+     * 省电策略：仅在正在发送/接收文件期间持有 CPU 唤醒锁与低延迟 Wi-Fi 锁，
+     * 传输结束后立即释放，避免系统弹出“后台高耗电”提醒。
+     */
+    private fun setTransferWakeLocks(active: Boolean) {
         try {
-            if (hasActive) {
+            if (active) {
                 if (wifiLock == null) {
                     val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                     @Suppress("DEPRECATION")
@@ -70,7 +77,7 @@ class TransferService : Service() {
                     } else {
                         WifiManager.WIFI_MODE_FULL_HIGH_PERF
                     }
-                    wifiLock = wm?.createWifiLock(mode, "MFiles:ActiveWifiLock")?.apply {
+                    wifiLock = wm?.createWifiLock(mode, "MFiles:TransferWifiLock")?.apply {
                         setReferenceCounted(false)
                     }
                 }
@@ -78,16 +85,61 @@ class TransferService : Service() {
 
                 if (cpuWakeLock == null) {
                     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                    cpuWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MFiles:ActiveCpuLock")?.apply {
+                    cpuWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MFiles:TransferCpuLock")?.apply {
                         setReferenceCounted(false)
                     }
                 }
-                if (cpuWakeLock?.isHeld != true) cpuWakeLock?.acquire(4 * 60 * 60 * 1000L)
+                if (cpuWakeLock?.isHeld != true) cpuWakeLock?.acquire(30 * 60 * 1000L)
             } else {
                 if (wifiLock?.isHeld == true) wifiLock?.release()
                 if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
             }
         } catch (_: Exception) {}
+    }
+
+    private fun checkCurrentWifiOrLanAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return false
+        val networks = cm.allNetworks
+        for (net in networks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun setAppInBackground(inBg: Boolean) {
+        isAppInBackground = inBg
+        evaluatePowerSleepState()
+    }
+
+    private fun evaluatePowerSleepState() {
+        hasWifiOrLan = checkCurrentWifiOrLanAvailable()
+        val isTransferActive = (activeSendTaskId != 0L) || sessions.values.any { it.recvTaskId != 0L }
+        val shouldSuspend = !hasWifiOrLan && (isScreenOff || isAppInBackground) && !isTransferActive
+
+        if (shouldSuspend) {
+            if (!isSuspendedForPower) {
+                isSuspendedForPower = true
+                try {
+                    if (multicastLock?.isHeld == true) multicastLock?.release()
+                } catch (_: Exception) {}
+                for (sess in sessions.values.toList()) {
+                    sessions.remove(sess.info.deviceId, sess)
+                    closeSession(sess)
+                }
+                discovered.clear()
+                onPeersUpdated?.invoke()
+                onDiscoveryUpdated?.invoke()
+            }
+        } else if (isSuspendedForPower) {
+            isSuspendedForPower = false
+            acquireMulticastLock()
+            lastBroadcastSentMs = 0L
+            ioPool.execute { reconnectLastPeerIfNeeded() }
+        }
     }
 
     lateinit var identity: LocalIdentity
@@ -114,12 +166,16 @@ class TransferService : Service() {
                             if (multicastLock?.isHeld == true) multicastLock?.release()
                         } catch (_: Exception) {}
                     }
+                    evaluatePowerSleepState()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOff = false
-                    acquireMulticastLock()
-                    lastBroadcastSentMs = 0L
-                    ioPool.execute { reconnectLastPeerIfNeeded() }
+                    evaluatePowerSleepState()
+                    if (!isSuspendedForPower) {
+                        acquireMulticastLock()
+                        lastBroadcastSentMs = 0L
+                        ioPool.execute { reconnectLastPeerIfNeeded() }
+                    }
                 }
             }
         }
@@ -165,26 +221,45 @@ class TransferService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         })
+        hasWifiOrLan = checkCurrentWifiOrLanAvailable()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val req = android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build()
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    evaluatePowerSleepState()
+                }
+                override fun onLost(network: android.net.Network) {
+                    evaluatePowerSleepState()
+                }
+            }
+            networkCallback = cb
+            cm?.registerNetworkCallback(req, cb)
+        } catch (_: Exception) {}
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
         running.set(false)
+        try {
+            networkCallback?.let {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                cm?.unregisterNetworkCallback(it)
+            }
+        } catch (_: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
         try { serverSocket?.close() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
         try {
             if (multicastLock?.isHeld == true) multicastLock?.release()
         } catch (_: Exception) {}
-        try {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-            wifiLock = null
-        } catch (_: Exception) {}
-        try {
-            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
-            cpuWakeLock = null
-        } catch (_: Exception) {}
+        setTransferWakeLocks(false)
+        wifiLock = null
+        cpuWakeLock = null
         sessions.values.forEach { closeSession(it) }
         sessions.clear()
         ioPool.shutdownNow()
@@ -527,6 +602,11 @@ class TransferService : Service() {
         // UDP 广播与低功耗 NAT 心跳循环
         ioPool.execute {
             while (running.get()) {
+                if (isSuspendedForPower) {
+                    Thread.sleep(5_000L)
+                    continue
+                }
+
                 val now = System.currentTimeMillis()
                 val broadcastInterval = when {
                     isScreenOff -> 15_000L
@@ -593,17 +673,25 @@ class TransferService : Service() {
     }
 
     fun connectToPeer(ip: String, port: Int, pairCode: String, isAutoReconnect: Boolean = false, isFreshPair: Boolean = false) {
-        val cleanIp = ip.trim()
+        val rawInput = ip.trim()
+        if (rawInput.isEmpty()) return
+        var cleanIp = rawInput
+        var resolvedPort = port
+        val colonIdx = rawInput.indexOf(':')
+        if (colonIdx > 0) {
+            cleanIp = rawInput.substring(0, colonIdx)
+            rawInput.substring(colonIdx + 1).toIntOrNull()?.let { if (it in 1..65535) resolvedPort = it }
+        }
         if (cleanIp.isEmpty()) return
-        val endpointKey = "$cleanIp:$port"
+        val endpointKey = "$cleanIp:$resolvedPort"
         if (!connectingEndpoints.add(endpointKey)) return
 
         ioPool.execute {
             try {
                 if (isAutoReconnect) {
-                    log("正在自动重连上次设备 $cleanIp:$port ...")
+                    log("正在自动重连上次设备 $cleanIp:$resolvedPort ...")
                 } else {
-                    log("正在连接 $cleanIp:$port ...")
+                    log("正在连接 $cleanIp:$resolvedPort ...")
                 }
 
                 val discMatch = discovered.values.firstOrNull { it.ip == cleanIp }
@@ -613,7 +701,7 @@ class TransferService : Service() {
 
                 try {
                     val s = Socket()
-                    s.connect(InetSocketAddress(cleanIp, port), 1800)
+                    s.connect(InetSocketAddress(cleanIp, resolvedPort), 1800)
                     handleSocket(s, cleanIp, true, pairCode, isFreshPair)
                     return@execute
                 } catch (_: Exception) {}
@@ -629,7 +717,7 @@ class TransferService : Service() {
                     }
                 }
 
-                log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$port 失败：无法连接到目标设备")
+                log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$resolvedPort 失败：无法连接到目标设备")
                 onPeersUpdated?.invoke()
             } finally {
                 connectingEndpoints.remove(endpointKey)
@@ -643,7 +731,6 @@ class TransferService : Service() {
             prefs.edit().remove("last_active_id").apply()
         }
         val target = sessions.remove(deviceId)
-        updateConnectionPowerLocks()
         if (target != null) {
             target.localGracefulDisconnect = true
             val prevUdpPort = discovered[deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
@@ -663,6 +750,7 @@ class TransferService : Service() {
     }
 
     fun reconnectLastPeerIfNeeded() {
+        if (isSuspendedForPower) return
         val now = System.currentTimeMillis()
         for (sess in sessions.values.toList()) {
             if (now - sess.lastRecvMs > Constants.HEARTBEAT_MS + 2000L) {
@@ -692,6 +780,7 @@ class TransferService : Service() {
             sess.recvTaskId = 0L
         }
         if (hadIncompleteRecv) {
+            setTransferWakeLocks(false)
             onProgressUpdated?.invoke(ProgressState(false))
         }
         try { sess.socket.close() } catch (_: Exception) {}
@@ -877,7 +966,6 @@ class TransferService : Service() {
             it.superseded = true
             closeSession(it)
         }
-        updateConnectionPowerLocks()
         val prevUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
         discovered[tempSess.info.deviceId] = DiscoveredDevice(
             tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis(), prevUdpPort
@@ -936,6 +1024,7 @@ class TransferService : Service() {
                         tempSess.recvTotalBytes = bb.long
                         tempSess.recvDoneBytes = 0L
                         tempSess.recvFileIndex = -1
+                        setTransferWakeLocks(true)
                         wakeScreenOnce()
                         log("正在接收 ${tempSess.info.ip} 发送的 $fileCount 个文件 ...")
                     }
@@ -989,6 +1078,7 @@ class TransferService : Service() {
                         }
                     }
                     if (committed) {
+                        setTransferWakeLocks(false)
                         onProgressUpdated?.invoke(ProgressState(false))
                         triggerHaptic()
                         wakeScreenOnce()
@@ -1018,6 +1108,7 @@ class TransferService : Service() {
                             }
                         }
                         if (shouldNotify) {
+                            setTransferWakeLocks(false)
                             onProgressUpdated?.invoke(ProgressState(false))
                             log("对方中止了文件传输")
                         }
@@ -1027,7 +1118,6 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
-        updateConnectionPowerLocks()
         if (!tempSess.superseded) {
             val isGraceful = (peerGracefulDisconnect || tempSess.localGracefulDisconnect) && !peerUnpaired
             if (isGraceful) {
@@ -1326,6 +1416,7 @@ class TransferService : Service() {
             val targets = targetIds.mapNotNull { sessions[it] }.filter { it.alive }
             if (targets.isEmpty()) return@execute
 
+            setTransferWakeLocks(true)
             var sendFailed = false
             try {
                 data class FileEntry(val uri: Uri, val name: String, val size: Long)
@@ -1435,6 +1526,7 @@ class TransferService : Service() {
                 activeSendTaskId = 0L
                 activeSendTargetIds.clear()
                 abortedSendTargetIds.clear()
+                setTransferWakeLocks(false)
                 onProgressUpdated?.invoke(ProgressState(false))
             }
         }
@@ -1471,6 +1563,7 @@ class TransferService : Service() {
             log("已中止文件接收")
         }
 
+        setTransferWakeLocks(false)
         onProgressUpdated?.invoke(ProgressState(false))
     }
 
