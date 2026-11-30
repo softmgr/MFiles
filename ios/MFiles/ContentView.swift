@@ -127,7 +127,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 10) {
-                // 顶部信息卡片：左侧二维码 + 中间无边框设备名称输入框/IP/配对码 + 右侧扫码图标与屏幕常亮开关
+                // 顶部信息卡片：左侧二维码 + 中间无边框设备名称输入框/IP/配对码 + 右侧扫码图标与开关
                 HStack(alignment: .top, spacing: 10) {
                     if let qr = mgr.cachedQrImage {
                         Image(uiImage: qr)
@@ -387,7 +387,7 @@ struct ContentView: View {
                             }
                         }
 
-                        // 2. 已配对 / 在线设备（最近连接排在首位，支持 [已连接] / [在线] / [离线] 三态）
+                        // 2. 已配对 / 在线设备（最近连接排在首位，左滑显示删除按钮）
                         VStack(alignment: .leading, spacing: 6) {
                             Text("已配对 / 在线设备（最近连接排在首位）：")
                                 .font(.caption)
@@ -674,6 +674,7 @@ private struct PeerCardForegroundView: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.secondarySystemBackground))
+        .edgesIgnoringSafeArea(.all)
     }
 }
 
@@ -769,14 +770,10 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
     }
 }
 
-private final class CellHostingController<Content: View>: UIHostingController<Content> {
-    override var safeAreaInsets: UIEdgeInsets { .zero }
-}
-
 private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate {
     private let deleteWidth: CGFloat = 74
     private let deleteButton = UIButton(type: .system)
-    private var hostingController: CellHostingController<PeerCardForegroundView>?
+    private var hostingController: UIHostingController<PeerCardForegroundView>?
     private lazy var panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
     private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
 
@@ -827,8 +824,9 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
     }
 
     func configure(rootView: PeerCardForegroundView) {
-        let hc = CellHostingController(rootView: rootView)
+        let hc = UIHostingController(rootView: rootView)
         hc.view.backgroundColor = .secondarySystemBackground
+        hc.view.insetsLayoutMarginsFromSafeArea = false
         hc.view.frame = bounds
         addSubview(hc.view)
         hostingController = hc
