@@ -22,7 +22,6 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var mgr = TransferManager.shared
     @ObservedObject private var storage = StorageManager.shared
-    @ObservedObject private var storage = StorageManager.shared
     @State private var ipInput = ""
     @State private var codeInput = ""
     @State private var focusCodeField = false
