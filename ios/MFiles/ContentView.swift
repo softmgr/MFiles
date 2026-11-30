@@ -35,7 +35,6 @@ struct ContentView: View {
     @State private var selectedTargetIds: Set<String> = []
     @State private var peerToDelete: PeerInfo?
     @State private var swipedPeerId: String?
-    @State private var lastScrollOffsetY: CGFloat = 0
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
@@ -55,9 +54,7 @@ struct ContentView: View {
         focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if swipedPeerId != nil {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                swipedPeerId = nil
-            }
+            swipedPeerId = nil
         }
     }
 
@@ -350,14 +347,6 @@ struct ContentView: View {
                 // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                         GeometryReader { geo in
-                             Color.clear
-                                 .preference(
-                                     key: ScrollOffsetPreferenceKey.self,
-                                     value: geo.frame(in: .named("mainScrollSpace")).minY
-                                 )
-                         }
-                         .frame(height: 0)
                         // 1. 同层局域网设备（仅未配对新设备）
                         VStack(alignment: .leading, spacing: 6) {
                             Text("同层局域网设备（点击填入）：")
@@ -464,17 +453,6 @@ struct ContentView: View {
                         }
                     }
                     .padding(.bottom, mgr.isTransferring ? 124 : 12)
-                }
-                .coordinateSpace(name: "mainScrollSpace")
-                .onPreferenceChange(ScrollOffsetPreferenceKey.self) { newY in
-                    if abs(newY - lastScrollOffsetY) > 2 {
-                        lastScrollOffsetY = newY
-                        if swipedPeerId != nil {
-                            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.88)) {
-                                swipedPeerId = nil
-                            }
-                        }
-                    }
                 }
             }
             .padding(12)
@@ -655,10 +633,47 @@ struct ContentView: View {
     }
 }
 
-private struct ScrollOffsetPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+private struct PeerCardForegroundView: View {
+    let peer: PeerInfo
+    let connectedHighlightColor: Color
+    let onToggleConnect: () -> Void
+
+    var body: some View {
+        let isOnlineOrConnected = peer.connected || peer.onlineInLan
+        HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 16))
+                .foregroundColor(isOnlineOrConnected ? .green : .secondary)
+                .frame(width: 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(peer.name)
+                    .font(peer.connected ? .footnote.weight(.semibold) : .footnote)
+                    .foregroundColor(peer.connected ? connectedHighlightColor : .primary)
+                    .lineLimit(1)
+                Text("(\(peer.ip))")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+
+            Button {
+                onToggleConnect()
+            } label: {
+                Text(peer.connected ? "断开" : "连接")
+                    .font(.footnote.weight(.medium))
+                    .frame(width: 78, height: 32)
+                    .background(Color(.tertiarySystemFill))
+                    .foregroundColor(.accentColor)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(PlainButtonStyle())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.secondarySystemBackground))
     }
 }
 
@@ -670,149 +685,299 @@ private struct SwipeToDeletePeerRow: View {
     let onToggleConnect: () -> Void
     let onDelete: () -> Void
 
-    @State private var dragOffset: CGFloat = 0
-    @State private var isHorizontalDragging = false
-    @GestureState private var isGestureActive = false
-    private let deleteWidth: CGFloat = 74
+    var body: some View {
+        SwipeablePeerCardRepresentable(
+            peer: peer,
+            connectedHighlightColor: connectedHighlightColor,
+            openedPeerId: $openedPeerId,
+            onDismissKeyboard: onDismissKeyboard,
+            onToggleConnect: onToggleConnect,
+            onDelete: onDelete
+        )
+        .frame(height: 52)
+    }
+}
 
-    private func settleRow(shouldOpen: Bool) {
-        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.86, blendDuration: 0.12)) {
-            if shouldOpen {
-                dragOffset = -deleteWidth
-                openedPeerId = peer.deviceId
-            } else {
-                dragOffset = 0
-                if openedPeerId == peer.deviceId {
-                    openedPeerId = nil
+private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
+    let peer: PeerInfo
+    let connectedHighlightColor: Color
+    @Binding var openedPeerId: String?
+    let onDismissKeyboard: () -> Void
+    let onToggleConnect: () -> Void
+    let onDelete: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> SwipeCardContainerView {
+        let view = SwipeCardContainerView()
+        let coord = context.coordinator
+        view.onOpenStateChanged = { isOpen in
+            DispatchQueue.main.async {
+                if isOpen {
+                    if coord.parent.openedPeerId != coord.parent.peer.deviceId {
+                        coord.parent.openedPeerId = coord.parent.peer.deviceId
+                    }
+                } else if coord.parent.openedPeerId == coord.parent.peer.deviceId {
+                    coord.parent.openedPeerId = nil
                 }
             }
+        }
+        view.onDeleteTapped = {
+            coord.parent.onDismissKeyboard()
+            coord.parent.onDelete()
+        }
+        view.configure(rootView: makeForegroundView(container: view))
+        return view
+    }
+
+    func updateUIView(_ uiView: SwipeCardContainerView, context: Context) {
+        context.coordinator.parent = self
+        uiView.update(rootView: makeForegroundView(container: uiView))
+        let shouldBeOpen = (openedPeerId == peer.deviceId)
+        if !shouldBeOpen && uiView.isOpenOrOpening {
+            uiView.settle(open: false, velocityX: 0)
         }
     }
 
-    var body: some View {
-        let isOnlineOrConnected = peer.connected || peer.onlineInLan
-        ZStack(alignment: .trailing) {
-            // 底层红色删除按钮常驻渲染（避免拖拽首帧重建视图造成卡顿）
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
-                Button {
-                    onDismissKeyboard()
-                    settleRow(shouldOpen: false)
-                    onDelete()
-                } label: {
-                    Text("删除")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.white)
-                        .frame(width: deleteWidth)
-                        .frame(maxHeight: .infinity)
-                        .background(Color.red)
-                }
-                .buttonStyle(PlainButtonStyle())
-                .allowsHitTesting(dragOffset <= -deleteWidth * 0.5)
-            }
-            .opacity(dragOffset < -0.5 ? 1 : 0)
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SwipeCardContainerView, context: Context) -> CGSize? {
+        return CGSize(width: proposal.width ?? 300, height: 52)
+    }
 
-            // 前景卡片内容层
-            HStack(spacing: 10) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 16))
-                    .foregroundColor(isOnlineOrConnected ? .green : .secondary)
-                    .frame(width: 20)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(peer.name)
-                        .font(peer.connected ? .footnote.weight(.semibold) : .footnote)
-                        .foregroundColor(peer.connected ? connectedHighlightColor : .primary)
-                        .lineLimit(1)
-                    Text("(\(peer.ip))")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+    private func makeForegroundView(container: SwipeCardContainerView) -> PeerCardForegroundView {
+        PeerCardForegroundView(
+            peer: peer,
+            connectedHighlightColor: connectedHighlightColor,
+            onToggleConnect: {
+                onDismissKeyboard()
+                if container.isOpenOrOpening {
+                    container.settle(open: false, velocityX: 0)
+                    return
                 }
-                Spacer()
-
-                Button {
-                    onDismissKeyboard()
-                    if dragOffset < -1 {
-                        settleRow(shouldOpen: false)
-                        return
-                    }
-                    onToggleConnect()
-                } label: {
-                    Text(peer.connected ? "断开" : "连接")
-                        .font(.footnote.weight(.medium))
-                        .frame(width: 78, height: 32)
-                        .background(Color(.tertiarySystemFill))
-                        .foregroundColor(.accentColor)
-                        .cornerRadius(6)
-                }
-                .buttonStyle(PlainButtonStyle())
+                onToggleConnect()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Color(.secondarySystemBackground))
-            .offset(x: dragOffset)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if dragOffset < -1 {
-                    settleRow(shouldOpen: false)
-                }
-            }
-        }
-        .background(Color(.secondarySystemBackground))
-        .cornerRadius(8)
-        .clipped()
-        // 手势绑定在固定外层容器上，避免随 dragOffset 移动产生坐标系抖动
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12, coordinateSpace: .local)
-                .updating($isGestureActive) { _, state, _ in
-                    state = true
-                }
-                .onChanged { value in
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    if !isHorizontalDragging {
-                        if abs(dx) > abs(dy) * 1.35 && abs(dx) > 10 {
-                            isHorizontalDragging = true
-                            if openedPeerId != nil && openedPeerId != peer.deviceId {
-                                openedPeerId = nil
-                            }
-                        } else {
-                            return
-                        }
-                    }
-                    let base: CGFloat = (openedPeerId == peer.deviceId) ? -deleteWidth : 0
-                    let raw = base + dx
-                    if raw > 0 {
-                        dragOffset = 0
-                    } else if raw < -deleteWidth {
-                        let excess = -deleteWidth - raw
-                        dragOffset = -deleteWidth - pow(excess, 0.72)
-                    } else {
-                        dragOffset = raw
-                    }
-                }
-                .onEnded { value in
-                    guard isHorizontalDragging else { return }
-                    isHorizontalDragging = false
-                    let projected = dragOffset + (value.predictedEndTranslation.width - value.translation.width) * 0.3
-                    settleRow(shouldOpen: projected < -deleteWidth * 0.42)
-                }
         )
-        // 当 45° 斜滑被外层 ScrollView 取消导致 onEnded 未触发时，通过 @GestureState 自动复位
-        .onChange(of: isGestureActive) { active in
-            if !active && isHorizontalDragging {
-                isHorizontalDragging = false
-                settleRow(shouldOpen: openedPeerId == peer.deviceId && dragOffset < -deleteWidth * 0.5)
-            }
+    }
+
+    final class Coordinator {
+        var parent: SwipeablePeerCardRepresentable
+        init(parent: SwipeablePeerCardRepresentable) {
+            self.parent = parent
         }
-        .onChange(of: openedPeerId) { newId in
-            if newId != peer.deviceId && dragOffset != 0 {
-                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.88)) {
-                    dragOffset = 0
+    }
+}
+
+private final class CellHostingController<Content: View>: UIHostingController<Content> {
+    override var safeAreaInsets: UIEdgeInsets { .zero }
+}
+
+private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate {
+    private let deleteWidth: CGFloat = 74
+    private let deleteButton = UIButton(type: .system)
+    private var hostingController: CellHostingController<PeerCardForegroundView>?
+    private lazy var panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+    private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+
+    private var currentOffset: CGFloat = 0
+    private var panStartOffset: CGFloat = 0
+    private var scrollOffsetObs: NSKeyValueObservation?
+    private var lastObservedScrollOffset: CGPoint = .zero
+
+    var onOpenStateChanged: ((Bool) -> Void)?
+    var onDeleteTapped: (() -> Void)?
+
+    var isOpenOrOpening: Bool {
+        currentOffset < -1
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        layer.cornerRadius = 8
+        if #available(iOS 13.0, *) {
+            layer.cornerCurve = .continuous
+        }
+        backgroundColor = .secondarySystemBackground
+
+        deleteButton.backgroundColor = .systemRed
+        deleteButton.setTitle("删除", for: .normal)
+        deleteButton.setTitleColor(.white, for: .normal)
+        deleteButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        deleteButton.isHidden = true
+        deleteButton.addTarget(self, action: #selector(didTapDelete), for: .touchUpInside)
+        addSubview(deleteButton)
+
+        panRecognizer.delegate = self
+        panRecognizer.cancelsTouchesInView = true
+        addGestureRecognizer(panRecognizer)
+
+        tapRecognizer.delegate = self
+        tapRecognizer.cancelsTouchesInView = true
+        addGestureRecognizer(tapRecognizer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        scrollOffsetObs?.invalidate()
+    }
+
+    func configure(rootView: PeerCardForegroundView) {
+        let hc = CellHostingController(rootView: rootView)
+        hc.view.backgroundColor = .secondarySystemBackground
+        hc.view.frame = bounds
+        addSubview(hc.view)
+        hostingController = hc
+    }
+
+    func update(rootView: PeerCardForegroundView) {
+        hostingController?.rootView = rootView
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        deleteButton.frame = CGRect(x: bounds.width - deleteWidth, y: 0, width: deleteWidth, height: bounds.height)
+        if let fg = hostingController?.view {
+            fg.bounds = CGRect(origin: .zero, size: bounds.size)
+            fg.center = CGPoint(x: bounds.midX + currentOffset, y: bounds.midY)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        scrollOffsetObs?.invalidate()
+        scrollOffsetObs = nil
+        guard window != nil else { return }
+
+        var parentView = superview
+        while let v = parentView {
+            if let scrollView = v as? UIScrollView {
+                lastObservedScrollOffset = scrollView.contentOffset
+                scrollOffsetObs = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+                    guard let self = self else { return }
+                    let dy = abs(sv.contentOffset.y - self.lastObservedScrollOffset.y)
+                    self.lastObservedScrollOffset = sv.contentOffset
+                    if dy > 1.5 && self.isOpenOrOpening && self.panRecognizer.state != .began && self.panRecognizer.state != .changed {
+                        self.settle(open: false, velocityX: 0)
+                    }
+                }
+                break
+            }
+            parentView = v.superview
+        }
+    }
+
+    private func applyOffset(_ offset: CGFloat) {
+        currentOffset = offset
+        deleteButton.isHidden = (offset >= -0.5)
+        if let fg = hostingController?.view {
+            fg.center = CGPoint(x: bounds.midX + offset, y: bounds.midY)
+        }
+    }
+
+    func settle(open: Bool, velocityX: CGFloat) {
+        let target: CGFloat = open ? -deleteWidth : 0
+        let distance = abs(target - currentOffset)
+        let springVelocity: CGFloat = distance > 1 ? min(abs(velocityX) / distance, 12.0) : 0
+
+        if open {
+            deleteButton.isHidden = false
+        }
+        onOpenStateChanged?(open)
+
+        UIView.animate(
+            withDuration: 0.28,
+            delay: 0,
+            usingSpringWithDamping: 0.86,
+            initialSpringVelocity: springVelocity,
+            options: [.allowUserInteraction, .beginFromCurrentState],
+            animations: {
+                self.currentOffset = target
+                if let fg = self.hostingController?.view {
+                    fg.center = CGPoint(x: self.bounds.midX + target, y: self.bounds.midY)
+                }
+            },
+            completion: { _ in
+                if !open && self.currentOffset >= -0.5 {
+                    self.deleteButton.isHidden = true
                 }
             }
+        )
+    }
+
+    @objc private func didTapDelete() {
+        settle(open: false, velocityX: 0)
+        onDeleteTapped?()
+    }
+
+    @objc private func handleTap(_ gr: UITapGestureRecognizer) {
+        if gr.state == .ended && isOpenOrOpening {
+            settle(open: false, velocityX: 0)
         }
+    }
+
+    @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            layer.removeAllAnimations()
+            hostingController?.view.layer.removeAllAnimations()
+            panStartOffset = currentOffset
+            onOpenStateChanged?(true)
+        case .changed:
+            let dx = gr.translation(in: self).x
+            let raw = panStartOffset + dx
+            let clamped: CGFloat
+            if raw > 0 {
+                clamped = 0
+            } else if raw < -deleteWidth {
+                let excess = -deleteWidth - raw
+                clamped = -deleteWidth - pow(excess, 0.72)
+            } else {
+                clamped = raw
+            }
+            applyOffset(clamped)
+        case .ended:
+            let vx = gr.velocity(in: self).x
+            let shouldOpen: Bool
+            if vx < -260 {
+                shouldOpen = true
+            } else if vx > 260 {
+                shouldOpen = false
+            } else {
+                shouldOpen = (currentOffset < -deleteWidth * 0.42)
+            }
+            settle(open: shouldOpen, velocityX: vx)
+        case .cancelled, .failed:
+            settle(open: currentOffset < -deleteWidth * 0.5, velocityX: 0)
+        default:
+            break
+        }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === tapRecognizer {
+            // 仅在删除按钮已展开且点击区域不在红色删除按钮上时拦截点击用于收起
+            guard isOpenOrOpening else { return false }
+            let pt = tapRecognizer.location(in: self)
+            return !deleteButton.frame.contains(pt)
+        }
+        if gestureRecognizer === panRecognizer {
+            let v = panRecognizer.velocity(in: self)
+            // 45° 斜滑或纵向滚动直接放弃，交由外层 ScrollView 流畅滚动
+            if abs(v.x) <= abs(v.y) * 1.35 {
+                return false
+            }
+            // 关闭状态下仅响应向左滑，不拦截向右边缘滑动
+            if currentOffset >= 0 && v.x > 0 {
+                return false
+            }
+            return true
+        }
+        return true
     }
 }
 
