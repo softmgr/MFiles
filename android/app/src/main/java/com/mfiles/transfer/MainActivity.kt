@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshLocalIpAndQrIfNeeded()
         service?.reconnectLastPeerIfNeeded()
+        applySystemBarTheme(isNightMode())
     }
 
     override fun onDestroy() {
@@ -189,6 +190,34 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun applySystemBarTheme(night: Boolean) {
+        val barColor = if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = barColor
+        window.navigationBarColor = barColor
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.setSystemBarsAppearance(
+                if (night) 0 else android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            )
+            window.insetsController?.setSystemBarsAppearance(
+                if (night) 0 else android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            var flags = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            flags = if (night) {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            } else {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = flags
+        }
+    }
 
     private fun makeRoundedBg(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, radiusDp: Int = 8): android.graphics.drawable.Drawable {
         val gd = android.graphics.drawable.GradientDrawable().apply {
@@ -262,6 +291,9 @@ class MainActivity : ComponentActivity() {
         val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
 
         val screenRoot = FrameLayout(this)
+        val screenRoot = FrameLayout(this).apply {
+            setBackgroundColor(if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -661,6 +693,7 @@ class MainActivity : ComponentActivity() {
         screenRoot.addView(progressLayout)
 
         setContentView(screenRoot)
+        applySystemBarTheme(night)
     }
 
     private fun bindCallbacks() {

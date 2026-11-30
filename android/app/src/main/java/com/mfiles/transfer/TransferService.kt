@@ -32,7 +32,8 @@ data class DiscoveredDevice(
     val name: String,
     val ip: String,
     val port: Int,
-    val lastSeenMs: Long
+    val lastSeenMs: Long,
+    val udpPort: Int = Constants.DISCOVERY_UDP_PORT
 )
 
 data class ProgressState(
@@ -313,6 +314,21 @@ class TransferService : Service() {
         return set.toList()
     }
 
+    private fun sendMfcrReverseConnect(targetIp: String, targetUdpPort: Int) {
+        if (targetIp.isEmpty() || targetUdpPort <= 0) return
+        try {
+            val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
+            val pkt = ByteArrayOutputStream().apply {
+                write("MFCR".toByteArray(Charsets.UTF_8))
+                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
+                write(Constants.DEFAULT_PORT and 0xFF)
+                write(idB.size)
+                write(idB)
+            }.toByteArray()
+            udpSocket?.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(targetIp), targetUdpPort))
+        } catch (_: Exception) {}
+    }
+
     private fun startEngine() {
         if (!running.compareAndSet(false, true)) return
 
@@ -345,6 +361,33 @@ class TransferService : Service() {
                 while (running.get()) {
                     val pkt = DatagramPacket(buf, buf.size)
                     udpSocket?.receive(pkt) ?: break
+                    if (pkt.length < 7) continue
+
+                    val senderIp = pkt.address.hostAddress ?: ""
+                    val senderUdpPort = if (pkt.port > 0) pkt.port else Constants.DISCOVERY_UDP_PORT
+
+                    // 处理跨路由反向连接请求 MFCR
+                    if (buf[0] == 'M'.code.toByte() && buf[1] == 'F'.code.toByte() &&
+                        buf[2] == 'C'.code.toByte() && buf[3] == 'R'.code.toByte()) {
+                        val senderTcpPort = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
+                        val reqIdLen = buf[6].toInt() and 0xFF
+                        if (7 + reqIdLen <= pkt.length) {
+                            val reqDevId = String(buf, 7, reqIdLen, Charsets.UTF_8).trim()
+                            if (reqDevId.isNotEmpty() && reqDevId != identity.deviceId && !isPeerUnpaired(reqDevId)) {
+                                val saved = getSavedPeers().find { it.deviceId == reqDevId }
+                                if (saved != null && sessions[reqDevId]?.alive != true) {
+                                    val targetPort = when {
+                                        senderTcpPort > 0 -> senderTcpPort
+                                        saved.port > 0 -> saved.port
+                                        else -> Constants.DEFAULT_PORT
+                                    }
+                                    connectToPeer(senderIp, targetPort, saved.pairCode, isAutoReconnect = true)
+                                }
+                            }
+                        }
+                        continue
+                    }
+
                     if (pkt.length >= 8 && buf[0] == 'M'.code.toByte() && buf[1] == 'F'.code.toByte() &&
                         buf[2] == 'D'.code.toByte() && buf[3] == 'P'.code.toByte()) {
                         val port = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
@@ -357,13 +400,15 @@ class TransferService : Service() {
                         val devName = String(buf, pos, nameLen, Charsets.UTF_8); pos += nameLen
                         val isReply = if (pos < pkt.length) (buf[pos].toInt() and 0xFF) else 0
                         if (devId != identity.deviceId) {
-                            val ip = pkt.address.hostAddress ?: ""
                             val prev = discovered[devId]
-                            discovered[devId] = DiscoveredDevice(devId, devName, ip, port, System.currentTimeMillis())
-                            if (prev == null || prev.ip != ip || prev.name != devName || prev.port != port) {
+                            discovered[devId] = DiscoveredDevice(
+                                devId, devName, senderIp, port, System.currentTimeMillis(), senderUdpPort
+                            )
+                            if (prev == null || prev.ip != senderIp || prev.name != devName || prev.port != port) {
                                 onDiscoveryUpdated?.invoke()
                                 onPeersUpdated?.invoke()
                             }
+                            // 原路发回 senderUdpPort，穿透跨路由 NAT 映射端口
                             if (isReply == 0) {
                                 try {
                                     val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
@@ -376,7 +421,7 @@ class TransferService : Service() {
                                         write(nmB.size); write(nmB)
                                         write(0x01)
                                     }.toByteArray()
-                                    udpSocket?.send(DatagramPacket(reply, reply.size, pkt.address, Constants.DISCOVERY_UDP_PORT))
+                                    udpSocket?.send(DatagramPacket(reply, reply.size, pkt.address, senderUdpPort))
                                 } catch (_: Exception) {}
                             }
                             if (isPeerUnpaired(devId)) {
@@ -388,9 +433,9 @@ class TransferService : Service() {
                                         try {
                                             val s = Socket()
                                             val targetPort = if (port > 0) port else Constants.DEFAULT_PORT
-                                            s.connect(InetSocketAddress(ip, targetPort), 1500)
+                                            s.connect(InetSocketAddress(senderIp, targetPort), 1500)
                                             val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
-                                            val tmp = PeerSession(s, PeerInfo(devId, devName, ip, targetPort, ""))
+                                            val tmp = PeerSession(s, PeerInfo(devId, devName, senderIp, targetPort, ""))
                                             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
                                             val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                                             val ownB = identity.pairCode.toByteArray(Charsets.UTF_8)
@@ -469,7 +514,10 @@ class TransferService : Service() {
                 var expiredAny = false
                 val it = discovered.entries.iterator()
                 while (it.hasNext()) {
-                    if (now - it.next().value.lastSeenMs >= expireMs) {
+                    val entry = it.next().value
+                    // 已保持活跃 TCP 连接的设备不从在线表中过期
+                    if (sessions[entry.deviceId]?.alive == true) continue
+                    if (now - entry.lastSeenMs >= expireMs) {
                         it.remove()
                         expiredAny = true
                     }
@@ -514,11 +562,31 @@ class TransferService : Service() {
                 } else {
                     log("正在连接 $cleanIp:$port ...")
                 }
-                val s = Socket()
-                s.connect(InetSocketAddress(cleanIp, port), 3000)
-                handleSocket(s, cleanIp, true, pairCode, isFreshPair)
-            } catch (e: Exception) {
-                log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$port 失败：${e.message}")
+
+                val discMatch = discovered.values.firstOrNull { it.ip == cleanIp }
+                if (discMatch != null && discMatch.udpPort != 0 && discMatch.udpPort != Constants.DISCOVERY_UDP_PORT) {
+                    sendMfcrReverseConnect(cleanIp, discMatch.udpPort)
+                }
+
+                try {
+                    val s = Socket()
+                    s.connect(InetSocketAddress(cleanIp, port), 1800)
+                    handleSocket(s, cleanIp, true, pairCode, isFreshPair)
+                    return@execute
+                } catch (_: Exception) {}
+
+                // 直连被下层路由器防火墙拦截时，补发 MFCR 反向回连请求并等待入站 TCP
+                if (discMatch != null && discMatch.udpPort != 0) {
+                    sendMfcrReverseConnect(cleanIp, discMatch.udpPort)
+                    for (i in 0 until 20) {
+                        Thread.sleep(100)
+                        if (sessions.values.any { it.alive && it.info.ip == cleanIp }) {
+                            return@execute
+                        }
+                    }
+                }
+
+                log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$port 失败：无法连接到目标设备")
                 onPeersUpdated?.invoke()
             } finally {
                 connectingEndpoints.remove(endpointKey)
@@ -534,8 +602,9 @@ class TransferService : Service() {
         val target = sessions.remove(deviceId)
         if (target != null) {
             target.localGracefulDisconnect = true
+            val prevUdpPort = discovered[deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
             discovered[deviceId] = DiscoveredDevice(
-                deviceId, target.info.name, target.info.ip, target.info.port, System.currentTimeMillis()
+                deviceId, target.info.name, target.info.ip, target.info.port, System.currentTimeMillis(), prevUdpPort
             )
             triggerHaptic()
             log("已主动断开设备：${target.info.name}")
@@ -763,8 +832,9 @@ class TransferService : Service() {
             it.superseded = true
             closeSession(it)
         }
+        val prevUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
         discovered[tempSess.info.deviceId] = DiscoveredDevice(
-            tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis()
+            tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis(), prevUdpPort
         )
         triggerHaptic()
         log("已连接设备：${tempSess.info.name} ($remoteIp)")
@@ -777,7 +847,12 @@ class TransferService : Service() {
 
         while (running.get() && tempSess.alive) {
             val pkt = recvEncryptedFrame(inStream) ?: break
-            tempSess.lastRecvMs = System.currentTimeMillis()
+            val nowMs = System.currentTimeMillis()
+            tempSess.lastRecvMs = nowMs
+            val curUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
+            discovered[tempSess.info.deviceId] = DiscoveredDevice(
+                tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, nowMs, curUdpPort
+            )
             if (pkt.isEmpty()) continue
             val bb = ByteBuffer.wrap(pkt)
             when (bb.get().toInt() and 0xFF) {
@@ -909,8 +984,9 @@ class TransferService : Service() {
         if (!tempSess.superseded) {
             val isGraceful = (peerGracefulDisconnect || tempSess.localGracefulDisconnect) && !peerUnpaired
             if (isGraceful) {
+                val lastUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
                 discovered[tempSess.info.deviceId] = DiscoveredDevice(
-                    tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, System.currentTimeMillis()
+                    tempSess.info.deviceId, tempSess.info.name, tempSess.info.ip, tempSess.info.port, System.currentTimeMillis(), lastUdpPort
                 )
             } else {
                 discovered.remove(tempSess.info.deviceId)

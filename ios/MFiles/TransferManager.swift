@@ -112,6 +112,7 @@ final class TransferManager: ObservableObject {
     private struct DiscoveryEntry {
         var device: DiscoveredDevice
         var lastSeen: Date
+        var udpPort: UInt16 = Constants.DISCOVERY_UDP_PORT
     }
 
     private var sessions: [String: Session] = [:]
@@ -446,7 +447,7 @@ final class TransferManager: ObservableObject {
         globalBcast.s_addr = INADDR_BROADCAST
         addrs.append(globalBcast)
 
-        // 同时向已配对设备的历史 IP 发送单播探测，确保安卓端能立即收到上线包
+        // 同时向已配对设备的历史 IP 发送单播探测，确保跨路由对端能立即收到上线包
         for p in savedPeers {
             var ia = in_addr()
             if inet_pton(AF_INET, p.ip, &ia) == 1 {
@@ -478,6 +479,30 @@ final class TransferManager: ObservableObject {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
+                }
+            }
+        }
+    }
+
+    private func sendMfcrReverseConnect(ip: String, udpPort: UInt16) {
+        guard udpFd >= 0, !ip.isEmpty, udpPort > 0 else { return }
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = udpPort.bigEndian
+        guard inet_pton(AF_INET, ip, &dst.sin_addr) == 1 else { return }
+
+        var pkt = Data("MFCR".utf8)
+        pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
+        pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        let idB = Data(identity.deviceId.utf8)
+        pkt.append(UInt8(idB.count))
+        pkt.append(idB)
+
+        pkt.withUnsafeBytes { raw in
+            withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
@@ -585,6 +610,34 @@ final class TransferManager: ObservableObject {
                     }
                     continue
                 }
+                guard n >= 7 else { continue }
+
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &from.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let ipStr = String(cString: ipBuf)
+                let senderUdpPort = UInt16(bigEndian: from.sin_port)
+
+                // 处理跨路由反向连接请求 MFCR
+                if buf[0] == 0x4D, buf[1] == 0x46, buf[2] == 0x43, buf[3] == 0x52 {
+                    let senderTcpPort = (UInt16(buf[4]) << 8) | UInt16(buf[5])
+                    let reqIdLen = Int(buf[6])
+                    if 7 + reqIdLen <= n {
+                        let reqDevId = (String(bytes: buf[7..<(7 + reqIdLen)], encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !reqDevId.isEmpty && reqDevId != self.identity.deviceId && !self.unpairedPeerIds.contains(reqDevId) {
+                            if let saved = self.savedPeers.first(where: { $0.deviceId == reqDevId }) {
+                                self.sessionsLock.lock()
+                                let alreadyConn = (self.sessions[reqDevId]?.alive == true)
+                                self.sessionsLock.unlock()
+                                if !alreadyConn {
+                                    let targetPort = senderTcpPort > 0 ? senderTcpPort : (saved.port > 0 ? saved.port : Constants.DEFAULT_PORT)
+                                    self.connectToPeer(ip: ipStr, port: targetPort, pairCode: saved.pairCode, isAutoReconnect: true, isFreshPair: false)
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
                 guard n >= 8, buf[0] == 0x4D, buf[1] == 0x46, buf[2] == 0x44, buf[3] == 0x50 else { continue }
                 let port = (UInt16(buf[4]) << 8) | UInt16(buf[5])
                 var pos = 6
@@ -598,13 +651,9 @@ final class TransferManager: ObservableObject {
 
                 guard devId != self.identity.deviceId else { continue }
 
-                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                inet_ntop(AF_INET, &from.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-                let ipStr = String(cString: ipBuf)
-
                 let dev = DiscoveredDevice(deviceId: devId, name: devName, ip: ipStr, port: port)
                 self.discoveryLock.lock()
-                self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date())
+                self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date(), udpPort: senderUdpPort)
                 self.discoveryLock.unlock()
                 self.refreshDeviceListsUI()
 
@@ -656,7 +705,7 @@ final class TransferManager: ObservableObject {
                     }
                 }
 
-                // 收到非应答探测包时，立即单播回复一次本机身份
+                // 原路发回 from（保留 NAT 映射源端口），穿透跨路由 NAT 映射
                 if isReply == 0x00 {
                     var reply = Data("MFDP".utf8)
                     reply.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
@@ -668,7 +717,6 @@ final class TransferManager: ObservableObject {
                     reply.append(0x01)
 
                     var dst = from
-                    dst.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
                     reply.withUnsafeBytes { raw in
                         withUnsafePointer(to: &dst) {
                             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -692,6 +740,7 @@ final class TransferManager: ObservableObject {
                 let now = Date()
                 self.sessionsLock.lock()
                 let list = Array(self.sessions.values)
+                let activeIds = Set(self.sessions.filter { $0.value.alive }.keys)
                 self.sessionsLock.unlock()
 
                 let discoveryInterval: TimeInterval = list.isEmpty ? 4.0 : 10.0
@@ -700,10 +749,10 @@ final class TransferManager: ObservableObject {
                     self.sendDiscoveryBroadcastOnce()
                 }
 
-                // 清理超时发现设备
+                // 清理超时发现设备（活跃 TCP 连接中的设备不过期）
                 var expiredAny = false
                 self.discoveryLock.lock()
-                for (k, v) in self.discoveryMap where now.timeIntervalSince(v.lastSeen) > 15.0 {
+                for (k, v) in self.discoveryMap where !activeIds.contains(k) && now.timeIntervalSince(v.lastSeen) > 15.0 {
                     self.discoveryMap.removeValue(forKey: k)
                     expiredAny = true
                 }
@@ -733,8 +782,8 @@ final class TransferManager: ObservableObject {
                (h & 0xFFFF0000) == 0xA9FE0000
     }
 
-    /// 使用 Apple Network.framework 建立出站 TCP 连接（兼容 iOS 14.3 本地网络 NECP 策略 + 断网即时感知）
-    private func connectWithNetworkFramework(ip: String, port: UInt16, timeoutSec: Int = 4) -> (conn: NWConnection?, errDesc: String) {
+    /// 使用 Apple Network.framework 建立出站 TCP 连接（兼容 iOS 14.3 本地网络 NECP 策略）
+    private func connectWithNetworkFramework(ip: String, port: UInt16, timeoutSec: Int = 3) -> (conn: NWConnection?, errDesc: String) {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             return (nil, "端口无效")
         }
@@ -755,15 +804,6 @@ final class TransferManager: ObservableObject {
         var finished = false
         var connected = false
         var lastErr = "连接超时"
-
-        conn.viabilityUpdateHandler = { viable in
-            stateLock.lock()
-            let wasConnected = connected
-            stateLock.unlock()
-            if wasConnected && !viable {
-                conn.cancel()
-            }
-        }
 
         conn.stateUpdateHandler = { state in
             stateLock.lock()
@@ -801,10 +841,6 @@ final class TransferManager: ObservableObject {
                             return
                         }
                     }
-                } else {
-                    stateLock.unlock()
-                    conn.cancel()
-                    return
                 }
             case .cancelled:
                 if !alreadyFinished {
@@ -868,8 +904,8 @@ final class TransferManager: ObservableObject {
         return matchedIdx > 0 ? matchedIdx : if_nametoindex("en0")
     }
 
-    /// 带 3 秒超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与同网段物理网卡绑定重试）
-    private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 3, bindWifiIfIndex: UInt32 = 0) -> (fd: Int32, err: Int32) {
+    /// 带超时的 TCP 连接（兼容 iOS 14+ 本地网络路由与同网段物理网卡绑定重试）
+    private func connectWithTimeout(ip: String, port: UInt16, timeoutSec: Int = 2, bindWifiIfIndex: UInt32 = 0) -> (fd: Int32, err: Int32) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return (-1, errno) }
 
@@ -948,8 +984,16 @@ final class TransferManager: ObservableObject {
                 self.log("正在连接 \(cleanIp) ...")
             }
 
-            // 1. 优先使用 Network.framework 建立连接（彻底解决 iOS 14.3 本地网络 NECP 拦截至 No route to host 的问题）
-            let nwAttempt = self.connectWithNetworkFramework(ip: cleanIp, port: port, timeoutSec: 4)
+            self.discoveryLock.lock()
+            let discMatch = self.discoveryMap.values.first(where: { $0.device.ip == cleanIp })
+            self.discoveryLock.unlock()
+
+            if let dm = discMatch, dm.udpPort != 0, dm.udpPort != Constants.DISCOVERY_UDP_PORT {
+                self.sendMfcrReverseConnect(ip: cleanIp, udpPort: dm.udpPort)
+            }
+
+            // 1. 优先使用 Network.framework 建立连接
+            let nwAttempt = self.connectWithNetworkFramework(ip: cleanIp, port: port, timeoutSec: 3)
             if let conn = nwAttempt.conn {
                 self.handleSocket(fd: -1, nwConn: conn, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
                 return
@@ -957,10 +1001,24 @@ final class TransferManager: ObservableObject {
 
             // 2. 自动回退至同网段绑定 BSD Socket 重试
             let ifIdx = self.findInterfaceIndexForIp(cleanIp)
-            let bsdAttempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 3, bindWifiIfIndex: ifIdx)
+            let bsdAttempt = self.connectWithTimeout(ip: cleanIp, port: port, timeoutSec: 2, bindWifiIfIndex: ifIdx)
             if bsdAttempt.fd >= 0 {
                 self.handleSocket(fd: bsdAttempt.fd, nwConn: nil, remoteIp: cleanIp, isOutbound: true, expectedCode: pairCode, isFreshPair: isFreshPair)
                 return
+            }
+
+            // 3. 若对方位于下层路由器后方，发送 MFCR 反向回连请求并等待入站 TCP
+            if let dm = discMatch, dm.udpPort != 0 {
+                self.sendMfcrReverseConnect(ip: cleanIp, udpPort: dm.udpPort)
+                for _ in 0..<20 {
+                    usleep(100_000)
+                    self.sessionsLock.lock()
+                    let connectedNow = self.sessions.values.contains(where: { $0.alive && $0.info.ip == cleanIp })
+                    self.sessionsLock.unlock()
+                    if connectedNow {
+                        return
+                    }
+                }
             }
 
             let errReason = nwAttempt.errDesc.isEmpty ? String(cString: strerror(bsdAttempt.err)) : nwAttempt.errDesc
@@ -1005,9 +1063,11 @@ final class TransferManager: ObservableObject {
             closeSessionTransport(s)
 
             discoveryLock.lock()
+            let prevUdpPort = discoveryMap[deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
             discoveryMap[deviceId] = DiscoveryEntry(
                 device: DiscoveredDevice(deviceId: deviceId, name: s.info.name, ip: s.info.ip, port: s.info.port),
-                lastSeen: Date()
+                lastSeen: Date(),
+                udpPort: prevUdpPort
             )
             discoveryLock.unlock()
 
@@ -1448,9 +1508,11 @@ final class TransferManager: ObservableObject {
         sessionsLock.unlock()
 
         discoveryLock.lock()
+        let prevUdpPort = discoveryMap[session.info.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
         discoveryMap[session.info.deviceId] = DiscoveryEntry(
             device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: remoteIp, port: session.info.port),
-            lastSeen: Date()
+            lastSeen: Date(),
+            udpPort: prevUdpPort
         )
         discoveryLock.unlock()
 
@@ -1466,7 +1528,16 @@ final class TransferManager: ObservableObject {
 
         while running && session.alive {
             guard let pkt = recvFrame(session: session) else { break }
-            session.lastRecv = Date()
+            let nowDate = Date()
+            session.lastRecv = nowDate
+            discoveryLock.lock()
+            let curUdpPort = discoveryMap[session.info.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
+            discoveryMap[session.info.deviceId] = DiscoveryEntry(
+                device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: session.info.ip, port: session.info.port),
+                lastSeen: nowDate,
+                udpPort: curUdpPort
+            )
+            discoveryLock.unlock()
             guard !pkt.isEmpty else { continue }
             let cmd = pkt[0]
 
@@ -1671,9 +1742,11 @@ final class TransferManager: ObservableObject {
 
         discoveryLock.lock()
         if peerGracefulDisconnect && !peerUnpaired {
+            let lastUdpPort = discoveryMap[session.info.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
             discoveryMap[session.info.deviceId] = DiscoveryEntry(
                 device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: session.info.ip, port: session.info.port),
-                lastSeen: Date()
+                lastSeen: Date(),
+                udpPort: lastUdpPort
             )
         } else {
             discoveryMap.removeValue(forKey: session.info.deviceId)

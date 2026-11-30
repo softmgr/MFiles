@@ -638,12 +638,6 @@ namespace {
         // 顶部右侧信息文本随宽度自适应
         int infoX = DpiScale(132, dpi);
         int infoW = std::max(DpiScale(200, dpi), cw - infoX - margin);
-        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_IP), nullptr, infoX, DpiScale(18, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_CODE), nullptr, infoX, DpiScale(48, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_HINT), nullptr, infoX, DpiScale(78, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
-
-        // 未配对设备列表宽度随窗口变化
-        SetWindowPos(GetDlgItem(hwnd, IDC_DISC_LIST), nullptr, margin, DpiScale(152, dpi), fullW, DpiScale(84, dpi), SWP_NOZORDER);
 
         // 手动连接行：IDC_EDIT_IP 随宽度伸缩，右侧 6位配对码标签/输入框 与 配对连接按钮 同步右移
         int btnConnW  = DpiScale(76, dpi);
@@ -655,18 +649,31 @@ namespace {
         int ipEditX   = DpiScale(88, dpi);
         int ipEditW   = std::max(DpiScale(100, dpi), codeLblX - DpiScale(11, dpi) - ipEditX);
 
-        SetWindowPos(GetDlgItem(hwnd, IDC_EDIT_IP), nullptr, ipEditX, DpiScale(247, dpi), ipEditW, DpiScale(25, dpi), SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(hwnd, IDC_LBL_CODE), nullptr, codeLblX, DpiScale(250, dpi), codeLblW, DpiScale(22, dpi), SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(hwnd, IDC_EDIT_CODE), nullptr, codeEditX, DpiScale(247, dpi), codeEditW, DpiScale(25, dpi), SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(hwnd, IDC_BTN_CONNECT), nullptr, btnConnX, DpiScale(246, dpi), btnConnW, DpiScale(27, dpi), SWP_NOZORDER);
-
-        // 已配对/在线设备列表宽度随窗口变化
-        SetWindowPos(GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, margin, DpiScale(308, dpi), fullW, DpiScale(105, dpi), SWP_NOZORDER);
-
         // 日志框宽度与高度随窗口变化
         int logY = DpiScale(486, dpi);
         int logH = std::max(DpiScale(116, dpi), ch - logY - margin);
-        SetWindowPos(GetDlgItem(hwnd, IDC_LOG_EDIT), nullptr, margin, logY, fullW, logH, SWP_NOZORDER);
+
+        HDWP hdwp = BeginDeferWindowPos(10);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_IP), nullptr, infoX, DpiScale(18, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_CODE), nullptr, infoX, DpiScale(48, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_HINT), nullptr, infoX, DpiScale(78, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_DISC_LIST), nullptr, margin, DpiScale(152, dpi), fullW, DpiScale(84, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_EDIT_IP), nullptr, ipEditX, DpiScale(247, dpi), ipEditW, DpiScale(25, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_LBL_CODE), nullptr, codeLblX, DpiScale(250, dpi), codeLblW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_EDIT_CODE), nullptr, codeEditX, DpiScale(247, dpi), codeEditW, DpiScale(25, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_CONNECT), nullptr, btnConnX, DpiScale(246, dpi), btnConnW, DpiScale(27, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, margin, DpiScale(308, dpi), fullW, DpiScale(105, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_LOG_EDIT), nullptr, margin, logY, fullW, logH, SWP_NOZORDER | SWP_NOACTIVATE);
+            EndDeferWindowPos(hdwp);
+        }
+
+        const int refreshIds[] = { IDC_INFO_IP, IDC_INFO_CODE, IDC_INFO_HINT, IDC_LBL_CODE, IDC_EDIT_CODE, IDC_BTN_CONNECT };
+        for (int cid : refreshIds) {
+            if (HWND hCtrl = GetDlgItem(hwnd, cid)) {
+                InvalidateRect(hCtrl, nullptr, TRUE);
+            }
+        }
     }
 
     void UpdateZoomedQrLayout(HWND hwnd) {
@@ -1473,7 +1480,7 @@ namespace {
             if (id == IDM_CONNECT) {
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
-                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VISIBLE;
+                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE;
                     RECT wrc = CalcWindowRectForClient(kConnectMinClientW, kConnectMinClientH, style, 0, dpi);
                     int minW = wrc.right - wrc.left;
                     int minH = wrc.bottom - wrc.top;

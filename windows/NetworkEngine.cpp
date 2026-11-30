@@ -26,6 +26,30 @@ static std::mutex g_sendAbortMutex;
 static std::set<std::string> g_activeSendTargets;
 static std::set<std::string> g_abortedSendTargets;
 static std::atomic<bool> g_peerAbortedSend{ false };
+struct UdpPeerEndpoint {
+    std::string ip;
+    uint16_t udpPort = 0;
+    uint16_t tcpPort = 0;
+    uint64_t lastSeenTick = 0;
+};
+static std::mutex g_udpEndpointMutex;
+static std::map<std::string, UdpPeerEndpoint> g_udpEndpoints;
+
+static void SendMFCRPacket(SOCKET udpSock, const std::string& ip, uint16_t udpPort, uint16_t myTcpPort, const std::string& myDeviceId) {
+    if (udpSock == INVALID_SOCKET || ip.empty() || udpPort == 0) return;
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(udpPort);
+    if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+
+    std::vector<uint8_t> pkt = { 'M', 'F', 'C', 'R' };
+    pkt.push_back(static_cast<uint8_t>((myTcpPort >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(myTcpPort & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(myDeviceId.size()));
+    pkt.insert(pkt.end(), myDeviceId.begin(), myDeviceId.end());
+    sendto(udpSock, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+        reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+}
 
 static std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -225,6 +249,28 @@ void NetworkEngine::AcceptLoop() {
 void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode) {
     std::thread([this, ip, port, targetPairCode]() {
         AppendLog(L"正在连接 " + Utf8ToWide(ip) + L":" + std::to_wstring(port) + L" ...");
+
+        std::string targetDevId;
+        uint16_t targetUdpPort = 0;
+        {
+            MutexGuard ulk(g_udpEndpointMutex);
+            uint64_t now = GetTickCount64();
+            for (const auto& kv : g_udpEndpoints) {
+                if (kv.second.ip == ip && (now - kv.second.lastSeenTick) < 30000) {
+                    targetDevId = kv.first;
+                    targetUdpPort = kv.second.udpPort;
+                    break;
+                }
+            }
+        }
+
+        // 若对方位于下层 NAT 路由器后方（映射端口 != 45889），预先通过活跃 UDP 孔洞发送反向回连请求
+        bool sentReverseReq = false;
+        if (targetUdpPort != 0 && targetUdpPort != MFilesConst::DISCOVERY_UDP_PORT) {
+            SendMFCRPacket(udpSock_, ip, targetUdpPort, listenPort_, identity_.deviceId);
+            sentReverseReq = true;
+        }
+
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {
             if (onAlert) onAlert(L"创建网络套接字失败。");
@@ -239,13 +285,54 @@ void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const st
             if (onAlert) onAlert(L"IP 地址格式无效。");
             return;
         }
-        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            closesocket(s);
-            AppendLog(L"无法连接到目标设备：" + Utf8ToWide(ip));
-            if (onAlert) onAlert(L"无法连接到目标设备，请检查 IP、端口或防火墙设置。");
+
+        u_long nonBlock = 1;
+        ioctlsocket(s, FIONBIO, &nonBlock);
+        int connRes = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        bool tcpConnected = (connRes == 0);
+        if (!tcpConnected && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{};
+            tv.tv_sec = 1;
+            tv.tv_usec = 500000;
+            if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                int soErr = 0;
+                int optLen = sizeof(soErr);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &optLen);
+                tcpConnected = (soErr == 0);
+            }
+        }
+        u_long blockMode = 0;
+        ioctlsocket(s, FIONBIO, &blockMode);
+
+        if (tcpConnected) {
+            HandleClientSocket(s, ip, true, targetPairCode);
             return;
         }
-        HandleClientSocket(s, ip, true, targetPairCode);
+        closesocket(s);
+
+        // 直连被下层路由器防火墙拦截时，补发反向回连请求并等待对端入站 TCP
+        if (targetUdpPort != 0) {
+            if (!sentReverseReq) {
+                SendMFCRPacket(udpSock_, ip, targetUdpPort, listenPort_, identity_.deviceId);
+            }
+            for (int i = 0; i < 20; ++i) {
+                Sleep(100);
+                MutexGuard slk(sessionsMutex_);
+                if (!targetDevId.empty()) {
+                    auto sit = sessions_.find(targetDevId);
+                    if (sit != sessions_.end() && sit->second && sit->second->alive) return;
+                }
+                for (const auto& kv : sessions_) {
+                    if (kv.second && kv.second->alive && kv.second->info.ip == ip) return;
+                }
+            }
+        }
+
+        AppendLog(L"无法连接到目标设备：" + Utf8ToWide(ip));
+        if (onAlert) onAlert(L"无法连接到目标设备，请检查 IP、端口或防火墙设置。");
     }).detach();
 }
 
@@ -1029,6 +1116,37 @@ void NetworkEngine::DiscoveryRecvLoop() {
         int fromLen = sizeof(from);
         int n = recvfrom(udpSock_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
             reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n < 7) continue;
+
+        char ipStr[INET_ADDRSTRLEN] = { 0 };
+        inet_ntop(AF_INET, &from.sin_addr, ipStr, sizeof(ipStr));
+        uint16_t senderUdpPort = ntohs(from.sin_port);
+
+        // 处理跨路由反向连接请求 MFCR
+        if (buf[0] == 'M' && buf[1] == 'F' && buf[2] == 'C' && buf[3] == 'R') {
+            uint16_t senderTcpPort = ReadU16BE(buf + 4);
+            uint8_t idLen = buf[6];
+            if (7 + idLen <= static_cast<size_t>(n)) {
+                std::string reqDevId = TrimStr(std::string(reinterpret_cast<char*>(buf + 7), idLen));
+                if (!reqDevId.empty() && reqDevId != identity_.deviceId && !AppConfig::Instance().IsPeerUnpaired(reqDevId)) {
+                    PeerInfo saved;
+                    if (AppConfig::Instance().FindSavedPeer(reqDevId, saved)) {
+                        bool alreadyConn = false;
+                        {
+                            MutexGuard slk(sessionsMutex_);
+                            auto sit = sessions_.find(reqDevId);
+                            alreadyConn = (sit != sessions_.end() && sit->second && sit->second->alive);
+                        }
+                        if (!alreadyConn) {
+                            uint16_t targetPort = (senderTcpPort > 0) ? senderTcpPort : ((saved.port > 0) ? saved.port : MFilesConst::DEFAULT_PORT);
+                            ConnectToPeer(std::string(ipStr), targetPort, saved.pairCode);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         if (n < 8) continue;
         if (buf[0] != 'M' || buf[1] != 'F' || buf[2] != 'D' || buf[3] != 'P') continue;
 
@@ -1044,8 +1162,10 @@ void NetworkEngine::DiscoveryRecvLoop() {
 
         if (devId == identity_.deviceId) continue;
 
-        char ipStr[INET_ADDRSTRLEN] = { 0 };
-        inet_ntop(AF_INET, &from.sin_addr, ipStr, sizeof(ipStr));
+        {
+            MutexGuard ulk(g_udpEndpointMutex);
+            g_udpEndpoints[devId] = { std::string(ipStr), senderUdpPort, port, GetTickCount64() };
+        }
 
         bool changed = false;
         {
@@ -1064,7 +1184,7 @@ void NetworkEngine::DiscoveryRecvLoop() {
             if (onPeersChanged) onPeersChanged();
         }
 
-        // 收到非应答探测包时，立即单播回复一次本机身份，加速手机端上线感知
+        // 原路发回 from（保留 NAT 映射源端口），确保下层路由器设备也能收到在线应答
         if (isReply == 0x00 && udpSock_ != INVALID_SOCKET) {
             std::vector<uint8_t> reply = { 'M', 'F', 'D', 'P' };
             WriteU16BE(reply, listenPort_);
@@ -1075,7 +1195,6 @@ void NetworkEngine::DiscoveryRecvLoop() {
             reply.push_back(0x01);
 
             sockaddr_in dst = from;
-            dst.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
             sendto(udpSock_, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
                 reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
         }
