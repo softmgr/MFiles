@@ -516,6 +516,29 @@ namespace {
     constexpr int IDC_BTN_INVERT    = 302;
     HFONT g_hTargetFont = nullptr;
 
+    void ForceForegroundWindow(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        if (IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        HWND hFore = GetForegroundWindow();
+        DWORD foreTid = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
+        DWORD curTid  = GetCurrentThreadId();
+        bool attached = false;
+        if (foreTid != 0 && foreTid != curTid) {
+            attached = (AttachThreadInput(foreTid, curTid, TRUE) != FALSE);
+        }
+
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
+
+        if (attached) {
+            AttachThreadInput(foreTid, curTid, FALSE);
+        }
+    }
+
     LRESULT CALLBACK TargetSelectProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
@@ -556,6 +579,12 @@ namespace {
             SetFocus(hList);
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
+                if (hList) SetFocus(hList);
+            }
+            return 0;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_BTN_INVERT) {
@@ -602,16 +631,31 @@ namespace {
         if (g_hTargetWnd && IsWindow(g_hTargetWnd)) {
             DestroyWindow(g_hTargetWnd);
         }
-        UINT dpi = GetWindowDpiSafe(g_hMainWnd);
+        HWND ownerWnd = ResolveForegroundDialogOwner(g_hMainWnd);
+        UINT dpi = GetWindowDpiSafe(ownerWnd);
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        RECT wrc = CalcWindowRectForClient(368, 244, style, 0, dpi);
+        RECT wrc = CalcWindowRectForClient(368, 244, style, WS_EX_TOPMOST, dpi);
         int w = wrc.right - wrc.left;
         int h = wrc.bottom - wrc.top;
+
         RECT wa{};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        HMONITOR hMon = MonitorFromWindow(ownerWnd ? ownerWnd : g_hMainWnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(hMon, &mi)) {
+            wa = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        }
+
         g_hTargetWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesTargetSelectClass", L"选择接收设备",
             style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
-            g_hMainWnd, nullptr, g_hInst, nullptr);
+            ownerWnd, nullptr, g_hInst, nullptr);
+
+        if (g_hTargetWnd) {
+            ForceForegroundWindow(g_hTargetWnd);
+            HWND hList = GetDlgItem(g_hTargetWnd, IDC_TARGET_LIST);
+            if (hList) SetFocus(hList);
+        }
     }
 
     void DispatchFilesWithTargetCheck(const std::vector<std::wstring>& files) {
@@ -1733,7 +1777,6 @@ namespace {
                 ShowTrayContextMenu(hwnd);
             } else if (lParam == WM_LBUTTONDBLCLK) {
                 SendMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0);
-                PostMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0); // 防止双击后没有成为前台窗口
             }
             return 0;
 
@@ -1776,12 +1819,8 @@ namespace {
                     RefreshConnectHeaderAndQr(g_hConnectWnd);
                     RefreshConnectWindowLists(g_hConnectWnd);
                     RefreshConnectLogs(g_hConnectWnd);
-                } else {
-                    if (IsIconic(g_hConnectWnd)) {
-                        ShowWindow(g_hConnectWnd, SW_RESTORE);
-                    }
-                    SetForegroundWindow(g_hConnectWnd);
                 }
+                ForceForegroundWindow(g_hConnectWnd);
             } else if (id == IDM_SEND_FILES) {
                 OpenMultiFileDialogAndSend(hwnd);
             } else if (id == IDM_SEND_CLIP) {
@@ -1811,9 +1850,8 @@ namespace {
                     g_hSettingsWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesSettingsClass", L"传送门 - 设置",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
-                } else {
-                    SetForegroundWindow(g_hSettingsWnd);
                 }
+                ForceForegroundWindow(g_hSettingsWnd);
             } else if (id == IDM_ABOUT) {
                 if (!g_hAboutWnd || !IsWindow(g_hAboutWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
@@ -1826,9 +1864,8 @@ namespace {
                     g_hAboutWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesAboutClass", L"关于 传送门",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
-                } else {
-                    SetForegroundWindow(g_hAboutWnd);
                 }
+                ForceForegroundWindow(g_hAboutWnd);
             } else if (id == IDM_EXIT) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (!peers.empty()) {
