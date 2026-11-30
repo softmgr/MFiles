@@ -363,7 +363,7 @@ namespace {
         DWORD statusCode = 0;
         DWORD statusSize = sizeof(statusCode);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_DEFAULT, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            nullptr, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
         std::string body;
         DWORD dwSize = 0;
