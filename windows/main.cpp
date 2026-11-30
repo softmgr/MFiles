@@ -48,7 +48,6 @@ namespace {
     constexpr UINT WM_SHOW_BALLOON        = WM_APP + 8;
     constexpr UINT WM_PEER_CONNECTED      = WM_APP + 9;
     constexpr UINT WM_UPDATE_CHECK_DONE   = WM_APP + 10;
-    constexpr UINT_PTR IDT_DROP_DISPATCH  = 9003;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -521,41 +520,12 @@ namespace {
 
     void ForceTargetDialogForeground(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
-        HWND hFore = GetForegroundWindow();
-        DWORD foreTid = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
-        DWORD curTid  = GetCurrentThreadId();
-        bool attached = false;
-        if (foreTid != 0 && foreTid != curTid) {
-            attached = (AttachThreadInput(foreTid, curTid, TRUE) != FALSE);
-        }
 
-        LockSetForegroundWindow(LSFW_UNLOCK);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        BringWindowToTop(hwnd);
+        if (IsIconic(hwnd))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
         SetForegroundWindow(hwnd);
-        SetActiveWindow(hwnd);
-
-        if (attached) {
-            AttachThreadInput(foreTid, curTid, FALSE);
-        }
-
-        // 若前台仍归属于 Explorer（例如跨权限 UIPI 拖放场景），使用模拟任务切换 + Ctrl 键刷新输入时间戳
-        if (GetForegroundWindow() != hwnd) {
-            SwitchToThisWindow(hwnd, TRUE);
-        }
-        if (GetForegroundWindow() != hwnd) {
-            INPUT inputs[2]{};
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].ki.wVk = VK_CONTROL;
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].ki.wVk = VK_CONTROL;
-            inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-            SendInput(2, inputs, sizeof(INPUT));
-
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            SetActiveWindow(hwnd);
-        }
 
         HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
         if (hList) SetFocus(hList);
@@ -1444,7 +1414,6 @@ namespace {
             DragFinish(hDrop);
             if (!filesToSend.empty() && g_hMainWnd && IsWindow(g_hMainWnd)) {
                 g_deferredDropFiles = std::move(filesToSend);
-                SetTimer(g_hMainWnd, IDT_DROP_DISPATCH, 80, nullptr);
             }
             return 0;
         }
@@ -1788,13 +1757,6 @@ namespace {
             if (wParam == 9001) {
                 KillTimer(hwnd, 9001);
                 UpdateTrayAppearance();
-            } else if (wParam == IDT_DROP_DISPATCH) {
-                KillTimer(hwnd, IDT_DROP_DISPATCH);
-                if (!g_deferredDropFiles.empty()) {
-                    auto files = std::move(g_deferredDropFiles);
-                    g_deferredDropFiles.clear();
-                    DispatchFilesWithTargetCheck(files);
-                }
             }
             return 0;
 
