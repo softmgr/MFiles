@@ -210,6 +210,47 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun makeDeviceMonitorDrawable(tintColor: Int): android.graphics.drawable.Drawable {
+        return object : android.graphics.drawable.Drawable() {
+            private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(1).coerceAtLeast(2) * 1.4f
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+                color = tintColor
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val w = bounds.width().toFloat()
+                val h = bounds.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+
+                val padX = w * 0.10f
+                val topY = h * 0.16f
+                val screenBottom = h * 0.68f
+                val rect = android.graphics.RectF(padX, topY, w - padX, screenBottom)
+                val corner = w * 0.10f
+                canvas.drawRoundRect(rect, corner, corner, strokePaint)
+
+                val cx = w * 0.5f
+                val baseY = h * 0.84f
+                canvas.drawLine(cx, screenBottom, cx, baseY, strokePaint)
+                canvas.drawLine(w * 0.30f, baseY, w * 0.70f, baseY, strokePaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                strokePaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                strokePaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+    }
+
     private fun buildUI() {
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
@@ -741,7 +782,12 @@ class MainActivity : ComponentActivity() {
 
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
+        val primaryTextColor = if (night) Color.WHITE else Color.BLACK
+        val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
         val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        val connectedHighlightColor = if (night) 0xFF47C2FF.toInt() else 0xFF0070D9.toInt()
+        val onlineGreenColor = if (night) 0xFF30D158.toInt() else 0xFF34C759.toInt()
+        val offlineGrayColor = 0xFF8E8E93.toInt()
         val toggleBg = if (night) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
         val destructiveBg = 0x24FF3B30.toInt()
         val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
@@ -782,11 +828,7 @@ class MainActivity : ComponentActivity() {
             })
         } else {
             for (p in savedPeers) {
-                val statusTag = when {
-                    p.connected -> "[已连接]"
-                    p.onlineInLan -> "[在线]"
-                    else -> "[离线]"
-                }
+                val isOnlineOrConnected = p.connected || p.onlineInLan
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -799,15 +841,39 @@ class MainActivity : ComponentActivity() {
                         bottomMargin = dp(6)
                     }
                 }
-                val label = TextView(this).apply {
-                    text = "$statusTag ${p.name}\n(${p.ip})"
-                    textSize = 13.5f
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
+
+                val ivDeviceIcon = ImageView(this).apply {
+                    setImageDrawable(makeDeviceMonitorDrawable(if (isOnlineOrConnected) onlineGreenColor else offlineGrayColor))
+                    layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                        rightMargin = dp(10)
+                    }
+                }
+
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         rightMargin = dp(8)
                     }
                 }
+                val tvName = TextView(this).apply {
+                    text = p.name
+                    textSize = 13.5f
+                    typeface = if (p.connected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextColor(if (p.connected) connectedHighlightColor else primaryTextColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val tvIp = TextView(this).apply {
+                    text = "(${p.ip})"
+                    textSize = 12f
+                    setTextColor(secondaryTextColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+                textCol.addView(tvName)
+                textCol.addView(tvIp)
+
                 // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
                 val btnHeight = dp(36)
                 val btnToggle = Button(this).apply {
@@ -848,7 +914,10 @@ class MainActivity : ComponentActivity() {
                             .show()
                     }
                 }
-                row.addView(label); row.addView(btnToggle); row.addView(btnDel)
+                row.addView(ivDeviceIcon)
+                row.addView(textCol)
+                row.addView(btnToggle)
+                row.addView(btnDel)
                 peersContainer.addView(row)
             }
         }

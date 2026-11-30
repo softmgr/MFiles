@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include "Constants.h"
@@ -568,7 +569,7 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 3. 连接与设备管理窗口（移除端口框 + 最近连接置顶 + 倒序日志框） ====================
+    // ==================== 3. 连接与设备管理窗口（可变大小 + 高亮已连接 + 按钮联动 + 会话内位置尺寸记忆） ====================
     constexpr int IDC_DISC_LIST     = 501;
     constexpr int IDC_EDIT_IP       = 502;
     constexpr int IDC_EDIT_CODE     = 504;
@@ -582,7 +583,12 @@ namespace {
     constexpr int IDC_INFO_IP       = 512;
     constexpr int IDC_INFO_CODE     = 513;
     constexpr int IDC_QR_ZOOM_TITLE = 514;
+    constexpr int IDC_LBL_CODE      = 515;
+    constexpr int IDC_INFO_HINT     = 516;
     HFONT g_hConnFont = nullptr;
+
+    constexpr int kConnectMinClientW = 558;
+    constexpr int kConnectMinClientH = 616;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
     std::vector<PeerDisplayItem>  g_uiMergedPeers;
@@ -590,6 +596,133 @@ namespace {
     bool                          g_qrZoomed = false;
     HBITMAP                       g_hZoomedQrBmp = nullptr;
     std::string                   g_zoomedQrKey;
+
+    // 仅在内存会话内保存连接窗口的位置与大小（不写入 config.ini）
+    bool                          g_hasSavedConnectRect = false;
+    RECT                          g_savedConnectRect{};
+
+    void UpdatePeerActionButtons(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        HWND hPeers = GetDlgItem(hwnd, IDC_PEER_LIST);
+        HWND hBtnConn = GetDlgItem(hwnd, IDC_BTN_RECONN);
+        HWND hBtnDisc = GetDlgItem(hwnd, IDC_BTN_DISCONN);
+        HWND hBtnDel  = GetDlgItem(hwnd, IDC_BTN_DELPEER);
+        if (!hPeers || !hBtnConn || !hBtnDisc || !hBtnDel) return;
+
+        int sel = static_cast<int>(SendMessageW(hPeers, LB_GETCURSEL, 0, 0));
+        if (sel < 0 || sel >= static_cast<int>(g_uiMergedPeers.size())) {
+            EnableWindow(hBtnConn, FALSE);
+            EnableWindow(hBtnDisc, FALSE);
+            EnableWindow(hBtnDel,  FALSE);
+            return;
+        }
+
+        bool isConnected = g_uiMergedPeers[sel].info.connected;
+        EnableWindow(hBtnConn, isConnected ? FALSE : TRUE);
+        EnableWindow(hBtnDisc, isConnected ? TRUE : FALSE);
+        EnableWindow(hBtnDel,  TRUE);
+    }
+
+    void LayoutConnectWindowControls(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        RECT rcClient{};
+        GetClientRect(hwnd, &rcClient);
+        int cw = rcClient.right - rcClient.left;
+        int ch = rcClient.bottom - rcClient.top;
+        if (cw <= 0 || ch <= 0) return;
+
+        UINT dpi = GetWindowDpiSafe(hwnd);
+        int margin = DpiScale(14, dpi);
+        int fullW = std::max(DpiScale(200, dpi), cw - margin * 2);
+
+        // 顶部右侧信息文本随宽度自适应
+        int infoX = DpiScale(132, dpi);
+        int infoW = std::max(DpiScale(200, dpi), cw - infoX - margin);
+        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_IP), nullptr, infoX, DpiScale(18, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_CODE), nullptr, infoX, DpiScale(48, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(hwnd, IDC_INFO_HINT), nullptr, infoX, DpiScale(78, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER);
+
+        // 未配对设备列表宽度随窗口变化
+        SetWindowPos(GetDlgItem(hwnd, IDC_DISC_LIST), nullptr, margin, DpiScale(152, dpi), fullW, DpiScale(84, dpi), SWP_NOZORDER);
+
+        // 手动连接行：IDC_EDIT_IP 随宽度伸缩，右侧 6位配对码标签/输入框 与 配对连接按钮 同步右移
+        int btnConnW  = DpiScale(76, dpi);
+        int codeEditW = DpiScale(82, dpi);
+        int codeLblW  = DpiScale(82, dpi);
+        int btnConnX  = cw - margin - btnConnW;
+        int codeEditX = btnConnX - DpiScale(8, dpi) - codeEditW;
+        int codeLblX  = codeEditX - DpiScale(2, dpi) - codeLblW;
+        int ipEditX   = DpiScale(88, dpi);
+        int ipEditW   = std::max(DpiScale(100, dpi), codeLblX - DpiScale(11, dpi) - ipEditX);
+
+        SetWindowPos(GetDlgItem(hwnd, IDC_EDIT_IP), nullptr, ipEditX, DpiScale(247, dpi), ipEditW, DpiScale(25, dpi), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(hwnd, IDC_LBL_CODE), nullptr, codeLblX, DpiScale(250, dpi), codeLblW, DpiScale(22, dpi), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(hwnd, IDC_EDIT_CODE), nullptr, codeEditX, DpiScale(247, dpi), codeEditW, DpiScale(25, dpi), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(hwnd, IDC_BTN_CONNECT), nullptr, btnConnX, DpiScale(246, dpi), btnConnW, DpiScale(27, dpi), SWP_NOZORDER);
+
+        // 已配对/在线设备列表宽度随窗口变化
+        SetWindowPos(GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, margin, DpiScale(308, dpi), fullW, DpiScale(105, dpi), SWP_NOZORDER);
+
+        // 日志框宽度与高度随窗口变化
+        int logY = DpiScale(486, dpi);
+        int logH = std::max(DpiScale(116, dpi), ch - logY - margin);
+        SetWindowPos(GetDlgItem(hwnd, IDC_LOG_EDIT), nullptr, margin, logY, fullW, logH, SWP_NOZORDER);
+    }
+
+    void UpdateZoomedQrLayout(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd) || !g_qrZoomed) return;
+        RECT rcClient{};
+        GetClientRect(hwnd, &rcClient);
+        int cw = rcClient.right - rcClient.left;
+        int ch = rcClient.bottom - rcClient.top;
+        UINT dpi = GetWindowDpiSafe(hwnd);
+
+        HWND hQr = GetDlgItem(hwnd, IDC_QR_PIC);
+        HWND hZoomTitle = GetDlgItem(hwnd, IDC_QR_ZOOM_TITLE);
+
+        int titleH = DpiScale(42, dpi);
+        int gap = DpiScale(8, dpi);
+        int maxQrW = cw - DpiScale(36, dpi);
+        int maxQrH = ch - DpiScale(26, dpi) - titleH - gap;
+        int qrDim = std::max(DpiScale(120, dpi), std::min(maxQrW, maxQrH));
+        int totalH = titleH + gap + qrDim;
+        int startY = std::max(DpiScale(10, dpi), (ch - totalH) / 2);
+        int x = (cw - qrDim) / 2;
+        int y = startY + titleH + gap;
+
+        if (!hZoomTitle) {
+            hZoomTitle = CreateWindowExW(0, L"STATIC", L"",
+                WS_CHILD | SS_CENTER | SS_NOPREFIX,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_QR_ZOOM_TITLE), g_hInst, nullptr);
+            for (HWND hC = GetWindow(hwnd, GW_CHILD); hC; hC = GetWindow(hC, GW_HWNDNEXT)) {
+                if (hC != hZoomTitle) {
+                    HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hC, WM_GETFONT, 0, 0));
+                    if (hFont) {
+                        SendMessageW(hZoomTitle, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), FALSE);
+                        break;
+                    }
+                }
+            }
+        }
+        std::wstring topTitle = std::wstring(MFilesConst::APP_NAME) + L" " +
+            Utf8ToWide(MFILES_VERSION_STR) + L"\n作者 " + MFilesConst::APP_AUTHOR;
+        SetWindowTextW(hZoomTitle, topTitle.c_str());
+        SetWindowPos(hZoomTitle, HWND_TOP, DpiScale(12, dpi), startY, cw - DpiScale(24, dpi), titleH, SWP_SHOWWINDOW);
+
+        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
+        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+        uint16_t port = AppConfig::Instance().GetListenPort();
+        auto id = NetworkEngine::Instance().GetIdentity();
+        std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(qrDim);
+        if (!g_hZoomedQrBmp || g_zoomedQrKey != key) {
+            if (g_hZoomedQrBmp) DeleteObject(g_hZoomedQrBmp);
+            std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName);
+            g_hZoomedQrBmp = RenderQrCodeBitmapWithIcon(payload, qrDim, g_hColorIcon);
+            g_zoomedQrKey = key;
+        }
+        SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_hZoomedQrBmp));
+        SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
+    }
 
     void RefreshConnectHeaderAndQr(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
@@ -672,15 +805,13 @@ namespace {
         if (newPeerSel >= 0) SendMessageW(hPeers, LB_SETCURSEL, newPeerSel, 0);
         SendMessageW(hPeers, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(hPeers, nullptr, TRUE);
+
+        UpdatePeerActionButtons(hwnd);
     }
 
     void ToggleQrZoom(HWND hwnd, bool zoom) {
         if (g_qrZoomed == zoom) return;
         g_qrZoomed = zoom;
-        RECT rcClient{};
-        GetClientRect(hwnd, &rcClient);
-        int cw = rcClient.right - rcClient.left;
-        int ch = rcClient.bottom - rcClient.top;
         UINT dpi = GetWindowDpiSafe(hwnd);
         EnumChildWindows(hwnd, [](HWND hChild, LPARAM lParam) -> BOOL {
             bool isZoomed = (lParam != 0);
@@ -695,48 +826,7 @@ namespace {
         HWND hZoomTitle = GetDlgItem(hwnd, IDC_QR_ZOOM_TITLE);
 
         if (zoom) {
-            int titleH = DpiScale(42, dpi);
-            int gap = DpiScale(8, dpi);
-            int maxQrW = cw - DpiScale(36, dpi);
-            int maxQrH = ch - DpiScale(26, dpi) - titleH - gap;
-            int qrDim = std::max(DpiScale(120, dpi), std::min(maxQrW, maxQrH));
-            int totalH = titleH + gap + qrDim;
-            int startY = std::max(DpiScale(10, dpi), (ch - totalH) / 2);
-            int x = (cw - qrDim) / 2;
-            int y = startY + titleH + gap;
-
-            if (!hZoomTitle) {
-                hZoomTitle = CreateWindowExW(0, L"STATIC", L"",
-                    WS_CHILD | SS_CENTER | SS_NOPREFIX,
-                    0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_QR_ZOOM_TITLE), g_hInst, nullptr);
-                for (HWND hC = GetWindow(hwnd, GW_CHILD); hC; hC = GetWindow(hC, GW_HWNDNEXT)) {
-                    if (hC != hZoomTitle) {
-                        HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hC, WM_GETFONT, 0, 0));
-                        if (hFont) {
-                            SendMessageW(hZoomTitle, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), FALSE);
-                            break;
-                        }
-                    }
-                }
-            }
-            std::wstring topTitle = std::wstring(MFilesConst::APP_NAME) + L" " +
-                Utf8ToWide(MFILES_VERSION_STR) + L"\n作者 " + MFilesConst::APP_AUTHOR;
-            SetWindowTextW(hZoomTitle, topTitle.c_str());
-            SetWindowPos(hZoomTitle, HWND_TOP, DpiScale(12, dpi), startY, cw - DpiScale(24, dpi), titleH, SWP_SHOWWINDOW);
-
-            auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-            std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
-            uint16_t port = AppConfig::Instance().GetListenPort();
-            auto id = NetworkEngine::Instance().GetIdentity();
-            std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(qrDim);
-            if (!g_hZoomedQrBmp || g_zoomedQrKey != key) {
-                if (g_hZoomedQrBmp) DeleteObject(g_hZoomedQrBmp);
-                std::string payload = BuildEncryptedQrPayload(primaryIp, port, id.pairCode, id.deviceName);
-                g_hZoomedQrBmp = RenderQrCodeBitmapWithIcon(payload, qrDim, g_hColorIcon);
-                g_zoomedQrKey = key;
-            }
-            SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_hZoomedQrBmp));
-            SetWindowPos(hQr, HWND_TOP, x, y, qrDim, qrDim, SWP_SHOWWINDOW);
+            UpdateZoomedQrLayout(hwnd);
         } else {
             if (hZoomTitle) {
                 ShowWindow(hZoomTitle, SW_HIDE);
@@ -745,7 +835,9 @@ namespace {
             SetWindowPos(hQr, HWND_TOP, DpiScale(14, dpi), DpiScale(12, dpi), smallDim, smallDim, SWP_SHOWWINDOW);
             HBITMAP hSmall = GetOrUpdateCachedQrBitmap(smallDim);
             SendMessageW(hQr, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(hSmall));
+            LayoutConnectWindowControls(hwnd);
             RefreshConnectHeaderAndQr(hwnd);
+            UpdatePeerActionButtons(hwnd);
         }
         RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
@@ -814,7 +906,7 @@ namespace {
                 hwnd, reinterpret_cast<HMENU>(IDC_INFO_CODE), g_hInst, nullptr);
             CreateWindowExW(0, L"STATIC", L"手机端扫描左侧二维码可直接连接（点击二维码可放大）", WS_CHILD | WS_VISIBLE,
                 DpiScale(132, dpi), DpiScale(78, dpi), DpiScale(412, dpi), DpiScale(22, dpi),
-                hwnd, nullptr, g_hInst, nullptr);
+                hwnd, reinterpret_cast<HMENU>(IDC_INFO_HINT), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"同层局域网扫描到的未配对设备（双击自动填入）：", WS_CHILD | WS_VISIBLE,
                 DpiScale(14, dpi), DpiScale(128, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
@@ -834,7 +926,7 @@ namespace {
 
             CreateWindowExW(0, L"STATIC", L"6位配对码：", WS_CHILD | WS_VISIBLE,
                 DpiScale(294, dpi), DpiScale(250, dpi), DpiScale(82, dpi), DpiScale(22, dpi),
-                hwnd, nullptr, g_hInst, nullptr);
+                hwnd, reinterpret_cast<HMENU>(IDC_LBL_CODE), g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
                 DpiScale(378, dpi), DpiScale(247, dpi), DpiScale(82, dpi), DpiScale(25, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CODE), g_hInst, nullptr);
@@ -844,21 +936,21 @@ namespace {
                 DpiScale(468, dpi), DpiScale(246, dpi), DpiScale(76, dpi), DpiScale(27, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), g_hInst, nullptr);
 
-            CreateWindowExW(0, L"STATIC", L"已配对 / 在线设备（最近连接排在首位，支持手动断开）：", WS_CHILD | WS_VISIBLE,
+            CreateWindowExW(0, L"STATIC", L"已配对 / 在线设备（最近连接排在首位）：", WS_CHILD | WS_VISIBLE,
                 DpiScale(14, dpi), DpiScale(284, dpi), DpiScale(480, dpi), DpiScale(20, dpi),
                 hwnd, nullptr, g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
                 DpiScale(14, dpi), DpiScale(308, dpi), DpiScale(530, dpi), DpiScale(105, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PEER_LIST), g_hInst, nullptr);
 
-            CreateWindowExW(0, L"BUTTON", L"连接选中设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            CreateWindowExW(0, L"BUTTON", L"连接设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 DpiScale(14, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_RECONN), g_hInst, nullptr);
-            CreateWindowExW(0, L"BUTTON", L"断开选中连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            CreateWindowExW(0, L"BUTTON", L"断开连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 DpiScale(140, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DISCONN), g_hInst, nullptr);
-            CreateWindowExW(0, L"BUTTON", L"删除配对记录", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            CreateWindowExW(0, L"BUTTON", L"删除配对", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 DpiScale(266, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
 
@@ -871,12 +963,116 @@ namespace {
                 hwnd, reinterpret_cast<HMENU>(IDC_LOG_EDIT), g_hInst, nullptr);
 
             ApplyFontToChildren(hwnd, g_hConnFont);
+            LayoutConnectWindowControls(hwnd);
             RefreshConnectHeaderAndQr(hwnd);
             RefreshConnectWindowLists(hwnd);
             RefreshConnectLogs(hwnd);
 
             EnableAdminDragDrop(hwnd);
             return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (mmi) {
+                UINT dpi = GetWindowDpiSafe(hwnd);
+                DWORD style = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_STYLE));
+                DWORD exStyle = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_EXSTYLE));
+                if (style == 0) {
+                    style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+                }
+                RECT wrc = CalcWindowRectForClient(kConnectMinClientW, kConnectMinClientH, style, exStyle, dpi);
+                mmi->ptMinTrackSize.x = wrc.right - wrc.left;
+                mmi->ptMinTrackSize.y = wrc.bottom - wrc.top;
+            }
+            return 0;
+        }
+        case WM_SIZE: {
+            if (wParam != SIZE_MINIMIZED) {
+                if (g_qrZoomed) {
+                    UpdateZoomedQrLayout(hwnd);
+                } else {
+                    LayoutConnectWindowControls(hwnd);
+                }
+                InvalidateRect(GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, TRUE);
+            }
+            return 0;
+        }
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (mis && mis->CtlID == IDC_PEER_LIST) {
+                UINT dpi = GetWindowDpiSafe(hwnd);
+                mis->itemHeight = DpiScale(22, dpi);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (dis && dis->CtlID == IDC_PEER_LIST) {
+                if (dis->itemID == static_cast<UINT>(-1)) return TRUE;
+
+                int len = static_cast<int>(SendMessageW(dis->hwndItem, LB_GETTEXTLEN, dis->itemID, 0));
+                std::wstring text(len > 0 ? len + 1 : 1, L'\0');
+                if (len > 0) {
+                    SendMessageW(dis->hwndItem, LB_GETTEXT, dis->itemID, reinterpret_cast<LPARAM>(text.data()));
+                    text.resize(len);
+                } else {
+                    text.clear();
+                }
+
+                bool isConnectedRow = (text.rfind(L"[已连接]", 0) == 0);
+                bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
+
+                COLORREF winBg = GetSysColor(COLOR_WINDOW);
+                bool isDarkBg = (static_cast<int>(GetRValue(winBg)) +
+                                 static_cast<int>(GetGValue(winBg)) +
+                                 static_cast<int>(GetBValue(winBg))) < 384;
+
+                COLORREF bgColor = isSelected ? GetSysColor(COLOR_HIGHLIGHT) : winBg;
+                COLORREF textColor;
+                if (isSelected) {
+                    textColor = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                } else if (isConnectedRow) {
+                    textColor = isDarkBg ? RGB(71, 194, 255) : RGB(0, 112, 217);
+                } else {
+                    textColor = GetSysColor(COLOR_WINDOWTEXT);
+                }
+
+                HBRUSH hBg = CreateSolidBrush(bgColor);
+                FillRect(dis->hDC, &dis->rcItem, hBg);
+                DeleteObject(hBg);
+
+                HFONT hBaseFont = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
+                HFONT hBoldFont = nullptr;
+                HGDIOBJ hOldFont = nullptr;
+                if (hBaseFont) {
+                    if (isConnectedRow) {
+                        LOGFONTW lf{};
+                        if (GetObjectW(hBaseFont, sizeof(lf), &lf) > 0) {
+                            lf.lfWeight = FW_BOLD;
+                            hBoldFont = CreateFontIndirectW(&lf);
+                        }
+                    }
+                    hOldFont = SelectObject(dis->hDC, hBoldFont ? hBoldFont : hBaseFont);
+                }
+
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, textColor);
+                RECT rcText = dis->rcItem;
+                UINT dpi = GetWindowDpiSafe(hwnd);
+                rcText.left += DpiScale(6, dpi);
+                rcText.right -= DpiScale(6, dpi);
+                DrawTextW(dis->hDC, text.c_str(), -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                if (hOldFont) SelectObject(dis->hDC, hOldFont);
+                if (hBoldFont) DeleteObject(hBoldFont);
+
+                if (dis->itemState & ODS_FOCUS) {
+                    DrawFocusRect(dis->hDC, &dis->rcItem);
+                }
+                return TRUE;
+            }
+            break;
         }
         case WM_ACTIVATE:
             if (LOWORD(wParam) != WA_INACTIVE) {
@@ -889,12 +1085,12 @@ namespace {
                 return 0;
             }
             break;
-         case WM_RBUTTONUP:
-             if (!g_qrZoomed) {
-                 ShowTrayContextMenu(hwnd);
-                 return 0;
-             }
-             break;
+        case WM_RBUTTONUP:
+            if (!g_qrZoomed) {
+                ShowTrayContextMenu(hwnd);
+                return 0;
+            }
+            break;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
@@ -908,6 +1104,10 @@ namespace {
                 if (id == IDCANCEL) {
                     ToggleQrZoom(hwnd, false);
                 }
+                return 0;
+            }
+            if (id == IDC_PEER_LIST && code == LBN_SELCHANGE) {
+                UpdatePeerActionButtons(hwnd);
                 return 0;
             }
             if (id == IDC_DISC_LIST && code == LBN_DBLCLK) {
@@ -1008,10 +1208,23 @@ namespace {
             }
             return 0;
         }
-        case WM_CLOSE:
+        case WM_CLOSE: {
+            WINDOWPLACEMENT wp{ sizeof(wp) };
+            if (GetWindowPlacement(hwnd, &wp)) {
+                g_savedConnectRect = wp.rcNormalPosition;
+                g_hasSavedConnectRect = true;
+            }
             DestroyWindow(hwnd);
             return 0;
-        case WM_DESTROY:
+        }
+        case WM_DESTROY: {
+            if (!g_hasSavedConnectRect) {
+                WINDOWPLACEMENT wp{ sizeof(wp) };
+                if (GetWindowPlacement(hwnd, &wp)) {
+                    g_savedConnectRect = wp.rcNormalPosition;
+                    g_hasSavedConnectRect = true;
+                }
+            }
             if (g_hZoomedQrBmp) {
                 DeleteObject(g_hZoomedQrBmp);
                 g_hZoomedQrBmp = nullptr;
@@ -1019,6 +1232,7 @@ namespace {
             g_qrZoomed = false;
             g_hConnectWnd = nullptr;
             return 0;
+        }
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -1259,19 +1473,44 @@ namespace {
             if (id == IDM_CONNECT) {
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
-                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-                    RECT wrc = CalcWindowRectForClient(558, 616, style, 0, dpi);
-                    int w = wrc.right - wrc.left;
-                    int h = wrc.bottom - wrc.top;
-                    RECT wa{};
-                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VISIBLE;
+                    RECT wrc = CalcWindowRectForClient(kConnectMinClientW, kConnectMinClientH, style, 0, dpi);
+                    int minW = wrc.right - wrc.left;
+                    int minH = wrc.bottom - wrc.top;
+                    int x = 0, y = 0, w = minW, h = minH;
+
+                    if (g_hasSavedConnectRect) {
+                        w = std::max(minW, static_cast<int>(g_savedConnectRect.right - g_savedConnectRect.left));
+                        h = std::max(minH, static_cast<int>(g_savedConnectRect.bottom - g_savedConnectRect.top));
+                        x = g_savedConnectRect.left;
+                        y = g_savedConnectRect.top;
+
+                        HMONITOR hMon = MonitorFromRect(&g_savedConnectRect, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{ sizeof(mi) };
+                        if (GetMonitorInfoW(hMon, &mi)) {
+                            const RECT& wa = mi.rcWork;
+                            if (x + w > wa.right) x = wa.right - w;
+                            if (y + h > wa.bottom) y = wa.bottom - h;
+                            if (x < wa.left) x = wa.left;
+                            if (y < wa.top) y = wa.top;
+                        }
+                    } else {
+                        RECT wa{};
+                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                        x = (wa.left + wa.right - w) / 2;
+                        y = (wa.top + wa.bottom - h) / 2;
+                    }
+
                     g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"传送门 - 连接与设备管理",
-                        style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
+                        style, x, y, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                     RefreshConnectHeaderAndQr(g_hConnectWnd);
                     RefreshConnectWindowLists(g_hConnectWnd);
                     RefreshConnectLogs(g_hConnectWnd);
                 } else {
+                    if (IsIconic(g_hConnectWnd)) {
+                        ShowWindow(g_hConnectWnd, SW_RESTORE);
+                    }
                     SetForegroundWindow(g_hConnectWnd);
                 }
             } else if (id == IDM_SEND_FILES) {
