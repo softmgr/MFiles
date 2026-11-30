@@ -1414,6 +1414,8 @@ namespace {
             DragFinish(hDrop);
             if (!filesToSend.empty() && g_hMainWnd && IsWindow(g_hMainWnd)) {
                 g_deferredDropFiles = std::move(filesToSend);
+                DispatchFilesWithTargetCheck(g_deferredDropFiles);
+                g_deferredDropFiles.clear();
             }
             return 0;
         }
