@@ -1870,6 +1870,8 @@ namespace {
                     RefreshConnectLogs(g_hConnectWnd);
                 }
                 ForceForegroundWindow(g_hConnectWnd);
+                PostMessageW(g_hMainWnd, WM_FORCE_FOREGROUND, 0, reinterpret_cast<LPARAM>(g_hConnectWnd));
+                SetTimer(g_hMainWnd, IDT_FORCE_FORE, 60, nullptr);
             } else if (id == IDM_SEND_FILES) {
                 OpenMultiFileDialogAndSend(hwnd);
             } else if (id == IDM_SEND_CLIP) {
