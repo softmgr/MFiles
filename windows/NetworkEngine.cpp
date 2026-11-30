@@ -246,29 +246,48 @@ void NetworkEngine::AcceptLoop() {
     }
 }
 
-void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode) {
-    std::thread([this, ip, port, targetPairCode]() {
+void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode, const std::string& targetDeviceId) {
+    std::thread([this, ip, port, targetPairCode, targetDeviceId]() {
         AppendLog(L"正在连接 " + Utf8ToWide(ip) + L":" + std::to_wstring(port) + L" ...");
 
-        std::string targetDevId;
-        uint16_t targetUdpPort = 0;
-        {
-            MutexGuard ulk(g_udpEndpointMutex);
-            uint64_t now = GetTickCount64();
-            for (const auto& kv : g_udpEndpoints) {
-                if (kv.second.ip == ip && (now - kv.second.lastSeenTick) < 30000) {
-                    targetDevId = kv.first;
-                    targetUdpPort = kv.second.udpPort;
+        std::string resolvedDevId = TrimStr(targetDeviceId);
+        if (resolvedDevId.empty()) {
+            for (const auto& sp : AppConfig::Instance().GetSavedPeers()) {
+                if (sp.ip == ip && (targetPairCode.empty() || sp.pairCode == targetPairCode)) {
+                    resolvedDevId = TrimStr(sp.deviceId);
                     break;
                 }
             }
         }
 
-        // 若对方位于下层 NAT 路由器后方（映射端口 != 45889），预先通过活跃 UDP 孔洞发送反向回连请求
+        std::vector<uint16_t> targetUdpPorts;
+        {
+            MutexGuard ulk(g_udpEndpointMutex);
+            uint64_t now = GetTickCount64();
+            if (!resolvedDevId.empty()) {
+                auto it = g_udpEndpoints.find(resolvedDevId);
+                if (it != g_udpEndpoints.end() && it->second.udpPort != 0 && (now - it->second.lastSeenTick) < 120000) {
+                    targetUdpPorts.push_back(it->second.udpPort);
+                }
+            }
+            if (targetUdpPorts.empty()) {
+                for (const auto& kv : g_udpEndpoints) {
+                    if (kv.second.ip == ip && kv.second.udpPort != 0 && (now - kv.second.lastSeenTick) < 120000) {
+                        if (std::find(targetUdpPorts.begin(), targetUdpPorts.end(), kv.second.udpPort) == targetUdpPorts.end()) {
+                            targetUdpPorts.push_back(kv.second.udpPort);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 若对方位于下层 NAT 路由器后方，预先通过活跃 UDP 孔洞发送反向回连请求
         bool sentReverseReq = false;
-        if (targetUdpPort != 0 && targetUdpPort != MFilesConst::DISCOVERY_UDP_PORT) {
-            SendMFCRPacket(udpSock_, ip, targetUdpPort, listenPort_, identity_.deviceId);
-            sentReverseReq = true;
+        for (uint16_t uPort : targetUdpPorts) {
+            if (uPort != MFilesConst::DISCOVERY_UDP_PORT) {
+                SendMFCRPacket(udpSock_, ip, uPort, listenPort_, identity_.deviceId);
+                sentReverseReq = true;
+            }
         }
 
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -291,13 +310,15 @@ void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const st
         int connRes = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
         bool tcpConnected = (connRes == 0);
         if (!tcpConnected && WSAGetLastError() == WSAEWOULDBLOCK) {
-            fd_set wfds;
+            fd_set wfds, efds;
             FD_ZERO(&wfds);
+            FD_ZERO(&efds);
             FD_SET(s, &wfds);
+            FD_SET(s, &efds);
             timeval tv{};
             tv.tv_sec = 1;
             tv.tv_usec = 500000;
-            if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+            if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(s, &wfds)) {
                 int soErr = 0;
                 int optLen = sizeof(soErr);
                 getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &optLen);
@@ -314,19 +335,22 @@ void NetworkEngine::ConnectToPeer(const std::string& ip, uint16_t port, const st
         closesocket(s);
 
         // 直连被下层路由器防火墙拦截时，补发反向回连请求并等待对端入站 TCP
-        if (targetUdpPort != 0) {
+        if (!targetUdpPorts.empty()) {
             if (!sentReverseReq) {
-                SendMFCRPacket(udpSock_, ip, targetUdpPort, listenPort_, identity_.deviceId);
+                for (uint16_t uPort : targetUdpPorts) {
+                    SendMFCRPacket(udpSock_, ip, uPort, listenPort_, identity_.deviceId);
+                }
             }
-            for (int i = 0; i < 20; ++i) {
+            for (int i = 0; i < 25; ++i) {
                 Sleep(100);
                 MutexGuard slk(sessionsMutex_);
-                if (!targetDevId.empty()) {
-                    auto sit = sessions_.find(targetDevId);
+                if (!resolvedDevId.empty()) {
+                    auto sit = sessions_.find(resolvedDevId);
                     if (sit != sessions_.end() && sit->second && sit->second->alive) return;
-                }
-                for (const auto& kv : sessions_) {
-                    if (kv.second && kv.second->alive && kv.second->info.ip == ip) return;
+                } else {
+                    for (const auto& kv : sessions_) {
+                        if (kv.second && kv.second->alive && kv.second->info.ip == ip) return;
+                    }
                 }
             }
         }
@@ -473,6 +497,9 @@ bool NetworkEngine::RecvEncryptedFrame(SOCKET s, std::vector<uint8_t>& outPlain)
 void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOutbound, std::string expectedPairCode) {
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    DWORD hsTimeoutMs = 4000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&hsTimeoutMs), sizeof(hsTimeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&hsTimeoutMs), sizeof(hsTimeoutMs));
 
     auto session = std::make_shared<PeerSession>();
     session->sock = s;
@@ -673,6 +700,9 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
         sessions_[session->info.deviceId] = session;
     }
+    DWORD zeroTimeout = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zeroTimeout), sizeof(zeroTimeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&zeroTimeout), sizeof(zeroTimeout));
     AppendLog(L"已连接设备：" + Utf8ToWide(session->info.name + " (" + remoteIp + ")"));
     if (onPeersChanged) onPeersChanged();
     if (onDiscoveryChanged) onDiscoveryChanged();

@@ -52,7 +52,7 @@ public:
     void Stop();
     bool RestartListener(uint16_t newPort);
 
-    void ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode);
+    void ConnectToPeer(const std::string& ip, uint16_t port, const std::string& targetPairCode, const std::string& targetDeviceId = "");
     void DisconnectPeer(const std::string& deviceId);
     void UnpairPeer(const std::string& deviceId);
 

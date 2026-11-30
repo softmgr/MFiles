@@ -92,6 +92,8 @@ final class TransferManager: ObservableObject {
         var nwRecvBuffer = Data()
         var abortedRecvTaskId: UInt64 = 0
         var alive = true
+        var localGracefulDisconnect = false
+        var superseded = false
         var lastSend = Date()
         var lastRecv = Date()
         var recvTaskId: UInt64 = 0
@@ -624,7 +626,15 @@ final class TransferManager: ObservableObject {
                     if 7 + reqIdLen <= n {
                         let reqDevId = (String(bytes: buf[7..<(7 + reqIdLen)], encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         if !reqDevId.isEmpty && reqDevId != self.identity.deviceId && !self.unpairedPeerIds.contains(reqDevId) {
-                            if let saved = self.savedPeers.first(where: { $0.deviceId == reqDevId }) {
+                            var matchedPeer: PeerInfo?
+                            if Thread.isMainThread {
+                                matchedPeer = self.savedPeers.first(where: { $0.deviceId == reqDevId })
+                            } else {
+                                DispatchQueue.main.sync {
+                                    matchedPeer = self.savedPeers.first(where: { $0.deviceId == reqDevId })
+                                }
+                            }
+                            if let saved = matchedPeer {
                                 self.sessionsLock.lock()
                                 let alreadyConn = (self.sessions[reqDevId]?.alive == true)
                                 self.sessionsLock.unlock()
@@ -1052,16 +1062,12 @@ final class TransferManager: ObservableObject {
         }
         sessionsLock.lock()
         let removed = sessions.removeValue(forKey: deviceId)
+        if let s = removed {
+            s.localGracefulDisconnect = true
+        }
         sessionsLock.unlock()
 
         if let s = removed {
-            // 主动断开前发送 0x09 通知对端，让对端也清除自动重连标记
-            _ = sendFrame(session: s, plain: Data([0x09]))
-            usleep(30_000)
-
-            try? s.fileHandle?.close()
-            closeSessionTransport(s)
-
             discoveryLock.lock()
             let prevUdpPort = discoveryMap[deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
             discoveryMap[deviceId] = DiscoveryEntry(
@@ -1070,6 +1076,13 @@ final class TransferManager: ObservableObject {
                 udpPort: prevUdpPort
             )
             discoveryLock.unlock()
+
+            // 主动断开前发送 0x09 通知对端，让对端也清除自动重连标记
+            _ = sendFrame(session: s, plain: Data([0x09]))
+            usleep(30_000)
+
+            try? s.fileHandle?.close()
+            closeSessionTransport(s)
 
             triggerHaptic()
             log("已主动断开设备：\(s.info.name)")
@@ -1502,6 +1515,7 @@ final class TransferManager: ObservableObject {
 
         sessionsLock.lock()
         if let old = sessions[session.info.deviceId] {
+            old.superseded = true
             closeSessionTransport(old)
         }
         sessions[session.info.deviceId] = session
@@ -1738,21 +1752,10 @@ final class TransferManager: ObservableObject {
             sessions.removeValue(forKey: session.info.deviceId)
             wasActive = true
         }
+        let isLocalGraceful = session.localGracefulDisconnect
+        let isSuperseded = session.superseded
         sessionsLock.unlock()
-
-        discoveryLock.lock()
-        if peerGracefulDisconnect && !peerUnpaired {
-            let lastUdpPort = discoveryMap[session.info.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
-            discoveryMap[session.info.deviceId] = DiscoveryEntry(
-                device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: session.info.ip, port: session.info.port),
-                lastSeen: Date(),
-                udpPort: lastUdpPort
-            )
-        } else {
-            discoveryMap.removeValue(forKey: session.info.deviceId)
-        }
-        discoveryLock.unlock()
-
+   
         session.recvLock.lock()
         let hadIncompleteRecv = (session.recvTaskId != 0 || session.fileHandle != nil || session.tempFileUrl != nil)
         try? session.fileHandle?.close()
@@ -1763,7 +1766,7 @@ final class TransferManager: ObservableObject {
         }
         session.recvTaskId = 0
         session.recvLock.unlock()
-
+   
         if hadIncompleteRecv {
             DispatchQueue.main.async {
                 self.isTransferring = false
@@ -1772,9 +1775,27 @@ final class TransferManager: ObservableObject {
                 }
             }
         }
-
+   
         closeSessionTransport(session)
-        if wasActive {
+        if isSuperseded {
+            return
+        }
+   
+        discoveryLock.lock()
+        let isGraceful = (peerGracefulDisconnect || isLocalGraceful) && !peerUnpaired
+        if isGraceful {
+            let lastUdpPort = discoveryMap[session.info.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
+            discoveryMap[session.info.deviceId] = DiscoveryEntry(
+                device: DiscoveredDevice(deviceId: session.info.deviceId, name: session.info.name, ip: session.info.ip, port: session.info.port),
+                lastSeen: Date(),
+                udpPort: lastUdpPort
+            )
+        } else {
+            discoveryMap.removeValue(forKey: session.info.deviceId)
+        }
+        discoveryLock.unlock()
+   
+        if wasActive && !isLocalGraceful {
             if peerUnpaired {
                 log("对方已解除配对：\(session.info.name)")
             } else {

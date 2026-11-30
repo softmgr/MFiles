@@ -55,6 +55,40 @@ class TransferService : Service() {
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+
+    private fun updateConnectionPowerLocks() {
+        val hasActive = sessions.values.any { it.alive }
+        try {
+            if (hasActive) {
+                if (wifiLock == null) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(mode, "MFiles:ActiveWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld != true) wifiLock?.acquire()
+
+                if (cpuWakeLock == null) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    cpuWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MFiles:ActiveCpuLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (cpuWakeLock?.isHeld != true) cpuWakeLock?.acquire(4 * 60 * 60 * 1000L)
+            } else {
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+                if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
+            }
+        } catch (_: Exception) {}
+    }
 
     lateinit var identity: LocalIdentity
     private val sessions = ConcurrentHashMap<String, PeerSession>()
@@ -75,9 +109,11 @@ class TransferService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenOff = true
-                    try {
-                        if (multicastLock?.isHeld == true) multicastLock?.release()
-                    } catch (_: Exception) {}
+                    if (sessions.isEmpty()) {
+                        try {
+                            if (multicastLock?.isHeld == true) multicastLock?.release()
+                        } catch (_: Exception) {}
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOff = false
@@ -140,6 +176,14 @@ class TransferService : Service() {
         try { udpSocket?.close() } catch (_: Exception) {}
         try {
             if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+            wifiLock = null
+        } catch (_: Exception) {}
+        try {
+            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
+            cpuWakeLock = null
         } catch (_: Exception) {}
         sessions.values.forEach { closeSession(it) }
         sessions.clear()
@@ -539,10 +583,9 @@ class TransferService : Service() {
                     }
                 }
                 val sleepMs = when {
-                    isScreenOff && sessions.isEmpty() -> 15_000L
-                    isScreenOff -> 5_000L
-                    sessions.isEmpty() -> 4_000L
-                    else -> 2_000L
+                    sessions.isNotEmpty() -> 2_000L
+                    isScreenOff -> 15_000L
+                    else -> 4_000L
                 }
                 Thread.sleep(sleepMs)
             }
@@ -600,6 +643,7 @@ class TransferService : Service() {
             prefs.edit().remove("last_active_id").apply()
         }
         val target = sessions.remove(deviceId)
+        updateConnectionPowerLocks()
         if (target != null) {
             target.localGracefulDisconnect = true
             val prevUdpPort = discovered[deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
@@ -685,6 +729,7 @@ class TransferService : Service() {
 
     private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String, isFreshPair: Boolean = false) {
         s.tcpNoDelay = true
+        s.soTimeout = Constants.RECV_TIMEOUT_MS.toInt()
         val inStream = DataInputStream(BufferedInputStream(s.getInputStream()))
         val tempSess = PeerSession(s, PeerInfo("", "", remoteIp, 0, ""))
 
@@ -832,6 +877,7 @@ class TransferService : Service() {
             it.superseded = true
             closeSession(it)
         }
+        updateConnectionPowerLocks()
         val prevUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
         discovered[tempSess.info.deviceId] = DiscoveredDevice(
             tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis(), prevUdpPort
@@ -981,6 +1027,7 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
+        updateConnectionPowerLocks()
         if (!tempSess.superseded) {
             val isGraceful = (peerGracefulDisconnect || tempSess.localGracefulDisconnect) && !peerUnpaired
             if (isGraceful) {

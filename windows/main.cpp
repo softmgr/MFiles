@@ -1147,7 +1147,7 @@ namespace {
                         ShowForegroundMessageBox(hwnd, L"该设备当前已处于连接状态。", L"传送门", MB_ICONINFORMATION);
                     } else {
                         uint16_t targetPort = (p.port > 0) ? p.port : MFilesConst::DEFAULT_PORT;
-                        NetworkEngine::Instance().ConnectToPeer(p.ip, targetPort, p.pairCode);
+                        NetworkEngine::Instance().ConnectToPeer(p.ip, targetPort, p.pairCode, p.deviceId);
                     }
                 }
             } else if (id == IDC_BTN_DISCONN) {
