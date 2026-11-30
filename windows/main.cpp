@@ -38,16 +38,17 @@
 #endif
 
 namespace {
-    constexpr UINT WM_TRAYICON          = WM_APP + 1;
-    constexpr UINT WM_UPDATE_PEERS      = WM_APP + 2;
-    constexpr UINT WM_UPDATE_DISCOVERY  = WM_APP + 3;
-    constexpr UINT WM_UPDATE_PROGRESS   = WM_APP + 4;
-    constexpr UINT WM_RECV_CLIPBOARD    = WM_APP + 5;
-    constexpr UINT WM_SHOW_ALERT        = WM_APP + 6;
-    constexpr UINT WM_UPDATE_LOGS       = WM_APP + 7;
-    constexpr UINT WM_SHOW_BALLOON      = WM_APP + 8;
-    constexpr UINT WM_PEER_CONNECTED    = WM_APP + 9;
-    constexpr UINT WM_DROP_FILES_DEFERRED = WM_APP + 10;
+    constexpr UINT WM_TRAYICON            = WM_APP + 1;
+    constexpr UINT WM_UPDATE_PEERS        = WM_APP + 2;
+    constexpr UINT WM_UPDATE_DISCOVERY    = WM_APP + 3;
+    constexpr UINT WM_UPDATE_PROGRESS     = WM_APP + 4;
+    constexpr UINT WM_RECV_CLIPBOARD      = WM_APP + 5;
+    constexpr UINT WM_SHOW_ALERT          = WM_APP + 6;
+    constexpr UINT WM_UPDATE_LOGS         = WM_APP + 7;
+    constexpr UINT WM_SHOW_BALLOON        = WM_APP + 8;
+    constexpr UINT WM_PEER_CONNECTED      = WM_APP + 9;
+    constexpr UINT WM_UPDATE_CHECK_DONE   = WM_APP + 10;
+    constexpr UINT WM_DROP_FILES_DEFERRED = WM_APP + 11;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
