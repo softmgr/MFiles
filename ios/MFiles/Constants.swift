@@ -5,7 +5,7 @@ enum Constants {
     // ================= 维护修改区（修改后重新编译即可） =================
     static let APP_NAME    = "传送门"
     static let APP_AUTHOR  = "softmgr"
-    static let GITHUB_REPO = "softmgr/MFiles" // GitHub 仓库 owner/repo（用于检查更新）
+    static let GITHUB_REPO = "softmgr/MFiles-Public" // GitHub 仓库 owner/repo（用于检查更新）
     static var APP_VERSION: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
     }

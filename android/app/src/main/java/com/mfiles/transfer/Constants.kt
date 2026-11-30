@@ -3,7 +3,7 @@ package com.mfiles.transfer
 object Constants {
     const val APP_NAME    = "传送门"
     const val APP_AUTHOR  = "softmgr"
-    const val GITHUB_REPO = "softmgr/MFiles" // GitHub 仓库 owner/repo（用于检查更新）
+    const val GITHUB_REPO = "softmgr/MFiles-Public" // GitHub 仓库 owner/repo（用于检查更新）
     // ================= 维护修改区（修改后重新编译即可） =================
     const val DEFAULT_PORT: Int       = 9527
     const val DISCOVERY_UDP_PORT: Int = 9528
