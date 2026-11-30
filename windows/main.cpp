@@ -87,8 +87,6 @@ namespace {
         std::vector<PeerInfo> candidates;
     } g_pendingSend;
 
-    std::vector<std::wstring> g_deferredDropFiles;
-
     // ==================== DPI 缩放辅助函数 ====================
     UINT GetWindowDpiSafe(HWND hwnd) {
         using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -1412,10 +1410,8 @@ namespace {
                 }
             }
             DragFinish(hDrop);
-            if (!filesToSend.empty() && g_hMainWnd && IsWindow(g_hMainWnd)) {
-                g_deferredDropFiles = std::move(filesToSend);
-                DispatchFilesWithTargetCheck(g_deferredDropFiles);
-                g_deferredDropFiles.clear();
+            if (!filesToSend.empty()) {
+                DispatchFilesWithTargetCheck(filesToSend);
             }
             return 0;
         }
