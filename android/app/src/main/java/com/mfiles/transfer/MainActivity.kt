@@ -60,6 +60,8 @@ class MainActivity : ComponentActivity() {
     private var activeZoomQrDialog: Dialog? = null
     private var swipedOpenPeerId: String? = null
     private var openSwipeLayout: SwipeRevealLayout? = null
+    private var isSwipingPeerRow = false
+    private var pendingRefreshAfterSwipe = false
     private var torchEnabled = false
     private var activeCameraDevice: CameraDevice? = null
     private var activeCaptureSession: CameraCaptureSession? = null
@@ -302,16 +304,34 @@ class MainActivity : ComponentActivity() {
         private val deleteWidthPx: Float
     ) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
+        private var velocityTracker: VelocityTracker? = null
         private var downX = 0f
         private var downY = 0f
         private var startTransX = 0f
         private var isHorizontalDrag = false
 
+        private fun setDraggingState(dragging: Boolean) {
+            if (isHorizontalDrag == dragging) return
+            isHorizontalDrag = dragging
+            isSwipingPeerRow = dragging
+            if (!dragging && pendingRefreshAfterSwipe) {
+                pendingRefreshAfterSwipe = false
+                post { refreshAll() }
+            }
+        }
+
         fun closeSwipe(animated: Boolean = true) {
             if (swipedOpenPeerId == peerId) swipedOpenPeerId = null
             if (openSwipeLayout === this) openSwipeLayout = null
+            foregroundView.animate().cancel()
             if (animated) {
-                foregroundView.animate().translationX(0f).setDuration(180L).start()
+                foregroundView.animate()
+                    .translationX(0f)
+                    .setDuration(220L)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator(2.2f))
+                    .withLayer()
+                    .start()
             } else {
                 foregroundView.translationX = 0f
             }
@@ -319,40 +339,89 @@ class MainActivity : ComponentActivity() {
 
         fun openSwipe(animated: Boolean = true) {
             if (openSwipeLayout != null && openSwipeLayout !== this) {
-                openSwipeLayout?.closeSwipe()
+                openSwipeLayout?.closeSwipe(true)
             }
             swipedOpenPeerId = peerId
             openSwipeLayout = this
+            foregroundView.animate().cancel()
             if (animated) {
-                foregroundView.animate().translationX(-deleteWidthPx).setDuration(180L).start()
+                foregroundView.animate()
+                    .translationX(-deleteWidthPx)
+                    .setDuration(220L)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator(2.2f))
+                    .withLayer()
+                    .start()
             } else {
                 foregroundView.translationX = -deleteWidthPx
+            }
+        }
+
+        private fun settleSwipe(isCancel: Boolean) {
+            var vx = 0f
+            velocityTracker?.let { vt ->
+                vt.computeCurrentVelocity(1000)
+                vx = vt.xVelocity
+                vt.recycle()
+            }
+            velocityTracker = null
+
+            val curX = foregroundView.translationX
+            setDraggingState(false)
+
+            if (isCancel) {
+                if (swipedOpenPeerId == peerId && curX <= -deleteWidthPx * 0.5f) {
+                    openSwipe(true)
+                } else {
+                    closeSwipe(true)
+                }
+                return
+            }
+
+            val shouldOpen = when {
+                vx < -minFlingVelocity * 1.5f -> true
+                vx > minFlingVelocity * 1.5f -> false
+                else -> curX < -deleteWidthPx * 0.42f
+            }
+            if (shouldOpen) {
+                openSwipe(true)
+            } else {
+                closeSwipe(true)
             }
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    foregroundView.animate().cancel()
                     downX = ev.x
                     downY = ev.y
                     startTransX = foregroundView.translationX
-                    isHorizontalDrag = false
+                    setDraggingState(false)
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
                     if (openSwipeLayout != null && openSwipeLayout !== this) {
-                        openSwipeLayout?.closeSwipe()
+                        openSwipeLayout?.closeSwipe(true)
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
-                        isHorizontalDrag = true
+                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f) {
+                        setDraggingState(true)
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return true
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    isHorizontalDrag = false
+                    if (isHorizontalDrag || foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx) {
+                        settleSwipe(ev.actionMasked == MotionEvent.ACTION_CANCEL)
+                    } else {
+                        velocityTracker?.recycle()
+                        velocityTracker = null
+                        setDraggingState(false)
+                    }
                 }
             }
             return super.onInterceptTouchEvent(ev)
@@ -360,18 +429,23 @@ class MainActivity : ComponentActivity() {
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(ev: MotionEvent): Boolean {
+            velocityTracker?.addMovement(ev)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    foregroundView.animate().cancel()
                     downX = ev.x
                     downY = ev.y
                     startTransX = foregroundView.translationX
+                    if (velocityTracker == null) {
+                        velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
-                        isHorizontalDrag = true
+                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f) {
+                        setDraggingState(true)
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (isHorizontalDrag) {
@@ -381,16 +455,15 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    if (isHorizontalDrag) {
-                        isHorizontalDrag = false
-                        if (foregroundView.translationX < -deleteWidthPx * 0.4f) {
-                            openSwipe(true)
-                        } else {
-                            closeSwipe(true)
-                        }
+                    val isCancel = (ev.actionMasked == MotionEvent.ACTION_CANCEL)
+                    if (isHorizontalDrag || (foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx)) {
+                        settleSwipe(isCancel)
                         return true
                     }
-                    if (ev.actionMasked == MotionEvent.ACTION_UP && foregroundView.translationX < -10f) {
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    setDraggingState(false)
+                    if (!isCancel && foregroundView.translationX < -10f) {
                         closeSwipe(true)
                         return true
                     }
@@ -704,6 +777,18 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
         }
+
+        var lastScrollY = 0
+        mainScroll.viewTreeObserver.addOnScrollChangedListener {
+            val curY = mainScroll.scrollY
+            if (curY != lastScrollY) {
+                lastScrollY = curY
+                if (!isSwipingPeerRow && openSwipeLayout != null) {
+                    openSwipeLayout?.closeSwipe(true)
+                }
+            }
+        }
+
         val scrollContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, dp(12))
@@ -931,6 +1016,10 @@ class MainActivity : ComponentActivity() {
     private fun refreshAll() {
         val svc = service ?: return
         refreshLocalIpAndQrIfNeeded()
+        if (isSwipingPeerRow) {
+            pendingRefreshAfterSwipe = true
+            return
+        }
 
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()

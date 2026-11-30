@@ -35,6 +35,7 @@ struct ContentView: View {
     @State private var selectedTargetIds: Set<String> = []
     @State private var peerToDelete: PeerInfo?
     @State private var swipedPeerId: String?
+    @State private var lastScrollOffsetY: CGFloat = 0
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
@@ -349,6 +350,14 @@ struct ContentView: View {
                 // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                         GeometryReader { geo in
+                             Color.clear
+                                 .preference(
+                                     key: ScrollOffsetPreferenceKey.self,
+                                     value: geo.frame(in: .named("mainScrollSpace")).minY
+                                 )
+                         }
+                         .frame(height: 0)
                         // 1. 同层局域网设备（仅未配对新设备）
                         VStack(alignment: .leading, spacing: 6) {
                             Text("同层局域网设备（点击填入）：")
@@ -455,6 +464,17 @@ struct ContentView: View {
                         }
                     }
                     .padding(.bottom, mgr.isTransferring ? 124 : 12)
+                }
+                .coordinateSpace(name: "mainScrollSpace")
+                .onPreferenceChange(ScrollOffsetPreferenceKey.self) { newY in
+                    if abs(newY - lastScrollOffsetY) > 2 {
+                        lastScrollOffsetY = newY
+                        if swipedPeerId != nil {
+                            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.88)) {
+                                swipedPeerId = nil
+                            }
+                        }
+                    }
                 }
             }
             .padding(12)
@@ -635,6 +655,13 @@ struct ContentView: View {
     }
 }
 
+private struct ScrollOffsetPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 private struct SwipeToDeletePeerRow: View {
     let peer: PeerInfo
     let connectedHighlightColor: Color
@@ -645,11 +672,47 @@ private struct SwipeToDeletePeerRow: View {
 
     @State private var dragOffset: CGFloat = 0
     @State private var isHorizontalDragging = false
+    @GestureState private var isGestureActive = false
     private let deleteWidth: CGFloat = 74
+
+    private func settleRow(shouldOpen: Bool) {
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.86, blendDuration: 0.12)) {
+            if shouldOpen {
+                dragOffset = -deleteWidth
+                openedPeerId = peer.deviceId
+            } else {
+                dragOffset = 0
+                if openedPeerId == peer.deviceId {
+                    openedPeerId = nil
+                }
+            }
+        }
+    }
 
     var body: some View {
         let isOnlineOrConnected = peer.connected || peer.onlineInLan
         ZStack(alignment: .trailing) {
+            // 底层红色删除按钮常驻渲染（避免拖拽首帧重建视图造成卡顿）
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Button {
+                    onDismissKeyboard()
+                    settleRow(shouldOpen: false)
+                    onDelete()
+                } label: {
+                    Text("删除")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(width: deleteWidth)
+                        .frame(maxHeight: .infinity)
+                        .background(Color.red)
+                }
+                .buttonStyle(PlainButtonStyle())
+                .allowsHitTesting(dragOffset <= -deleteWidth * 0.5)
+            }
+            .opacity(dragOffset < -0.5 ? 1 : 0)
+
+            // 前景卡片内容层
             HStack(spacing: 10) {
                 Image(systemName: "desktopcomputer")
                     .font(.system(size: 16))
@@ -671,12 +734,7 @@ private struct SwipeToDeletePeerRow: View {
                 Button {
                     onDismissKeyboard()
                     if dragOffset < -1 {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            dragOffset = 0
-                            if openedPeerId == peer.deviceId {
-                                openedPeerId = nil
-                            }
-                        }
+                        settleRow(shouldOpen: false)
                         return
                     }
                     onToggleConnect()
@@ -697,80 +755,60 @@ private struct SwipeToDeletePeerRow: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 if dragOffset < -1 {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        dragOffset = 0
-                        if openedPeerId == peer.deviceId {
-                            openedPeerId = nil
-                        }
-                    }
+                    settleRow(shouldOpen: false)
                 }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 14, coordinateSpace: .local)
-                    .onChanged { value in
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        if !isHorizontalDragging {
-                            if abs(dx) > abs(dy) * 1.2 && abs(dx) > 10 {
-                                isHorizontalDragging = true
-                                if openedPeerId != nil && openedPeerId != peer.deviceId {
-                                    openedPeerId = nil
-                                }
-                            } else {
-                                return
-                            }
-                        }
-                        let base: CGFloat = (openedPeerId == peer.deviceId) ? -deleteWidth : 0
-                        dragOffset = min(0, max(-deleteWidth, base + dx))
-                    }
-                    .onEnded { value in
-                        guard isHorizontalDragging else { return }
-                        isHorizontalDragging = false
-                        let projected = dragOffset + (value.predictedEndTranslation.width - value.translation.width) * 0.25
-                        let shouldOpen = projected < -deleteWidth * 0.42
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            if shouldOpen {
-                                dragOffset = -deleteWidth
-                                openedPeerId = peer.deviceId
-                            } else {
-                                dragOffset = 0
-                                if openedPeerId == peer.deviceId {
-                                    openedPeerId = nil
-                                }
-                            }
-                        }
-                    }
-            )
         }
-        .background(
-            HStack {
-                Spacer()
-                if dragOffset < -1 {
-                    Button {
-                        onDismissKeyboard()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            dragOffset = 0
-                            openedPeerId = nil
-                        }
-                        onDelete()
-                    } label: {
-                        Text("删除")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundColor(.white)
-                            .frame(width: deleteWidth)
-                            .frame(maxHeight: .infinity)
-                            .background(Color.red)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-            }
-            .background(Color(.secondarySystemBackground))
-        )
+        .background(Color(.secondarySystemBackground))
         .cornerRadius(8)
         .clipped()
+        // 手势绑定在固定外层容器上，避免随 dragOffset 移动产生坐标系抖动
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if !isHorizontalDragging {
+                        if abs(dx) > abs(dy) * 1.35 && abs(dx) > 10 {
+                            isHorizontalDragging = true
+                            if openedPeerId != nil && openedPeerId != peer.deviceId {
+                                openedPeerId = nil
+                            }
+                        } else {
+                            return
+                        }
+                    }
+                    let base: CGFloat = (openedPeerId == peer.deviceId) ? -deleteWidth : 0
+                    let raw = base + dx
+                    if raw > 0 {
+                        dragOffset = 0
+                    } else if raw < -deleteWidth {
+                        let excess = -deleteWidth - raw
+                        dragOffset = -deleteWidth - pow(excess, 0.72)
+                    } else {
+                        dragOffset = raw
+                    }
+                }
+                .onEnded { value in
+                    guard isHorizontalDragging else { return }
+                    isHorizontalDragging = false
+                    let projected = dragOffset + (value.predictedEndTranslation.width - value.translation.width) * 0.3
+                    settleRow(shouldOpen: projected < -deleteWidth * 0.42)
+                }
+        )
+        // 当 45° 斜滑被外层 ScrollView 取消导致 onEnded 未触发时，通过 @GestureState 自动复位
+        .onChange(of: isGestureActive) { active in
+            if !active && isHorizontalDragging {
+                isHorizontalDragging = false
+                settleRow(shouldOpen: openedPeerId == peer.deviceId && dragOffset < -deleteWidth * 0.5)
+            }
+        }
         .onChange(of: openedPeerId) { newId in
             if newId != peer.deviceId && dragOffset != 0 {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.88)) {
                     dragOffset = 0
                 }
             }
