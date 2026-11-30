@@ -48,7 +48,7 @@ namespace {
     constexpr UINT WM_SHOW_BALLOON        = WM_APP + 8;
     constexpr UINT WM_PEER_CONNECTED      = WM_APP + 9;
     constexpr UINT WM_UPDATE_CHECK_DONE   = WM_APP + 10;
-    constexpr UINT WM_DROP_FILES_DEFERRED = WM_APP + 11;
+    constexpr UINT_PTR IDT_DROP_DISPATCH  = 9003;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -87,6 +87,8 @@ namespace {
         std::string clipboardText;
         std::vector<PeerInfo> candidates;
     } g_pendingSend;
+
+    std::vector<std::wstring> g_deferredDropFiles;
 
     // ==================== DPI 缩放辅助函数 ====================
     UINT GetWindowDpiSafe(HWND hwnd) {
@@ -517,8 +519,7 @@ namespace {
     constexpr int IDC_BTN_INVERT    = 302;
     HFONT g_hTargetFont = nullptr;
 
-    // 仅用于跨进程拖放（WM_DROPFILES）后抢占前台焦点：此时前台锁仍归属于 Explorer
-    void BringDialogToForegroundOnDrop(HWND hwnd) {
+    void ForceTargetDialogForeground(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
         HWND hFore = GetForegroundWindow();
         DWORD foreTid = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
@@ -528,6 +529,8 @@ namespace {
             attached = (AttachThreadInput(foreTid, curTid, TRUE) != FALSE);
         }
 
+        LockSetForegroundWindow(LSFW_UNLOCK);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         SetActiveWindow(hwnd);
@@ -536,16 +539,17 @@ namespace {
             AttachThreadInput(foreTid, curTid, FALSE);
         }
 
-        // 若因跨权限（UIPI，如管理员运行的 MFiles 与普通权限 Explorer）导致未成功置前，
-        // 发送一次扩展 Alt 键按下/抬起以重置内核 ForegroundLockTimeout
+        // 若前台仍归属于 Explorer（例如跨权限 UIPI 拖放场景），使用模拟任务切换 + Ctrl 键刷新输入时间戳
+        if (GetForegroundWindow() != hwnd) {
+            SwitchToThisWindow(hwnd, TRUE);
+        }
         if (GetForegroundWindow() != hwnd) {
             INPUT inputs[2]{};
             inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].ki.wVk = VK_MENU;
-            inputs[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+            inputs[0].ki.wVk = VK_CONTROL;
             inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].ki.wVk = VK_MENU;
-            inputs[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+            inputs[1].ki.wVk = VK_CONTROL;
+            inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
             SendInput(2, inputs, sizeof(INPUT));
 
             BringWindowToTop(hwnd);
@@ -597,6 +601,12 @@ namespace {
             SetFocus(hList);
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
+                if (hList) SetFocus(hList);
+            }
+            return 0;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_BTN_INVERT) {
@@ -663,7 +673,7 @@ namespace {
             style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
             ownerWnd, nullptr, g_hInst, nullptr);
 
-        BringDialogToForegroundOnDrop(g_hTargetWnd);
+        ForceTargetDialogForeground(g_hTargetWnd);
     }
 
     void DispatchFilesWithTargetCheck(const std::vector<std::wstring>& files) {
@@ -1433,8 +1443,8 @@ namespace {
             }
             DragFinish(hDrop);
             if (!filesToSend.empty() && g_hMainWnd && IsWindow(g_hMainWnd)) {
-                auto* pFiles = new std::vector<std::wstring>(std::move(filesToSend));
-                PostMessageW(g_hMainWnd, WM_DROP_FILES_DEFERRED, 0, reinterpret_cast<LPARAM>(pFiles));
+                g_deferredDropFiles = std::move(filesToSend);
+                SetTimer(g_hMainWnd, IDT_DROP_DISPATCH, 80, nullptr);
             }
             return 0;
         }
@@ -1778,6 +1788,13 @@ namespace {
             if (wParam == 9001) {
                 KillTimer(hwnd, 9001);
                 UpdateTrayAppearance();
+            } else if (wParam == IDT_DROP_DISPATCH) {
+                KillTimer(hwnd, IDT_DROP_DISPATCH);
+                if (!g_deferredDropFiles.empty()) {
+                    auto files = std::move(g_deferredDropFiles);
+                    g_deferredDropFiles.clear();
+                    DispatchFilesWithTargetCheck(files);
+                }
             }
             return 0;
 
@@ -1976,15 +1993,6 @@ namespace {
         case WM_PEER_CONNECTED: {
             if (g_hConnectWnd && IsWindow(g_hConnectWnd) && g_qrZoomed) {
                 ToggleQrZoom(g_hConnectWnd, false);
-            }
-            return 0;
-        }
-
-        case WM_DROP_FILES_DEFERRED: {
-            auto* pFiles = reinterpret_cast<std::vector<std::wstring>*>(lParam);
-            if (pFiles) {
-                DispatchFilesWithTargetCheck(*pFiles);
-                delete pFiles;
             }
             return 0;
         }
