@@ -48,6 +48,8 @@ namespace {
     constexpr UINT WM_SHOW_BALLOON      = WM_APP + 8;
     constexpr UINT WM_PEER_CONNECTED    = WM_APP + 9;
     constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 10;
+    constexpr UINT WM_FORCE_FOREGROUND  = WM_APP + 11;
+    constexpr UINT_PTR IDT_FORCE_FORE   = 9002;
 
     enum MenuCmdId {
         IDM_CONNECT         = 1001,
@@ -67,6 +69,7 @@ namespace {
     HWND g_hAboutWnd    = nullptr;
     HWND g_hTargetWnd   = nullptr;
     HWND g_hProgressWnd = nullptr;
+    HWND g_hPendingForeWnd = nullptr; // 待置前窗口的句柄
     HICON g_hColorIcon  = nullptr;
     HICON g_hGrayIcon   = nullptr;
     HBITMAP g_hCachedQrBmp = nullptr;
@@ -516,26 +519,58 @@ namespace {
     constexpr int IDC_BTN_INVERT    = 302;
     HFONT g_hTargetFont = nullptr;
 
-    void ForceForegroundWindow(HWND hwnd) {
+    void ActivateWindowNow(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
         if (IsIconic(hwnd)) {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        HWND hFore = GetForegroundWindow();
-        DWORD foreTid = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
-        DWORD curTid  = GetCurrentThreadId();
-        bool attached = false;
-        if (foreTid != 0 && foreTid != curTid) {
-            attached = (AttachThreadInput(foreTid, curTid, TRUE) != FALSE);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+
+        if (GetForegroundWindow() != hwnd) {
+            HWND hFore = GetForegroundWindow();
+            DWORD foreTid = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
+            DWORD curTid  = GetCurrentThreadId();
+            bool attached = false;
+            if (foreTid != 0 && foreTid != curTid) {
+                attached = (AttachThreadInput(foreTid, curTid, TRUE) != FALSE);
+            }
+
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+
+            if (attached) {
+                AttachThreadInput(foreTid, curTid, FALSE);
+            }
+
+            // 若因跨权限（UIPI，如管理员运行 MFiles 与普通权限 Explorer 交互）导致上述调用未生效，
+            // 注入一次无副作用的 VK_NONAME 按键抬起以解除系统 ForegroundLockTimeout 限制
+            if (GetForegroundWindow() != hwnd) {
+                INPUT inp{};
+                inp.type = INPUT_KEYBOARD;
+                inp.ki.wVk = VK_NONAME; // 0xFC，不触发任何菜单或快捷键
+                inp.ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(1, &inp, sizeof(INPUT));
+
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                SetActiveWindow(hwnd);
+            }
         }
 
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        SetActiveWindow(hwnd);
+        if (hwnd == g_hTargetWnd) {
+            HWND hList = GetDlgItem(hwnd, IDC_TARGET_LIST);
+            if (hList) SetFocus(hList);
+        }
+    }
 
-        if (attached) {
-            AttachThreadInput(foreTid, curTid, FALSE);
+    void ForceForegroundWindow(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        ActivateWindowNow(hwnd);
+        g_hPendingForeWnd = hwnd;
+        if (g_hMainWnd && IsWindow(g_hMainWnd)) {
+            PostMessageW(g_hMainWnd, WM_FORCE_FOREGROUND, 0, reinterpret_cast<LPARAM>(hwnd));
+            SetTimer(g_hMainWnd, IDT_FORCE_FORE, 60, nullptr);
         }
     }
 
@@ -1769,8 +1804,22 @@ namespace {
             if (wParam == 9001) {
                 KillTimer(hwnd, 9001);
                 UpdateTrayAppearance();
+            } else if (wParam == IDT_FORCE_FORE) {
+                KillTimer(hwnd, IDT_FORCE_FORE);
+                if (g_hPendingForeWnd && IsWindow(g_hPendingForeWnd)) {
+                    ActivateWindowNow(g_hPendingForeWnd);
+                }
+                g_hPendingForeWnd = nullptr;
             }
             return 0;
+
+        case WM_FORCE_FOREGROUND: {
+            HWND target = reinterpret_cast<HWND>(lParam);
+            if (target && IsWindow(target)) {
+                ActivateWindowNow(target);
+            }
+            return 0;
+        }
 
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP) {
