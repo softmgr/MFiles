@@ -1070,8 +1070,8 @@ final class TransferManager: ObservableObject {
             lifecycleLock.unlock()
             return
         }
-        if bgTaskId == .invalid {
-            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "MFilesSuspend") { [weak self] in
+        if bgTask == .invalid {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "MFilesSuspend") { [weak self] in
                 self?.performBackgroundSuspend()
             }
         }
