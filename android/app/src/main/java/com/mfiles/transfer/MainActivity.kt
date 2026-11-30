@@ -220,19 +220,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun makeRoundedBg(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, radiusDp: Int = 8): android.graphics.drawable.Drawable {
+        val radiusPx = dp(radiusDp).toFloat()
         val gd = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(radiusDp).toFloat()
+            cornerRadius = radiusPx
             setColor(fillColor)
             if (strokeColor != Color.TRANSPARENT) {
                 setStroke(dp(1), strokeColor)
             }
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val mask = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = radiusPx
+                setColor(Color.WHITE)
+            }
             android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x26888888),
                 gd,
-                null
+                mask
             )
         } else {
             gd
@@ -913,6 +919,9 @@ class MainActivity : ComponentActivity() {
                     textSize = 13f
                     setTextColor(accentColor)
                     background = makeRoundedBg(toggleBg, radiusDp = 6)
+                    stateListAnimator = null
+                    elevation = 0f
+                    clipToOutline = true
                     minWidth = 0
                     minimumWidth = 0
                     minHeight = 0
@@ -931,6 +940,9 @@ class MainActivity : ComponentActivity() {
                     textSize = 13f
                     setTextColor(destructiveText)
                     background = makeRoundedBg(destructiveBg, radiusDp = 6)
+                    stateListAnimator = null
+                    elevation = 0f
+                    clipToOutline = true
                     minWidth = 0
                     minimumWidth = 0
                     minHeight = 0
