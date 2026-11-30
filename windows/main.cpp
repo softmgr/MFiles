@@ -1826,6 +1826,7 @@ namespace {
                 ShowTrayContextMenu(hwnd);
             } else if (lParam == WM_LBUTTONDBLCLK) {
                 SendMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0);
+                PostMessageW(hwnd, WM_COMMAND, IDM_CONNECT, 0);
             }
             return 0;
 
@@ -1869,9 +1870,7 @@ namespace {
                     RefreshConnectWindowLists(g_hConnectWnd);
                     RefreshConnectLogs(g_hConnectWnd);
                 }
-                ForceForegroundWindow(g_hConnectWnd);
-                PostMessageW(g_hMainWnd, WM_FORCE_FOREGROUND, 0, reinterpret_cast<LPARAM>(g_hConnectWnd));
-                SetTimer(g_hMainWnd, IDT_FORCE_FORE, 60, nullptr);
+                SetForegroundWindow(g_hConnectWnd); // ForceForegroundWindow(g_hConnectWnd);
             } else if (id == IDM_SEND_FILES) {
                 OpenMultiFileDialogAndSend(hwnd);
             } else if (id == IDM_SEND_CLIP) {
