@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -44,6 +45,11 @@ data class ProgressState(
 )
 
 class TransferService : Service() {
+
+    companion object {
+        private const val ACTION_HEARTBEAT_ALARM = "com.mfiles.transfer.ACTION_HEARTBEAT_ALARM"
+        private const val HEARTBEAT_ALARM_REQ_CODE = 2026
+    }
 
     inner class LocalBinder : Binder() {
         fun getService(): TransferService = this@TransferService
@@ -123,6 +129,7 @@ class TransferService : Service() {
         if (shouldSuspend) {
             if (!isSuspendedForPower) {
                 isSuspendedForPower = true
+                cancelHeartbeatAlarm()
                 try {
                     if (multicastLock?.isHeld == true) multicastLock?.release()
                 } catch (_: Exception) {}
@@ -156,6 +163,91 @@ class TransferService : Service() {
     @Volatile private var isScreenOff = false
     @Volatile private var lastBroadcastSentMs = 0L
 
+    private val heartbeatAlarmReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_HEARTBEAT_ALARM) return
+            if (!running.get() || isSuspendedForPower || sessions.isEmpty()) return
+
+            // 申请 1.5 秒短时脉冲唤醒锁，确保在 CPU 深度休眠唤醒后完整发完心跳包再恢复休眠
+            val pulseLock = try {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MFiles:HeartbeatPulse")?.apply {
+                    setReferenceCounted(false)
+                    acquire(1500L)
+                }
+            } catch (_: Exception) { null }
+
+            ioPool.execute {
+                try {
+                    performHeartbeatCheckAndSend()
+                } finally {
+                    if (running.get() && sessions.isNotEmpty() && !isSuspendedForPower) {
+                        scheduleNextHeartbeatAlarm()
+                    }
+                    try {
+                        if (pulseLock?.isHeld == true) pulseLock.release()
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    private fun buildHeartbeatAlarmPendingIntent(): PendingIntent {
+        val intent = Intent(ACTION_HEARTBEAT_ALARM).setPackage(packageName)
+        return PendingIntent.getBroadcast(
+            this,
+            HEARTBEAT_ALARM_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun scheduleNextHeartbeatAlarm() {
+        if (!running.get() || isSuspendedForPower || sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+            return
+        }
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val triggerAt = SystemClock.elapsedRealtime() + Constants.HEARTBEAT_MS
+            val pi = buildHeartbeatAlarmPendingIntent()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                }
+            } else {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelHeartbeatAlarm() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.cancel(buildHeartbeatAlarmPendingIntent())
+        } catch (_: Exception) {}
+    }
+
+    private fun performHeartbeatCheckAndSend() {
+        val now = System.currentTimeMillis()
+        for (sess in sessions.values.toList()) {
+            if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
+                sessions.remove(sess.info.deviceId, sess)
+                closeSession(sess)
+                log("设备 ${sess.info.name} 心跳超时，已断开")
+                onPeersUpdated?.invoke()
+                onDiscoveryUpdated?.invoke()
+            } else if (now - sess.lastSendMs >= Constants.HEARTBEAT_MS - 1000L) {
+                sendEncryptedFrame(sess, byteArrayOf(0x08))
+            }
+        }
+        if (sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+        }
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -165,6 +257,8 @@ class TransferService : Service() {
                         try {
                             if (multicastLock?.isHeld == true) multicastLock?.release()
                         } catch (_: Exception) {}
+                    } else {
+                        scheduleNextHeartbeatAlarm()
                     }
                     evaluatePowerSleepState()
                 }
@@ -215,6 +309,12 @@ class TransferService : Service() {
         identity = DeviceIdentity.get(this)
         acquireMulticastLock()
         startForegroundNotification()
+        ContextCompat.registerReceiver(
+            this,
+            heartbeatAlarmReceiver,
+            IntentFilter(ACTION_HEARTBEAT_ALARM),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         startEngine()
         ioPool.execute { cleanupResidualTempFiles() }
         registerReceiver(screenReceiver, IntentFilter().apply {
@@ -241,10 +341,16 @@ class TransferService : Service() {
         } catch (_: Exception) {}
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
         running.set(false)
+        cancelHeartbeatAlarm()
+        try { unregisterReceiver(heartbeatAlarmReceiver) } catch (_: Exception) {}
         try {
             networkCallback?.let {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
@@ -599,7 +705,7 @@ class TransferService : Service() {
             } catch (_: Exception) {}
         }
 
-        // UDP 广播与低功耗 NAT 心跳循环
+        // UDP 广播与前台心跳辅助循环（息屏深睡期由 AlarmManager 精准唤醒驱动）
         ioPool.execute {
             while (running.get()) {
                 if (isSuspendedForPower) {
@@ -651,17 +757,8 @@ class TransferService : Service() {
                     onPeersUpdated?.invoke()
                 }
 
-                for (sess in sessions.values.toList()) {
-                    if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
-                        sessions.remove(sess.info.deviceId, sess)
-                        closeSession(sess)
-                        log("设备 ${sess.info.name} 心跳超时，已断开")
-                        onPeersUpdated?.invoke()
-                        onDiscoveryUpdated?.invoke()
-                    } else if (now - sess.lastSendMs >= Constants.HEARTBEAT_MS) {
-                        sendEncryptedFrame(sess, byteArrayOf(0x08))
-                    }
-                }
+                performHeartbeatCheckAndSend()
+
                 val sleepMs = when {
                     sessions.isNotEmpty() -> 2_000L
                     isScreenOff -> 15_000L
@@ -731,6 +828,9 @@ class TransferService : Service() {
             prefs.edit().remove("last_active_id").apply()
         }
         val target = sessions.remove(deviceId)
+        if (sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+        }
         if (target != null) {
             target.localGracefulDisconnect = true
             val prevUdpPort = discovered[deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
@@ -753,11 +853,11 @@ class TransferService : Service() {
         if (isSuspendedForPower) return
         val now = System.currentTimeMillis()
         for (sess in sessions.values.toList()) {
-            if (now - sess.lastRecvMs > Constants.HEARTBEAT_MS + 2000L) {
+            if (now - sess.lastRecvMs > Constants.RECV_TIMEOUT_MS) {
                 sessions.remove(sess.info.deviceId)
                 discovered.remove(sess.info.deviceId)
                 closeSession(sess)
-                log("设备 ${sess.info.name} 休眠断线")
+                log("设备 ${sess.info.name} 心跳超时，已断开")
                 onPeersUpdated?.invoke()
                 onDiscoveryUpdated?.invoke()
             }
@@ -818,6 +918,7 @@ class TransferService : Service() {
 
     private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String, isFreshPair: Boolean = false) {
         s.tcpNoDelay = true
+        s.keepAlive = true
         s.soTimeout = Constants.RECV_TIMEOUT_MS.toInt()
         val inStream = DataInputStream(BufferedInputStream(s.getInputStream()))
         val tempSess = PeerSession(s, PeerInfo("", "", remoteIp, 0, ""))
@@ -966,6 +1067,7 @@ class TransferService : Service() {
             it.superseded = true
             closeSession(it)
         }
+        scheduleNextHeartbeatAlarm()
         val prevUdpPort = discovered[tempSess.info.deviceId]?.udpPort ?: Constants.DISCOVERY_UDP_PORT
         discovered[tempSess.info.deviceId] = DiscoveredDevice(
             tempSess.info.deviceId, tempSess.info.name, remoteIp, tempSess.info.port, System.currentTimeMillis(), prevUdpPort
@@ -1118,6 +1220,9 @@ class TransferService : Service() {
         }
 
         sessions.remove(tempSess.info.deviceId, tempSess)
+        if (sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+        }
         if (!tempSess.superseded) {
             val isGraceful = (peerGracefulDisconnect || tempSess.localGracefulDisconnect) && !peerUnpaired
             if (isGraceful) {
@@ -1677,6 +1782,9 @@ class TransferService : Service() {
         val savedCopy = getSavedPeers().find { it.deviceId == deviceId }
         removePeerLocally(deviceId)
         val activeSess = sessions.remove(deviceId)
+        if (sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+        }
 
         if (activeSess != null) {
             ioPool.execute {

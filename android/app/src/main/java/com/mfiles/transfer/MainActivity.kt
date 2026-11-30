@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvLogs: TextView
     private lateinit var mainScroll: ScrollView
 
+    private var refreshBgSwitchState: (() -> Unit)? = null
     private val logLines = ArrayDeque<String>()
     private var cachedQrBitmap: Bitmap? = null
     private var cachedQrKey: String = ""
@@ -109,15 +110,7 @@ class MainActivity : ComponentActivity() {
             service = (binder as TransferService.LocalBinder).getService()
             bound = true
             bindCallbacks()
-
-            // 同步服务冷启动阶段已生成的历史日志（包括“服务已监听端口...”）
-            val history = service?.getServiceLogs().orEmpty()
-            if (history.isNotEmpty() && logLines.isEmpty()) {
-                for (line in history.asReversed()) {
-                    appendLog(line)
-                }
-            }
-
+            syncLogsFromService()
             refreshAll()
             service?.reconnectLastPeerIfNeeded()
         }
@@ -171,6 +164,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshBgSwitchState?.invoke()
+        syncLogsFromService()
         refreshLocalIpAndQrIfNeeded()
         service?.reconnectLastPeerIfNeeded()
         applySystemBarTheme(isNightMode())
@@ -506,7 +501,7 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // 顶部信息卡片：左侧二维码 + 中间本机 IP/配对码 + 右侧扫码图标与 iOS 风格“常亮”滑块开关
+        // 顶部信息卡片：左侧二维码 + 中间设备名/本机 IP/配对码 + 右侧扫码图标与「关于」按钮
         val topCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -702,7 +697,7 @@ class MainActivity : ComponentActivity() {
         // 操作按钮栏（左右各占一半，0dp 水平外边距，边缘与上下卡片齐平）
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(5), 0, dp(10))
+            setPadding(0, dp(5), 0, dp(8))
         }
         val btnSendFiles = Button(this).apply {
             text = "传送文件"
@@ -741,6 +736,7 @@ class MainActivity : ComponentActivity() {
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
         root.addView(actionRow)
 
+        // 双列快捷开关栏：后台保活 + 屏幕常亮（与 iOS 端结构一致）
         fun makeIosStyleSwitch(initialOn: Boolean): Triple<FrameLayout, android.graphics.drawable.GradientDrawable, View> {
             val track = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.RECTANGLE
@@ -779,6 +775,17 @@ class MainActivity : ComponentActivity() {
         } else true
 
         val (bgSwitchBox, bgTrack, bgThumb) = makeIosStyleSwitch(isIgnoringBatteryOpt)
+        refreshBgSwitchState = {
+            val ignored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                pm?.isIgnoringBatteryOptimizations(packageName) == true
+            } else true
+            bgTrack.setColor(
+                if (ignored) 0xFF34C759.toInt()
+                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            )
+            bgThumb.translationX = if (ignored) dp(18).toFloat() else 0f
+        }
+
         val bgCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -814,15 +821,7 @@ class MainActivity : ComponentActivity() {
                             startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         } catch (_: Exception) {}
                     }
-                    // 延迟刷新一次状态显示
-                    postDelayed({
-                        isIgnoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(packageName) == true
-                        bgTrack.setColor(
-                            if (isIgnoringBatteryOpt) 0xFF34C759.toInt()
-                            else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-                        )
-                        bgThumb.translationX = if (isIgnoringBatteryOpt) dp(18).toFloat() else 0f
-                    }, 800L)
+                    postDelayed({ refreshBgSwitchState?.invoke() }, 800L)
                 }
             }
         }
@@ -1012,6 +1011,16 @@ class MainActivity : ComponentActivity() {
             }
         }
         svc.onLog = { msg -> runOnUiThread { appendLog(msg) } }
+    }
+
+    private fun syncLogsFromService() {
+        val history = service?.getServiceLogs().orEmpty()
+        if (history.isEmpty()) return
+        logLines.clear()
+        for (line in history) {
+            logLines.addLast(line)
+        }
+        tvLogs.text = logLines.joinToString("\n")
     }
 
     private fun appendLog(msg: String) {
