@@ -290,7 +290,6 @@ class MainActivity : ComponentActivity() {
         val destructiveBg = 0x24FF3B30.toInt()
         val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
 
-        val screenRoot = FrameLayout(this)
         val screenRoot = FrameLayout(this).apply {
             setBackgroundColor(if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
         }
