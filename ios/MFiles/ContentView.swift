@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
     @State private var peerToDelete: PeerInfo?
+    @State private var swipedPeerId: String?
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
@@ -52,6 +53,11 @@ struct ContentView: View {
     private func dismissKeyboard() {
         focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if swipedPeerId != nil {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                swipedPeerId = nil
+            }
+        }
     }
 
     private func syncInputsWithConnectionState() {
@@ -400,51 +406,25 @@ struct ContentView: View {
                                         .cornerRadius(8)
                                 } else {
                                     ForEach(mgr.savedPeers) { p in
-                                        let isOnlineOrConnected = p.connected || p.onlineInLan
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "desktopcomputer")
-                                                .font(.system(size: 16))
-                                                .foregroundColor(isOnlineOrConnected ? .green : .secondary)
-                                                .frame(width: 20)
-
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(p.name)
-                                                    .font(p.connected ? .footnote.weight(.semibold) : .footnote)
-                                                    .foregroundColor(p.connected ? connectedPeerHighlightColor : .primary)
-                                                    .lineLimit(1)
-                                                Text("(\(p.ip))")
-                                                    .font(.caption)
-                                                    .foregroundColor(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer()
-                                            Button(p.connected ? "断开" : "连接") {
+                                        SwipeToDeletePeerRow(
+                                            peer: p,
+                                            connectedHighlightColor: connectedPeerHighlightColor,
+                                            openedPeerId: $swipedPeerId,
+                                            onDismissKeyboard: {
                                                 dismissKeyboard()
+                                            },
+                                            onToggleConnect: {
                                                 if p.connected {
                                                     mgr.disconnectPeer(p.deviceId)
                                                 } else {
                                                     let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
                                                     mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
                                                 }
-                                            }
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(Color(.tertiarySystemFill))
-                                            .foregroundColor(.accentColor)
-                                            .cornerRadius(6)
-
-                                            Button("删除") {
-                                                dismissKeyboard()
+                                            },
+                                            onDelete: {
                                                 peerToDelete = p
                                             }
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 5)
-                                            .foregroundColor(.red)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .background(Color(.secondarySystemBackground))
-                                        .cornerRadius(8)
+                                        )
                                     }
                                 }
                             }
@@ -652,6 +632,149 @@ struct ContentView: View {
         pendingClip = clip
         selectedTargetIds = Set(active.map { $0.deviceId })
         showTargetSheet = true
+    }
+}
+
+private struct SwipeToDeletePeerRow: View {
+    let peer: PeerInfo
+    let connectedHighlightColor: Color
+    @Binding var openedPeerId: String?
+    let onDismissKeyboard: () -> Void
+    let onToggleConnect: () -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGFloat = 0
+    @State private var isHorizontalDragging = false
+    private let deleteWidth: CGFloat = 74
+
+    var body: some View {
+        let isOnlineOrConnected = peer.connected || peer.onlineInLan
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 10) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 16))
+                    .foregroundColor(isOnlineOrConnected ? .green : .secondary)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(peer.name)
+                        .font(peer.connected ? .footnote.weight(.semibold) : .footnote)
+                        .foregroundColor(peer.connected ? connectedHighlightColor : .primary)
+                        .lineLimit(1)
+                    Text("(\(peer.ip))")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+
+                Button {
+                    onDismissKeyboard()
+                    if dragOffset < -1 {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            dragOffset = 0
+                            if openedPeerId == peer.deviceId {
+                                openedPeerId = nil
+                            }
+                        }
+                        return
+                    }
+                    onToggleConnect()
+                } label: {
+                    Text(peer.connected ? "断开" : "连接")
+                        .font(.footnote.weight(.medium))
+                        .frame(width: 78, height: 32)
+                        .background(Color(.tertiarySystemFill))
+                        .foregroundColor(.accentColor)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(PlainButtonStyle())
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground))
+            .offset(x: dragOffset)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if dragOffset < -1 {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        dragOffset = 0
+                        if openedPeerId == peer.deviceId {
+                            openedPeerId = nil
+                        }
+                    }
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if !isHorizontalDragging {
+                            if abs(dx) > abs(dy) * 1.2 && abs(dx) > 10 {
+                                isHorizontalDragging = true
+                                if openedPeerId != nil && openedPeerId != peer.deviceId {
+                                    openedPeerId = nil
+                                }
+                            } else {
+                                return
+                            }
+                        }
+                        let base: CGFloat = (openedPeerId == peer.deviceId) ? -deleteWidth : 0
+                        dragOffset = min(0, max(-deleteWidth, base + dx))
+                    }
+                    .onEnded { value in
+                        guard isHorizontalDragging else { return }
+                        isHorizontalDragging = false
+                        let projected = dragOffset + (value.predictedEndTranslation.width - value.translation.width) * 0.25
+                        let shouldOpen = projected < -deleteWidth * 0.42
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            if shouldOpen {
+                                dragOffset = -deleteWidth
+                                openedPeerId = peer.deviceId
+                            } else {
+                                dragOffset = 0
+                                if openedPeerId == peer.deviceId {
+                                    openedPeerId = nil
+                                }
+                            }
+                        }
+                    }
+            )
+        }
+        .background(
+            HStack {
+                Spacer()
+                if dragOffset < -1 {
+                    Button {
+                        onDismissKeyboard()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            dragOffset = 0
+                            openedPeerId = nil
+                        }
+                        onDelete()
+                    } label: {
+                        Text("删除")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.white)
+                            .frame(width: deleteWidth)
+                            .frame(maxHeight: .infinity)
+                            .background(Color.red)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+            }
+            .background(Color(.secondarySystemBackground))
+        )
+        .cornerRadius(8)
+        .clipped()
+        .onChange(of: openedPeerId) { newId in
+            if newId != peer.deviceId && dragOffset != 0 {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    dragOffset = 0
+                }
+            }
+        }
     }
 }
 

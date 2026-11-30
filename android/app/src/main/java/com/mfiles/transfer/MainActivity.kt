@@ -58,6 +58,8 @@ class MainActivity : ComponentActivity() {
 
     private var activeScannerDialog: Dialog? = null
     private var activeZoomQrDialog: Dialog? = null
+    private var swipedOpenPeerId: String? = null
+    private var openSwipeLayout: SwipeRevealLayout? = null
     private var torchEnabled = false
     private var activeCameraDevice: CameraDevice? = null
     private var activeCaptureSession: CameraCaptureSession? = null
@@ -181,6 +183,13 @@ class MainActivity : ComponentActivity() {
                     imm.hideSoftInputFromWindow(v.windowToken, 0)
                 }
             }
+            openSwipeLayout?.let { opened ->
+                val swipeRect = Rect()
+                opened.getGlobalVisibleRect(swipeRect)
+                if (!swipeRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                    opened.closeSwipe()
+                }
+            }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -283,6 +292,111 @@ class MainActivity : ComponentActivity() {
 
             @Deprecated("Deprecated in Java")
             override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private inner class SwipeRevealLayout(
+        context: Context,
+        private val peerId: String,
+        private val foregroundView: View,
+        private val deleteWidthPx: Float
+    ) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var startTransX = 0f
+        private var isHorizontalDrag = false
+
+        fun closeSwipe(animated: Boolean = true) {
+            if (swipedOpenPeerId == peerId) swipedOpenPeerId = null
+            if (openSwipeLayout === this) openSwipeLayout = null
+            if (animated) {
+                foregroundView.animate().translationX(0f).setDuration(180L).start()
+            } else {
+                foregroundView.translationX = 0f
+            }
+        }
+
+        fun openSwipe(animated: Boolean = true) {
+            if (openSwipeLayout != null && openSwipeLayout !== this) {
+                openSwipeLayout?.closeSwipe()
+            }
+            swipedOpenPeerId = peerId
+            openSwipeLayout = this
+            if (animated) {
+                foregroundView.animate().translationX(-deleteWidthPx).setDuration(180L).start()
+            } else {
+                foregroundView.translationX = -deleteWidthPx
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    startTransX = foregroundView.translationX
+                    isHorizontalDrag = false
+                    if (openSwipeLayout != null && openSwipeLayout !== this) {
+                        openSwipeLayout?.closeSwipe()
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
+                        isHorizontalDrag = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    isHorizontalDrag = false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    startTransX = foregroundView.translationX
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
+                        isHorizontalDrag = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (isHorizontalDrag) {
+                        foregroundView.translationX = (startTransX + dx).coerceIn(-deleteWidthPx, 0f)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    if (isHorizontalDrag) {
+                        isHorizontalDrag = false
+                        if (foregroundView.translationX < -deleteWidthPx * 0.4f) {
+                            openSwipe(true)
+                        } else {
+                            closeSwipe(true)
+                        }
+                        return true
+                    }
+                    if (ev.actionMasked == MotionEvent.ACTION_UP && foregroundView.translationX < -10f) {
+                        closeSwipe(true)
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(ev)
         }
     }
 
@@ -827,8 +941,7 @@ class MainActivity : ComponentActivity() {
         val onlineGreenColor = if (night) 0xFF30D158.toInt() else 0xFF34C759.toInt()
         val offlineGrayColor = 0xFF8E8E93.toInt()
         val toggleBg = if (night) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
-        val destructiveBg = 0x24FF3B30.toInt()
-        val destructiveText = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
+        val destructiveSolid = if (night) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt()
 
         val savedPeers = svc.getSavedPeers()
         val activePeer = savedPeers.firstOrNull { it.connected }
@@ -851,6 +964,11 @@ class MainActivity : ComponentActivity() {
 
         refreshDiscovered()
 
+        openSwipeLayout = null
+        if (swipedOpenPeerId != null && savedPeers.none { it.deviceId == swipedOpenPeerId }) {
+            swipedOpenPeerId = null
+        }
+
         peersContainer.removeAllViews()
         if (savedPeers.isEmpty()) {
             peersContainer.addView(TextView(this).apply {
@@ -865,18 +983,21 @@ class MainActivity : ComponentActivity() {
                 )
             })
         } else {
+            val deleteWidthPx = dp(76).toFloat()
             for (p in savedPeers) {
                 val isOnlineOrConnected = p.connected || p.onlineInLan
-                val row = LinearLayout(this).apply {
+
+                val foregroundRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = makeRoundedBg(cardBgColor)
+                    setBackgroundColor(cardBgColor)
                     setPadding(dp(10), dp(8), dp(10), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = dp(6)
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    if (swipedOpenPeerId == p.deviceId) {
+                        translationX = -deleteWidthPx
                     }
                 }
 
@@ -914,9 +1035,10 @@ class MainActivity : ComponentActivity() {
 
                 // 按钮高度与左侧两行文本总高度匹配，字号放大，易点按且不挤压左侧文本
                 val btnHeight = dp(36)
+                lateinit var swipeWrapper: SwipeRevealLayout
                 val btnToggle = Button(this).apply {
                     text = if (p.connected) "断开" else "连接"
-                    textSize = 13f
+                    textSize = 13.5f
                     setTextColor(accentColor)
                     background = makeRoundedBg(toggleBg, radiusDp = 6)
                     stateListAnimator = null
@@ -926,43 +1048,76 @@ class MainActivity : ComponentActivity() {
                     minimumWidth = 0
                     minHeight = 0
                     minimumHeight = 0
+                    gravity = Gravity.CENTER
                     setPadding(dp(12), 0, dp(12), 0)
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight).apply {
-                        rightMargin = dp(6)
-                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(84), btnHeight)
                     setOnClickListener {
+                        if (foregroundRow.translationX < -10f) {
+                            swipeWrapper.closeSwipe(true)
+                            return@setOnClickListener
+                        }
                         if (p.connected) svc.disconnectPeer(p.deviceId)
                         else svc.connectToPeer(p.ip, if (p.port > 0) p.port else Constants.DEFAULT_PORT, p.pairCode)
                     }
                 }
+
+                foregroundRow.addView(ivDeviceIcon)
+                foregroundRow.addView(textCol)
+                foregroundRow.addView(btnToggle)
+
                 val btnDel = Button(this).apply {
                     text = "删除"
-                    textSize = 13f
-                    setTextColor(destructiveText)
-                    background = makeRoundedBg(destructiveBg, radiusDp = 6)
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    background = makeRoundedBg(destructiveSolid, radiusDp = 0)
                     stateListAnimator = null
                     elevation = 0f
-                    clipToOutline = true
                     minWidth = 0
                     minimumWidth = 0
                     minHeight = 0
                     minimumHeight = 0
-                    setPadding(dp(12), 0, dp(12), 0)
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnHeight)
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, 0)
+                    layoutParams = FrameLayout.LayoutParams(
+                        dp(76),
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        Gravity.END or Gravity.CENTER_VERTICAL
+                    )
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("确认删除配对")
                             .setMessage("确定要删除已配对设备“${p.name}”吗？删除后下次连接需要重新输入6位配对码。")
-                            .setPositiveButton("删除") { _, _ -> svc.forgetPeer(p.deviceId) }
+                            .setPositiveButton("删除") { _, _ ->
+                                swipedOpenPeerId = null
+                                openSwipeLayout = null
+                                svc.forgetPeer(p.deviceId)
+                            }
                             .setNegativeButton("取消", null)
                             .show()
                     }
                 }
-                row.addView(ivDeviceIcon)
-                row.addView(textCol)
-                row.addView(btnToggle)
-                row.addView(btnDel)
-                peersContainer.addView(row)
+
+                swipeWrapper = SwipeRevealLayout(this, p.deviceId, foregroundRow, deleteWidthPx).apply {
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = dp(8).toFloat()
+                        setColor(cardBgColor)
+                    }
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(6)
+                    }
+                    addView(btnDel)
+                    addView(foregroundRow)
+                }
+                if (swipedOpenPeerId == p.deviceId) {
+                    openSwipeLayout = swipeWrapper
+                }
+                peersContainer.addView(swipeWrapper)
             }
         }
     }
