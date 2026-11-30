@@ -51,12 +51,16 @@ final class TransferManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(keepAliveInBackground, forKey: keepAliveBgKey)
             if !keepAliveInBackground {
+                log("已关闭后台保活")
                 BackgroundAudioKeepAlive.shared.stop()
                 if UIApplication.shared.applicationState == .background {
                     performBackgroundSuspend()
                 }
-            } else if UIApplication.shared.applicationState == .background {
-                _ = BackgroundAudioKeepAlive.shared.start()
+            } else {
+                log("已开启后台保活")
+                if UIApplication.shared.applicationState == .background {
+                    _ = BackgroundAudioKeepAlive.shared.start()
+                }
             }
         }
     }
@@ -501,8 +505,10 @@ final class TransferManager: ObservableObject {
             }
 
             // 2. 更新 “已配对 / 在线设备” 的三态（已连接 / 在线 / 离线）
+            var didChange = false
             for i in self.savedPeers.indices {
                 let id = self.savedPeers[i].deviceId
+                let oldPeer = self.savedPeers[i]
                 if let sess = activeSessions[id] {
                     self.savedPeers[i].connected = true
                     self.savedPeers[i].onlineInLan = true
@@ -517,6 +523,12 @@ final class TransferManager: ObservableObject {
                     self.savedPeers[i].connected = false
                     self.savedPeers[i].onlineInLan = false
                 }
+                if self.savedPeers[i] != oldPeer {
+                    didChange = true
+                }
+            }
+            if didChange {
+                self.syncShareBridgeStateToAppGroup(peersOverride: self.savedPeers)
             }
         }
     }
@@ -1060,7 +1072,6 @@ final class TransferManager: ObservableObject {
         lifecycleLock.unlock()
 
         if keepAliveInBackground && BackgroundAudioKeepAlive.shared.start() {
-            log("后台保活已启动：锁屏与后台期间维持心跳连接")
             return
         }
 
@@ -2152,7 +2163,15 @@ final class TransferManager: ObservableObject {
     private func syncShareBridgeStateToAppGroup(peersOverride: [PeerInfo]? = nil) {
         guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return }
         let list = (peersOverride ?? savedPeers).map {
-            PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false, onlineInLan: false)
+            PeerInfo(
+                deviceId: $0.deviceId,
+                name: $0.name,
+                ip: $0.ip,
+                port: $0.port,
+                pairCode: $0.pairCode,
+                connected: $0.connected,
+                onlineInLan: $0.onlineInLan
+            )
         }
         let state = ShareBridgeState(
             deviceId: identity.deviceId,

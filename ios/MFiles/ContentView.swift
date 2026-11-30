@@ -19,7 +19,9 @@ private enum TopVCNavigator {
 }
 
 struct ContentView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var mgr = TransferManager.shared
+    @ObservedObject private var storage = StorageManager.shared
     @ObservedObject private var storage = StorageManager.shared
     @State private var ipInput = ""
     @State private var codeInput = ""
@@ -40,6 +42,12 @@ struct ContentView: View {
 
     private var isInputsLocked: Bool {
         !activeConnectedPeers.isEmpty
+    }
+
+    private var connectedPeerHighlightColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.28, green: 0.76, blue: 1.0)
+            : Color(red: 0.0, green: 0.44, blue: 0.85)
     }
 
     private func dismissKeyboard() {
@@ -393,11 +401,17 @@ struct ContentView: View {
                                         .cornerRadius(8)
                                 } else {
                                     ForEach(mgr.savedPeers) { p in
-                                        let statusTag = p.connected ? "[已连接]" : (p.onlineInLan ? "[在线]" : "[离线]")
-                                        HStack(spacing: 8) {
+                                        let isOnlineOrConnected = p.connected || p.onlineInLan
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "desktopcomputer")
+                                                .font(.system(size: 16))
+                                                .foregroundColor(isOnlineOrConnected ? .green : .secondary)
+                                                .frame(width: 20)
+
                                             VStack(alignment: .leading, spacing: 2) {
-                                                Text("\(statusTag) \(p.name)")
-                                                    .font(.footnote)
+                                                Text(p.name)
+                                                    .font(p.connected ? .footnote.weight(.semibold) : .footnote)
+                                                    .foregroundColor(p.connected ? connectedPeerHighlightColor : .primary)
                                                     .lineLimit(1)
                                                 Text("(\(p.ip))")
                                                     .font(.caption)

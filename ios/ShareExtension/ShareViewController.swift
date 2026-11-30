@@ -511,6 +511,12 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         return "发送至已配对设备"
     }
 
+    private static let connectedHighlightUIColor = UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0.28, green: 0.76, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.0, green: 0.44, blue: 0.85, alpha: 1.0)
+    }
+
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         cell.textLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
@@ -540,9 +546,11 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         }
 
         let peer = peers[indexPath.row]
-        let isOnline = onlinePeerIds.contains(peer.deviceId)
-        cell.textLabel?.text = isOnline ? "[在线] \(peer.name)" : peer.name
-        cell.textLabel?.textColor = .label
+        let isConnected = (peer.connected == true)
+        let isOnline = isConnected || onlinePeerIds.contains(peer.deviceId) || (peer.onlineInLan == true)
+        cell.textLabel?.text = peer.name
+        cell.textLabel?.font = UIFont.systemFont(ofSize: 15, weight: isConnected ? .semibold : .medium)
+        cell.textLabel?.textColor = isConnected ? Self.connectedHighlightUIColor : .label
         cell.detailTextLabel?.text = "\(peer.ip):\(peer.port > 0 ? peer.port : defaultTcpPort)"
         if #available(iOS 13.0, *) {
             cell.imageView?.image = UIImage(systemName: "desktopcomputer")
@@ -1064,6 +1072,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 DispatchQueue.main.async {
                     if let idx = self.peers.firstIndex(where: { $0.deviceId == devId }) {
                         self.onlinePeerIds.insert(devId)
+                        self.peers[idx].onlineInLan = true
                         self.peers[idx].ip = ipStr
                         if !devName.isEmpty { self.peers[idx].name = devName }
                         if port > 0 { self.peers[idx].port = port }
