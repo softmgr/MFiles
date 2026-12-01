@@ -57,6 +57,8 @@ jobs:
           if-no-files-found: error
 
   build-ios:
+    needs: build-windows
+    if: always()
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -104,6 +106,8 @@ jobs:
           if-no-files-found: error
 
   build-android:
+    needs: build-ios
+    if: always()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
