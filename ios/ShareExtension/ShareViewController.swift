@@ -303,6 +303,37 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         return !isBusy
     }
 
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        stopLanDiscovery()
+        cancelActiveTransferTransport()
+        cleanupStagingDirectory()
+        cleanupExtensionTempDirectory()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || isMovingFromParent {
+            cleanupStagingDirectory()
+            cleanupExtensionTempDirectory()
+        }
+    }
+
+    private func cleanupStagingDirectory() {
+        if let sDir = stagingDir {
+            stagingDir = nil
+            try? FileManager.default.removeItem(at: sDir)
+        }
+    }
+
+    private func cleanupExtensionTempDirectory() {
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let items = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
     private func setBusyState(_ busy: Bool) {
         isBusy = busy
     }
@@ -310,6 +341,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     deinit {
         stopLanDiscovery()
         cancelActiveTransferTransport()
+        cleanupStagingDirectory()
+        cleanupExtensionTempDirectory()
         releaseTempBookmarks()
     }
 
@@ -1391,6 +1424,22 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         let inboxDir = gUrl.appendingPathComponent("ShareInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
 
+        // 启动分享时顺带清理超过 60 秒的历史遗留 .staging-* 临时目录
+        if let existingItems = try? FileManager.default.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: []
+        ) {
+            let now = Date()
+            for item in existingItems where item.lastPathComponent.hasPrefix(".staging-") {
+                let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let mtime = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+                if now.timeIntervalSince(mtime) > 60 {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }
+
         let sDir = inboxDir.appendingPathComponent(".staging-\(batchId)", isDirectory: true)
         try? FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
         self.stagingDir = sDir
@@ -1774,15 +1823,15 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         isSendAborted = true
         stopLanDiscovery()
         cancelActiveTransferTransport()
-        if let sDir = stagingDir {
-            try? FileManager.default.removeItem(at: sDir)
-            stagingDir = nil
-        }
+        cleanupStagingDirectory()
+        cleanupExtensionTempDirectory()
         completeExtension()
     }
 
     private func completeExtension() {
         stopLanDiscovery()
+        cleanupStagingDirectory()
+        cleanupExtensionTempDirectory()
         releaseTempBookmarks()
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }

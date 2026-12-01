@@ -666,7 +666,13 @@ struct ContentView: View {
                 .navigationTitle("选择接收设备")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showTargetSheet = false }
+                        Button("取消") {
+                            let leftover = pendingUrls
+                            pendingUrls = []
+                            pendingClip = nil
+                            showTargetSheet = false
+                            StorageManager.shared.cleanupTempFileUrls(leftover)
+                        }
                     }
                     ToolbarItemGroup(placement: .confirmationAction) {
                         Button("反选") {
@@ -675,12 +681,27 @@ struct ContentView: View {
                         }
                         Button("确认发送") {
                             let ids = Array(selectedTargetIds)
+                            let urlsToSend = pendingUrls
+                            let clipToSend = pendingClip
+                            pendingUrls = []
+                            pendingClip = nil
                             showTargetSheet = false
-                            guard !ids.isEmpty else { return }
-                            if !pendingUrls.isEmpty { mgr.sendFiles(urls: pendingUrls, targetIds: ids) }
-                            if let c = pendingClip { mgr.sendClipboard(text: c, targetIds: ids) }
+                            guard !ids.isEmpty else {
+                                StorageManager.shared.cleanupTempFileUrls(urlsToSend)
+                                return
+                            }
+                            if !urlsToSend.isEmpty { mgr.sendFiles(urls: urlsToSend, targetIds: ids) }
+                            if let c = clipToSend { mgr.sendClipboard(text: c, targetIds: ids) }
                         }
                     }
+                }
+            }
+            .onDisappear {
+                if !pendingUrls.isEmpty {
+                    let leftover = pendingUrls
+                    pendingUrls = []
+                    pendingClip = nil
+                    StorageManager.shared.cleanupTempFileUrls(leftover)
                 }
             }
         }
@@ -702,6 +723,7 @@ struct ContentView: View {
         let active = mgr.connectedPeers()
         if active.isEmpty {
             mgr.log("当前无已连接设备，请先配对连接")
+            StorageManager.shared.cleanupTempFileUrls(urls)
             return
         }
         if active.count == 1 {

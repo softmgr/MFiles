@@ -492,6 +492,79 @@ final class StorageManager: ObservableObject {
         return importedTotal
     }
 
+    // MARK: - 临时文件与 ShareInbox 过期缓存清理
+
+    /// 清理 App Group 下 ShareInbox 中残留的 .staging-* 临时目录及超时未消费的过期批次
+    func cleanupExpiredShareInbox() {
+        guard let groupUrl = AppGroupLocator.sharedContainerURL() else { return }
+        let inboxUrl = groupUrl.appendingPathComponent("ShareInbox", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: inboxUrl,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: []
+        ) else { return }
+
+        let now = Date()
+        for item in items {
+            let name = item.lastPathComponent
+            let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let mtime = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+            let age = now.timeIntervalSince(mtime)
+
+            if name.hasPrefix(".staging-") {
+                // 超过 10 秒的 .staging-* 均为历史中断/已结束分享残留，直接清理
+                if age > 10 {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            } else if age > 3600 {
+                // 超过 1 小时仍未被导入的异常残留目录/文件一并清理
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
+    /// 清理应用沙盒 tmp 目录（olderThanSeconds <= 0 表示冷启动全量清空）
+    func cleanupTemporaryDirectory(olderThanSeconds: TimeInterval = 0) {
+        let tmpDir = FileManager.default.temporaryDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: []
+        ) else { return }
+
+        let now = Date()
+        for item in items {
+            if olderThanSeconds <= 0 {
+                try? FileManager.default.removeItem(at: item)
+            } else {
+                let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let mtime = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+                if now.timeIntervalSince(mtime) > olderThanSeconds {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }
+    }
+
+    /// 立即删除指定临时文件 URL（用于文件选择器拷贝到 tmp 后的即时清理）
+    func cleanupTempFileUrls(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let tmpDir = FileManager.default.temporaryDirectory.standardizedFileURL
+        let tmpPrefix = tmpDir.path
+        for u in urls {
+            let stdUrl = u.standardizedFileURL
+            guard stdUrl.path.hasPrefix(tmpPrefix) else { continue }
+            try? FileManager.default.removeItem(at: stdUrl)
+            // 若所在父目录为 tmp 下的子目录（如 *-Inbox）且已空，顺带移除空目录
+            let parent = stdUrl.deletingLastPathComponent()
+            if parent.path != tmpPrefix && parent.path.hasPrefix(tmpPrefix) {
+                if let contents = try? FileManager.default.contentsOfDirectory(atPath: parent.path), contents.isEmpty {
+                    try? FileManager.default.removeItem(at: parent)
+                }
+            }
+        }
+    }
+
     // MARK: - 接收文件统一落盘入口
 
     /// 将临时区接收完毕的文件写入最终目标目录（兼容原生 Documents 与 LC 外部安全作用域目录）

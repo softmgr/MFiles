@@ -285,15 +285,12 @@ final class TransferManager: ObservableObject {
         }
 
         DispatchQueue.global(qos: .background).async {
-            let dirs = [
-                FileManager.default.temporaryDirectory,
-                FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            ]
-            for dir in dirs {
-                if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                    for item in items where item.pathExtension == "mfiles_part_tmp" {
-                        try? FileManager.default.removeItem(at: item)
-                    }
+            StorageManager.shared.cleanupExpiredShareInbox()
+            StorageManager.shared.cleanupTemporaryDirectory(olderThanSeconds: 0)
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            if let items = try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
+                for item in items where item.pathExtension == "mfiles_part_tmp" {
+                    try? FileManager.default.removeItem(at: item)
                 }
             }
         }
@@ -1175,6 +1172,13 @@ final class TransferManager: ObservableObject {
     }
 
     func onAppEnteredBackground() {
+        // 进入后台且空闲时自动清理超过 5 分钟的 tmp 文件
+        if !isTransferring {
+            DispatchQueue.global(qos: .utility).async {
+                StorageManager.shared.cleanupTemporaryDirectory(olderThanSeconds: 300)
+                StorageManager.shared.cleanupExpiredShareInbox()
+            }
+        }
         lifecycleLock.lock()
         resumeWorkItem?.cancel()
         resumeWorkItem = nil
@@ -1907,6 +1911,9 @@ final class TransferManager: ObservableObject {
         guard !urls.isEmpty, !targetIds.isEmpty else { return }
         abortRequested = false
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            defer {
+                StorageManager.shared.cleanupTempFileUrls(urls)
+            }
             self.sessionsLock.lock()
             let targets = targetIds.compactMap { self.sessions[$0] }.filter { $0.alive }
             self.sessionsLock.unlock()
@@ -1992,6 +1999,7 @@ final class TransferManager: ObservableObject {
                     DispatchQueue.main.async {
                         guard !self.abortRequested else { return }
                         self.progressGen &+= 1
+                        self.isProgressFinishing = false
                         self.isTransferring = true
                         self.progressLabel = "正在发送：\(u.lastPathComponent)"
                         self.progressValue = pct
@@ -2029,16 +2037,14 @@ final class TransferManager: ObservableObject {
             } else {
                 DispatchQueue.main.async {
                     self.progressGen &+= 1
+                    self.isProgressFinishing = false
                     self.isTransferring = false
                     if UIApplication.shared.applicationState == .background {
                         self.performBackgroundSuspend()
                     }
                 }
             }
-            let tmpPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path
-            for u in urls where u.standardizedFileURL.path.hasPrefix(tmpPrefix) {
-                try? FileManager.default.removeItem(at: u)
-            }
+
             if !self.abortRequested && !sendFailed {
                 self.triggerHaptic()
             }
