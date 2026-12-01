@@ -56,52 +56,6 @@ jobs:
           path: windows/x64/Release/MFiles.exe
           if-no-files-found: error
 
-  build-android:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [v8a, v7a]
-        flavor: [internal, public]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-      - name: Build Android APK
-        working-directory: android
-        env:
-          PSK_INTERNAL_VAL: ${{ secrets.PSK_INTERNAL || 'ChuanSongMen-Internal-Test-Key-2026' }}
-          PSK_PUBLIC_VAL: ${{ secrets.PSK_PUBLIC || 'ChuanSongMen-Public-Release-Key-2026' }}
-        run: |
-          if [ "${{ matrix.flavor }}" = "internal" ]; then
-            PSK_VAL="$PSK_INTERNAL_VAL"
-          else
-            PSK_VAL="$PSK_PUBLIC_VAL"
-          fi
-          if [ "${{ matrix.arch }}" = "v8a" ]; then
-            ABI_VAL="arm64-v8a"
-          else
-            ABI_VAL="armeabi-v7a"
-          fi
-          gradle assembleDebug -PPSK_SECRET="$PSK_VAL" -PtargetAbi="$ABI_VAL"
-          OUT_APK="app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk"
-          mv app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
-          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "$OUT_APK"
-          fi
-      - name: Upload Android Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MFiles-Android-${{ matrix.arch }}-${{ matrix.flavor }}
-          path: android/app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk
-          if-no-files-found: error
-
   build-ios:
     runs-on: macos-latest
     strategy:
@@ -147,4 +101,50 @@ jobs:
         with:
           name: MFiles-iOS-Unsigned-IPA-${{ matrix.flavor }}
           path: MFiles-Unsigned-${{ matrix.flavor }}.ipa
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [v8a, v7a]
+        flavor: [internal, public]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build Android APK
+        working-directory: android
+        env:
+          PSK_INTERNAL_VAL: ${{ secrets.PSK_INTERNAL || 'ChuanSongMen-Internal-Test-Key-2026' }}
+          PSK_PUBLIC_VAL: ${{ secrets.PSK_PUBLIC || 'ChuanSongMen-Public-Release-Key-2026' }}
+        run: |
+          if [ "${{ matrix.flavor }}" = "internal" ]; then
+            PSK_VAL="$PSK_INTERNAL_VAL"
+          else
+            PSK_VAL="$PSK_PUBLIC_VAL"
+          fi
+          if [ "${{ matrix.arch }}" = "v8a" ]; then
+            ABI_VAL="arm64-v8a"
+          else
+            ABI_VAL="armeabi-v7a"
+          fi
+          gradle assembleDebug -PPSK_SECRET="$PSK_VAL" -PtargetAbi="$ABI_VAL"
+          OUT_APK="app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk"
+          mv app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$OUT_APK"
+          fi
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MFiles-Android-${{ matrix.arch }}-${{ matrix.flavor }}
+          path: android/app/build/outputs/apk/debug/MFiles-${{ matrix.arch }}-${{ matrix.flavor }}.apk
           if-no-files-found: error
