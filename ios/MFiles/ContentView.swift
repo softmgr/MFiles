@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import AVFoundation
 import CoreImage
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 private enum TopVCNavigator {
     static func topMostViewController() -> UIViewController? {
@@ -1063,12 +1064,51 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
     }
 }
 
+private final class OutsideTouchDismissRecognizer: UIGestureRecognizer {
+    weak var targetView: UIView?
+    var onOutsideTouch: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard let touch = touches.first, let view = targetView, view.window != nil else {
+            state = .failed
+            return
+        }
+        let pt = touch.location(in: view)
+        if !view.bounds.contains(pt) {
+            onOutsideTouch?()
+        }
+        state = .failed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .failed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .failed
+    }
+}
+
 private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate {
     private let deleteWidth: CGFloat = 74
     private let deleteButton = UIButton(type: .system)
     private var hostingController: UIHostingController<PeerCardForegroundView>?
     private lazy var panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
     private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+    private var outsideTouchRecognizer: OutsideTouchDismissRecognizer?
 
     private var currentOffset: CGFloat = 0
     private var panStartOffset: CGFloat = 0
@@ -1116,6 +1156,32 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
     deinit {
         scrollOffsetObs?.invalidate()
+        removeOutsideTouchMonitor()
+    }
+
+    private func installOutsideTouchMonitor() {
+        guard let win = window else { return }
+        if let existing = outsideTouchRecognizer {
+            if existing.view !== win {
+                existing.view?.removeGestureRecognizer(existing)
+                win.addGestureRecognizer(existing)
+            }
+            return
+        }
+        let gr = OutsideTouchDismissRecognizer(target: nil, action: nil)
+        gr.targetView = self
+        gr.onOutsideTouch = { [weak self] in
+            self?.settle(open: false, velocityX: 0)
+        }
+        win.addGestureRecognizer(gr)
+        outsideTouchRecognizer = gr
+    }
+
+    private func removeOutsideTouchMonitor() {
+        if let gr = outsideTouchRecognizer {
+            gr.view?.removeGestureRecognizer(gr)
+            outsideTouchRecognizer = nil
+        }
     }
 
     func configure(rootView: PeerCardForegroundView) {
@@ -1144,7 +1210,13 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         super.didMoveToWindow()
         scrollOffsetObs?.invalidate()
         scrollOffsetObs = nil
-        guard window != nil else { return }
+        guard window != nil else {
+            removeOutsideTouchMonitor()
+            return
+        }
+        if isOpenOrOpening {
+            installOutsideTouchMonitor()
+        }
 
         var parentView = superview
         while let v = parentView {
@@ -1179,6 +1251,9 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
         if open {
             deleteButton.isHidden = false
+            installOutsideTouchMonitor()
+        } else {
+            removeOutsideTouchMonitor()
         }
         onOpenStateChanged?(open)
 
@@ -1202,6 +1277,13 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         )
     }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if isOpenOrOpening && !deleteButton.isHidden && deleteButton.frame.contains(point) {
+            return deleteButton
+        }
+        return super.hitTest(point, with: event)
+    }
+
     @objc private func didTapDelete() {
         let now = Date().timeIntervalSince1970
         guard now - lastDeleteTriggerTime > 0.35 else { return }
@@ -1210,22 +1292,26 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         onDeleteTapped?()
     }
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if isOpenOrOpening && !deleteButton.isHidden && deleteButton.frame.contains(point) {
-            return deleteButton
-        }
-        return super.hitTest(point, with: event)
-    }
-
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
         if gr.state == .ended && isOpenOrOpening {
             settle(open: false, velocityX: 0)
         }
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === tapRecognizer {
+            // 触摸落在红色删除按钮上时，直接交给 UIButton 原生 .touchUpInside 处理
+            if touch.view is UIControl || deleteButton.frame.contains(touch.location(in: self)) {
+                return false
+            }
+        }
+        return true
+    }
+
     @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
         case .began:
+            removeOutsideTouchMonitor()
             layer.removeAllAnimations()
             hostingController?.view.layer.removeAllAnimations()
             panStartOffset = currentOffset
@@ -1259,16 +1345,6 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         default:
             break
         }
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === tapRecognizer {
-            // 触摸落在红色删除按钮上时，直接交给 UIButton 原生 .touchUpInside 处理
-            if touch.view is UIControl || deleteButton.frame.contains(touch.location(in: self)) {
-                return false
-            }
-        }
-        return true
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
