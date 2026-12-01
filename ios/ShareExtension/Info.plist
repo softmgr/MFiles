@@ -51,6 +51,12 @@
                 <integer>100</integer>
                 <key>NSExtensionActivationSupportsMovieWithMaxCount</key>
                 <integer>100</integer>
+                <key>NSExtensionActivationSupportsWebURLWithMaxCount</key>
+                <integer>100</integer>
+                <key>NSExtensionActivationSupportsWebPageWithMaxCount</key>
+                <integer>100</integer>
+                <key>NSExtensionActivationSupportsText</key>
+                <true/>
             </dict>
         </dict>
         <key>NSExtensionPointIdentifier</key>

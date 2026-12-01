@@ -268,6 +268,8 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private var activeBsdFd: Int32 = -1
     private let transportLock = NSLock()
     private var activeTempBookmarks: [URL] = []
+    private let textNameLock = NSLock()
+    private var usedTextFileNames: Set<String> = []
 
     // UI 元素
     private let headerSpinner = UIActivityIndicatorView(style: .medium)
@@ -1625,6 +1627,23 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         into stagingDir: URL,
         completion: @escaping (BatchManifest.Entry?) -> Void
     ) {
+        let registered = provider.registeredTypeIdentifiers
+        let hasFileUrl = registered.contains { id in
+            id == UTType.fileURL.identifier || UTType(id)?.conforms(to: .fileURL) == true
+        }
+        let webUrlTypeId = registered.first { id in
+            guard id != UTType.fileURL.identifier, UTType(id)?.conforms(to: .fileURL) != true else {
+                return false
+            }
+            return id == UTType.url.identifier || UTType(id)?.conforms(to: .url) == true
+        }
+
+        // 桌面长按“分享App”或浏览器分享链接时，优先提取 URL 文本生成 <yyyyMMddHHmmssSSS>.txt
+        if !hasFileUrl, let urlType = webUrlTypeId {
+            loadWebUrlText(provider: provider, urlTypeId: urlType, index: index, into: stagingDir, completion: completion)
+            return
+        }
+
         if let concreteTypeId = selectConcreteDataTypeIdentifier(for: provider) {
             provider.loadFileRepresentation(forTypeIdentifier: concreteTypeId) { url, _ in
                 if let srcUrl = url {
@@ -1639,13 +1658,46 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                         completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
                         return
                     } catch {
-                        // 继续尝试 file-url 解包或 UIImage 兜底
+                        // 继续尝试 file-url 解包或 UIImage / 文本兜底
                     }
                 }
                 self.extractFromFileURLOrImage(provider: provider, index: index, into: stagingDir, completion: completion)
             }
         } else {
             extractFromFileURLOrImage(provider: provider, index: index, into: stagingDir, completion: completion)
+        }
+    }
+
+    private func loadWebUrlText(
+        provider: NSItemProvider,
+        urlTypeId: String,
+        index: Int,
+        into stagingDir: URL,
+        completion: @escaping (BatchManifest.Entry?) -> Void
+    ) {
+        provider.loadItem(forTypeIdentifier: urlTypeId, options: nil) { item, _ in
+            var urlString: String?
+            if let url = item as? URL {
+                urlString = url.absoluteString
+            } else if let nsUrl = item as? NSURL {
+                urlString = nsUrl.absoluteString
+            } else if let str = item as? String {
+                urlString = str
+            } else if let data = item as? Data {
+                if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [Any],
+                   let first = plist.first as? String {
+                    urlString = first
+                } else {
+                    urlString = String(data: data, encoding: .utf8)
+                }
+            }
+
+            let trimmed = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty, let entry = self.writeTextEntry(trimmed, index: index, into: stagingDir) {
+                completion(entry)
+                return
+            }
+            self.extractFromFileURLOrImage(provider: provider, index: index, into: stagingDir, completion: completion)
         }
     }
 
@@ -1689,25 +1741,30 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
         if let urlType = fileUrlTypeId {
             provider.loadItem(forTypeIdentifier: urlType, options: nil) { item, _ in
-                if let resolvedUrl = self.unwrapFileURL(from: item), resolvedUrl.isFileURL {
-                    let accessed = resolvedUrl.startAccessingSecurityScopedResource()
-                    defer { if accessed { resolvedUrl.stopAccessingSecurityScopedResource() } }
+                if let resolvedUrl = self.unwrapFileURL(from: item) {
+                    if resolvedUrl.isFileURL {
+                        let accessed = resolvedUrl.startAccessingSecurityScopedResource()
+                        defer { if accessed { resolvedUrl.stopAccessingSecurityScopedResource() } }
 
-                    let originalName = self.resolveFileName(provider: provider, fileUrl: resolvedUrl, index: index)
-                    let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
-                    let destUrl = stagingDir.appendingPathComponent(stagedName)
-                    do {
-                        try FileManager.default.copyItem(at: resolvedUrl, to: destUrl)
-                        completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
+                        let originalName = self.resolveFileName(provider: provider, fileUrl: resolvedUrl, index: index)
+                        let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
+                        let destUrl = stagingDir.appendingPathComponent(stagedName)
+                        do {
+                            try FileManager.default.copyItem(at: resolvedUrl, to: destUrl)
+                            completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
+                            return
+                        } catch {
+                            // 继续尝试 UIImage / 文本兜底
+                        }
+                    } else if let entry = self.writeTextEntry(resolvedUrl.absoluteString, index: index, into: stagingDir) {
+                        completion(entry)
                         return
-                    } catch {
-                        // 继续尝试 UIImage 兜底
                     }
                 }
-                self.fallbackLoadImage(provider: provider, index: index, into: stagingDir, completion: completion)
+                self.fallbackLoadImageOrText(provider: provider, index: index, into: stagingDir, completion: completion)
             }
         } else {
-            fallbackLoadImage(provider: provider, index: index, into: stagingDir, completion: completion)
+            fallbackLoadImageOrText(provider: provider, index: index, into: stagingDir, completion: completion)
         }
     }
 
@@ -1727,41 +1784,103 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         return nil
     }
 
-    private func fallbackLoadImage(
+    private func fallbackLoadImageOrText(
         provider: NSItemProvider,
         index: Int,
         into stagingDir: URL,
         completion: @escaping (BatchManifest.Entry?) -> Void
     ) {
-        guard provider.canLoadObject(ofClass: UIImage.self) else {
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            provider.loadObject(ofClass: UIImage.self) { object, _ in
+                autoreleasepool {
+                    if let image = object as? UIImage,
+                       let jpegData = image.jpegData(compressionQuality: 0.95) {
+                        let base = (provider.suggestedName?.isEmpty == false) ? provider.suggestedName! : "IMG_\(index + 1)"
+                        let originalName = (base as NSString).pathExtension.isEmpty ? "\(base).jpg" : base
+                        let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
+                        let destUrl = stagingDir.appendingPathComponent(stagedName)
+                        if (try? jpegData.write(to: destUrl, options: .atomic)) != nil {
+                            completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
+                            return
+                        }
+                    }
+                    self.fallbackLoadPlainText(provider: provider, index: index, into: stagingDir, completion: completion)
+                }
+            }
+            return
+        }
+        fallbackLoadPlainText(provider: provider, index: index, into: stagingDir, completion: completion)
+    }
+
+    private func fallbackLoadPlainText(
+        provider: NSItemProvider,
+        index: Int,
+        into stagingDir: URL,
+        completion: @escaping (BatchManifest.Entry?) -> Void
+    ) {
+        let textTypeId = provider.registeredTypeIdentifiers.first(where: { id in
+            id == UTType.plainText.identifier || UTType(id)?.conforms(to: .plainText) == true
+        })
+        guard let txtType = textTypeId else {
             completion(nil)
             return
         }
-        provider.loadObject(ofClass: UIImage.self) { object, _ in
-            autoreleasepool {
-                guard let image = object as? UIImage,
-                      let jpegData = image.jpegData(compressionQuality: 0.95) else {
-                    completion(nil)
-                    return
-                }
-                let base = (provider.suggestedName?.isEmpty == false) ? provider.suggestedName! : "IMG_\(index + 1)"
-                let originalName = (base as NSString).pathExtension.isEmpty ? "\(base).jpg" : base
-                let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
-                let destUrl = stagingDir.appendingPathComponent(stagedName)
-                do {
-                    try jpegData.write(to: destUrl, options: .atomic)
-                    completion(BatchManifest.Entry(stagedName: stagedName, originalName: originalName))
-                } catch {
-                    completion(nil)
-                }
+        provider.loadItem(forTypeIdentifier: txtType, options: nil) { item, _ in
+            var textValue: String?
+            if let str = item as? String {
+                textValue = str
+            } else if let attr = item as? NSAttributedString {
+                textValue = attr.string
+            } else if let data = item as? Data {
+                textValue = String(data: data, encoding: .utf8)
+            } else if let url = item as? URL {
+                textValue = url.absoluteString
             }
+
+            let trimmed = textValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty else {
+                completion(nil)
+                return
+            }
+            completion(self.writeTextEntry(trimmed, index: index, into: stagingDir))
+        }
+    }
+
+    private func makeUniqueTimestampTxtName() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMddHHmmssSSS"
+        let stamp = fmt.string(from: Date())
+
+        textNameLock.lock()
+        defer { textNameLock.unlock() }
+        var candidate = "\(stamp).txt"
+        var seq = 2
+        while usedTextFileNames.contains(candidate) {
+            candidate = "\(stamp)_\(seq).txt"
+            seq += 1
+        }
+        usedTextFileNames.insert(candidate)
+        return candidate
+    }
+
+    private func writeTextEntry(_ content: String, index: Int, into stagingDir: URL) -> BatchManifest.Entry? {
+        guard let data = content.data(using: .utf8) else { return nil }
+        let originalName = makeUniqueTimestampTxtName()
+        let stagedName = "\(index)_\(UUID().uuidString)_\(originalName)"
+        let destUrl = stagingDir.appendingPathComponent(stagedName)
+        do {
+            try data.write(to: destUrl, options: .atomic)
+            return BatchManifest.Entry(stagedName: stagedName, originalName: originalName)
+        } catch {
+            return nil
         }
     }
 
     private func resolveFileName(provider: NSItemProvider, fileUrl: URL, index: Int) -> String {
         let urlName = fileUrl.lastPathComponent
         let ext = fileUrl.pathExtension
-        let genericNames: Set<String> = ["文件URL", "File URL", "URL", "data", "item"]
+        let genericNames: Set<String> = ["文件URL", "檔案URL", "File URL", "URL", "data", "item"]
 
         if let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !suggested.isEmpty,
