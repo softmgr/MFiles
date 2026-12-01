@@ -104,8 +104,8 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    needs: [build-windows, build-ios]
-    if: always() && (needs.build-windows.result == 'success' || needs.build-ios.result == 'success')
+    needs: build-windows
+    if: always()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
