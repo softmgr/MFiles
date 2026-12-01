@@ -28,21 +28,24 @@ struct ContentView: View {
     @State private var showFilePicker = false
     @State private var showTargetSheet = false
     @State private var showZoomedQr = false
-    @State private var showAboutSheet = false
     @State private var showLcSetupAlert = false
     @State private var hasCheckedLcOnLaunch = false
     @State private var pendingUrls: [URL] = []
     @State private var pendingClip: String?
     @State private var selectedTargetIds: Set<String> = []
-    @State private var peerToDelete: PeerInfo?
     @State private var swipedPeerId: String?
+
+    // 已连接设备时点击“填入”的临时编辑覆盖状态
+    @State private var isTempFillOverride = false
+    @State private var savedLockedIp = ""
+    @State private var savedLockedCode = ""
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
     }
 
     private var isInputsLocked: Bool {
-        !activeConnectedPeers.isEmpty
+        !activeConnectedPeers.isEmpty && !isTempFillOverride
     }
 
     private var connectedPeerHighlightColor: Color {
@@ -51,25 +54,64 @@ struct ContentView: View {
             : Color(red: 0.0, green: 0.44, blue: 0.85)
     }
 
-    private func dismissKeyboard() {
+    private func dismissKeyboardAndCancelTempOverride() {
         focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if swipedPeerId != nil {
             swipedPeerId = nil
         }
+        if isTempFillOverride {
+            isTempFillOverride = false
+            ipInput = savedLockedIp
+            codeInput = savedLockedCode
+        }
     }
 
     private func syncInputsWithConnectionState() {
+        guard !isTempFillOverride else { return }
         if let active = activeConnectedPeers.first {
-            ipInput = active.ip
+            ipInput = (active.port > 0 && active.port != Constants.DEFAULT_PORT)
+                ? "\(active.ip):\(active.port)"
+                : active.ip
             if !active.pairCode.isEmpty {
                 codeInput = active.pairCode
             }
         }
     }
 
+    private func confirmDeletePeerNative(_ target: PeerInfo) {
+        dismissKeyboardAndCancelTempOverride()
+        guard let presenter = TopVCNavigator.topMostViewController() else {
+            mgr.forgetPeer(target.deviceId)
+            return
+        }
+        let alert = UIAlertController(
+            title: "确认删除配对",
+            message: "确定要删除已配对设备“\(target.name)”吗？删除后下次连接需要重新输入6位配对码。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "删除", style: .destructive) { _ in
+            mgr.forgetPeer(target.deviceId)
+        })
+        presenter.present(alert, animated: true, completion: nil)
+    }
+
+    private func presentAboutNative() {
+        dismissKeyboardAndCancelTempOverride()
+        guard let presenter = TopVCNavigator.topMostViewController() else { return }
+        var hostVC: UIHostingController<AboutSheetView>?
+        let aboutView = AboutSheetView(onClose: {
+            hostVC?.dismiss(animated: true, completion: nil)
+        })
+        let vc = UIHostingController(rootView: aboutView)
+        vc.modalPresentationStyle = .formSheet
+        hostVC = vc
+        presenter.present(vc, animated: true, completion: nil)
+    }
+
     private func presentNativeFolderPicker() {
-        dismissKeyboard()
+        dismissKeyboardAndCancelTempOverride()
         NativeFolderPicker.shared.present(
             onPicked: { url in
                 if storage.saveAuthorizedRootFolder(url) {
@@ -99,13 +141,14 @@ struct ContentView: View {
     }
 
     private func presentQrScannerNative() {
-        dismissKeyboard()
+        dismissKeyboardAndCancelTempOverride()
         guard let presenter = TopVCNavigator.topMostViewController() else { return }
         var hostVC: UIHostingController<QrScannerSheet>?
         let scannerView = QrScannerSheet(
             onScanned: { rawCode in
                 hostVC?.dismiss(animated: true) {
                     if let info = mgr.decodeEncryptedQrPayload(rawCode) {
+                        isTempFillOverride = false
                         ipInput = info.ip
                         codeInput = info.pairCode
                         mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
@@ -137,7 +180,7 @@ struct ContentView: View {
                             .frame(width: 88, height: 88)
                             .cornerRadius(6)
                             .onTapGesture {
-                                dismissKeyboard()
+                                dismissKeyboardAndCancelTempOverride()
                                 showZoomedQr = true
                             }
                     }
@@ -180,8 +223,7 @@ struct ContentView: View {
                         Spacer(minLength: 0)
 
                         Button {
-                            dismissKeyboard()
-                            showAboutSheet = true
+                            presentAboutNative()
                         } label: {
                             Text("关于")
                                 .font(.caption.weight(.medium))
@@ -216,7 +258,8 @@ struct ContentView: View {
                     .clipped()
 
                     Button("连接") {
-                        dismissKeyboard()
+                        focusCodeField = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         mgr.connectToPeer(
                             ip: ipInput.trimmingCharacters(in: .whitespaces),
                             port: Constants.DEFAULT_PORT,
@@ -236,7 +279,7 @@ struct ContentView: View {
                 // 操作按钮栏（左右各占屏幕一半宽度）
                 HStack(spacing: 10) {
                     Button {
-                        dismissKeyboard()
+                        dismissKeyboardAndCancelTempOverride()
                         showFilePicker = true
                     } label: {
                         Text("传送文件")
@@ -253,7 +296,7 @@ struct ContentView: View {
                     }
 
                     Button {
-                        dismissKeyboard()
+                        dismissKeyboardAndCancelTempOverride()
                         let txt = UIPasteboard.general.string ?? ""
                         if txt.isEmpty {
                             mgr.log("当前剪贴板无文本内容")
@@ -274,7 +317,7 @@ struct ContentView: View {
                     }
                 }
 
-                // 双列快捷开关栏：后台保活 + 屏幕常亮（与 Android 端保持一致）
+                // 双列快捷开关栏：后台保活 + 屏幕常亮
                 HStack(spacing: 10) {
                     HStack {
                         Text("后台保活")
@@ -390,10 +433,17 @@ struct ContentView: View {
                                 } else {
                                     ForEach(mgr.discoveredDevices) { d in
                                         Button {
-                                            guard !isInputsLocked else { return }
+                                            if !activeConnectedPeers.isEmpty {
+                                                if !isTempFillOverride {
+                                                    savedLockedIp = ipInput
+                                                    savedLockedCode = codeInput
+                                                }
+                                                isTempFillOverride = true
+                                            }
                                             ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
                                                 ? "\(d.ip):\(d.port)"
                                                 : d.ip
+                                            codeInput = ""
                                             focusCodeField = true
                                         } label: {
                                             HStack {
@@ -436,7 +486,7 @@ struct ContentView: View {
                                             connectedHighlightColor: connectedPeerHighlightColor,
                                             openedPeerId: $swipedPeerId,
                                             onDismissKeyboard: {
-                                                dismissKeyboard()
+                                                dismissKeyboardAndCancelTempOverride()
                                             },
                                             onToggleConnect: {
                                                 if p.connected {
@@ -447,7 +497,7 @@ struct ContentView: View {
                                                 }
                                             },
                                             onDelete: {
-                                                peerToDelete = p
+                                                confirmDeletePeerNative(p)
                                             }
                                         )
                                     }
@@ -485,20 +535,7 @@ struct ContentView: View {
             .padding(12)
             .contentShape(Rectangle())
             .onTapGesture {
-                dismissKeyboard()
-            }
-            .alert(item: $peerToDelete) { target in
-                Alert(
-                    title: Text("确认删除配对"),
-                    message: Text("确定要删除已配对设备“\(target.name)”吗？删除后下次连接需要重新输入6位配对码。"),
-                    primaryButton: .destructive(Text("删除")) {
-                        mgr.forgetPeer(target.deviceId)
-                    },
-                    secondaryButton: .cancel(Text("取消"))
-                )
-            }
-            .sheet(isPresented: $showAboutSheet) {
-                AboutSheetView()
+                dismissKeyboardAndCancelTempOverride()
             }
 
             // 浮动文件传输进度条（悬浮于主窗口底部，文件名全宽 + 进度条 + 居中大号中止按钮）
@@ -589,9 +626,14 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = newVal
         }
         .onChange(of: mgr.savedPeers) { _ in
+            if activeConnectedPeers.isEmpty {
+                isTempFillOverride = false
+            }
             syncInputsWithConnectionState()
         }
         .onChange(of: mgr.peerConnectedTick) { _ in
+            isTempFillOverride = false
+            syncInputsWithConnectionState()
             if showZoomedQr {
                 showZoomedQr = false
             }
@@ -666,22 +708,33 @@ struct ContentView: View {
 // MARK: - 关于界面与 GitHub Release 检查更新
 private struct AboutSheetView: View {
     @Environment(\.presentationMode) private var presentationMode
+    var onClose: (() -> Void)? = nil
     @State private var isChecking = false
     @State private var statusMessage: String?
     @State private var newVersionTag: String?
     @State private var releaseUrl: URL?
     @State private var showNewVersionAlert = false
 
+    private let projectUrlString = "https://github.com/softmgr/MFiles-Public"
+
+    private func closeSelf() {
+        if let onClose = onClose {
+            onClose()
+        } else {
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
+
     var body: some View {
         NavigationView {
-            VStack(spacing: 16) {
-                Spacer().frame(height: 16)
+            VStack(spacing: 12) {
+                Spacer().frame(height: 12)
 
                 if let logo = UIImage(named: "QrLogo") {
                     Image(uiImage: logo)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 84, height: 84)
+                        .frame(width: 80, height: 80)
                         .cornerRadius(18)
                         .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 3)
                 }
@@ -689,32 +742,62 @@ private struct AboutSheetView: View {
                 Text(Constants.APP_NAME)
                     .font(.title2.weight(.bold))
 
-                VStack(spacing: 6) {
+                VStack(spacing: 5) {
                     Text("版本：\(Constants.APP_VERSION)")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                     Text("作者：\(Constants.APP_AUTHOR)")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+
+                    Button {
+                        if let url = URL(string: projectUrlString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Text(projectUrlString)
+                            .font(.footnote)
+                            .foregroundColor(.accentColor)
+                            .underline()
+                    }
+                    .padding(.top, 2)
+
+                    Text("Copyright © 2026 softmgr. All rights reserved.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 2)
                 }
 
-                Button {
-                    checkGithubUpdate()
-                } label: {
-                    HStack(spacing: 8) {
-                        if isChecking {
-                            ProgressView()
+                VStack(spacing: 10) {
+                    Button {
+                        checkGithubUpdate()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isChecking {
+                                ProgressView()
+                            }
+                            Text(isChecking ? "正在检查更新..." : "检查更新")
+                                .font(.subheadline.weight(.semibold))
                         }
-                        Text(isChecking ? "正在检查更新..." : "检查更新")
-                            .font(.subheadline.weight(.semibold))
+                        .frame(width: 200, height: 42)
+                        .background(Color.accentColor)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
                     }
-                    .frame(width: 180, height: 42)
-                    .background(Color.accentColor)
-                    .foregroundColor(.white)
-                    .cornerRadius(10)
+                    .disabled(isChecking)
+
+                    Button {
+                        closeSelf()
+                    } label: {
+                        Text("关闭")
+                            .font(.subheadline.weight(.medium))
+                            .frame(width: 200, height: 40)
+                            .background(Color(.secondarySystemBackground))
+                            .foregroundColor(.primary)
+                            .cornerRadius(10)
+                    }
                 }
-                .disabled(isChecking)
-                .padding(.top, 8)
+                .padding(.top, 10)
 
                 if let msg = statusMessage {
                     Text(msg)
@@ -732,7 +815,7 @@ private struct AboutSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
-                        presentationMode.wrappedValue.dismiss()
+                        closeSelf()
                     }
                 }
             }
@@ -904,7 +987,6 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
             }
         }
         view.onDeleteTapped = {
-            coord.parent.onDismissKeyboard()
             coord.parent.onDelete()
         }
         view.configure(rootView: makeForegroundView(container: view))
@@ -959,6 +1041,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
     private var panStartOffset: CGFloat = 0
     private var scrollOffsetObs: NSKeyValueObservation?
     private var lastObservedScrollOffset: CGPoint = .zero
+    private var lastDeleteTriggerTime: TimeInterval = 0
 
     var onOpenStateChanged: ((Bool) -> Void)?
     var onDeleteTapped: (() -> Void)?
@@ -988,6 +1071,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         panRecognizer.cancelsTouchesInView = true
         addGestureRecognizer(panRecognizer)
 
+        // 优先捕获展开态下的所有点击（含红色删除按钮），防止外层 SwiftUI onTapGesture 吞掉事件
         tapRecognizer.delegate = self
         tapRecognizer.cancelsTouchesInView = true
         addGestureRecognizer(tapRecognizer)
@@ -1086,12 +1170,19 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
     }
 
     @objc private func didTapDelete() {
+        let now = Date().timeIntervalSince1970
+        guard now - lastDeleteTriggerTime > 0.35 else { return }
+        lastDeleteTriggerTime = now
         settle(open: false, velocityX: 0)
         onDeleteTapped?()
     }
 
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
-        if gr.state == .ended && isOpenOrOpening {
+        guard gr.state == .ended, isOpenOrOpening else { return }
+        let pt = gr.location(in: self)
+        if deleteButton.frame.contains(pt) {
+            didTapDelete()
+        } else {
             settle(open: false, velocityX: 0)
         }
     }
@@ -1136,10 +1227,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === tapRecognizer {
-            // 仅在删除按钮已展开且点击区域不在红色删除按钮上时拦截点击用于收起
-            guard isOpenOrOpening else { return false }
-            let pt = tapRecognizer.location(in: self)
-            return !deleteButton.frame.contains(pt)
+            return isOpenOrOpening
         }
         if gestureRecognizer === panRecognizer {
             let v = panRecognizer.velocity(in: self)

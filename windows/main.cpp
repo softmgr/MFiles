@@ -1555,72 +1555,140 @@ namespace {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // ==================== 5. 关于窗口（图标 + 软件名/版本/作者 + 自动检查更新） ====================
+    // ==================== 5. 关于窗口（纵向移动端风格 + 模态禁用其他子窗口） ====================
     constexpr int IDC_ABOUT_ICON      = 701;
     constexpr int IDC_ABOUT_TITLE     = 702;
     constexpr int IDC_ABOUT_VER       = 703;
     constexpr int IDC_ABOUT_AUTHOR    = 704;
-    constexpr int IDC_BTN_CHECK_UPD   = 705;
-    HFONT g_hAboutFont = nullptr;
-    HFONT g_hAboutBoldFont = nullptr;
+    constexpr int IDC_ABOUT_URL       = 705;
+    constexpr int IDC_ABOUT_COPYRIGHT = 706;
+    constexpr int IDC_BTN_CHECK_UPD   = 707;
+    constexpr const wchar_t* kProjectUrlW = L"https://github.com/softmgr/MFiles-Public";
+
+    HFONT g_hAboutFont      = nullptr;
+    HFONT g_hAboutBoldFont  = nullptr;
+    HFONT g_hAboutLinkFont  = nullptr;
+    HFONT g_hAboutSmallFont = nullptr;
     HICON g_hAboutLargeIcon = nullptr;
     bool  g_isCheckingUpdate = false;
+
+    void SetOtherSubWindowsEnabled(bool enable) {
+        HWND subWnds[] = { g_hConnectWnd, g_hSettingsWnd, g_hTargetWnd, g_hProgressWnd };
+        for (HWND hSub : subWnds) {
+            if (hSub && IsWindow(hSub)) {
+                EnableWindow(hSub, enable ? TRUE : FALSE);
+            }
+        }
+    }
 
     LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
+            SetOtherSubWindowsEnabled(false);
+
             UINT dpi = GetWindowDpiSafe(hwnd);
             if (g_hAboutFont) DeleteObject(g_hAboutFont);
             if (g_hAboutBoldFont) DeleteObject(g_hAboutBoldFont);
-            g_hAboutFont = CreateDpiFont(dpi, 14, FW_NORMAL);
-            g_hAboutBoldFont = CreateDpiFont(dpi, 17, FW_BOLD);
+            if (g_hAboutLinkFont) DeleteObject(g_hAboutLinkFont);
+            if (g_hAboutSmallFont) DeleteObject(g_hAboutSmallFont);
 
-            int iconPx = DpiScale(64, dpi);
-            if (g_hAboutLargeIcon) DestroyIcon(g_hAboutLargeIcon);
+            g_hAboutFont = CreateDpiFont(dpi, 14, FW_NORMAL);
+            g_hAboutBoldFont = CreateDpiFont(dpi, 18, FW_BOLD);
+            g_hAboutSmallFont = CreateDpiFont(dpi, 12, FW_NORMAL);
+            g_hAboutLinkFont = CreateFontW(-DpiScale(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, TRUE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+
+            int clientW = DpiScale(340, dpi);
+            int iconPx  = DpiScale(64, dpi);
+            if (g_hAboutLargeIcon && g_hAboutLargeIcon != g_hColorIcon) {
+                DestroyIcon(g_hAboutLargeIcon);
+            }
             g_hAboutLargeIcon = static_cast<HICON>(LoadImageW(
                 g_hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, iconPx, iconPx, LR_DEFAULTCOLOR));
             if (!g_hAboutLargeIcon) g_hAboutLargeIcon = g_hColorIcon;
 
             HWND hIcon = CreateWindowExW(0, L"STATIC", nullptr,
                 WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE,
-                (DpiScale(320, dpi) - iconPx) / 2, DpiScale(22, dpi), iconPx, iconPx,
+                (clientW - iconPx) / 2, DpiScale(22, dpi), iconPx, iconPx,
                 hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_ICON), g_hInst, nullptr);
             SendMessageW(hIcon, STM_SETICON, reinterpret_cast<WPARAM>(g_hAboutLargeIcon), 0);
 
             HWND hTitle = CreateWindowExW(0, L"STATIC", MFilesConst::APP_NAME,
                 WS_CHILD | WS_VISIBLE | SS_CENTER,
-                DpiScale(16, dpi), DpiScale(98, dpi), DpiScale(288, dpi), DpiScale(26, dpi),
+                DpiScale(16, dpi), DpiScale(98, dpi), clientW - DpiScale(32, dpi), DpiScale(26, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_TITLE), g_hInst, nullptr);
 
             std::wstring verText = L"版本：" + Utf8ToWide(MFILES_VERSION_STR);
             CreateWindowExW(0, L"STATIC", verText.c_str(),
                 WS_CHILD | WS_VISIBLE | SS_CENTER,
-                DpiScale(16, dpi), DpiScale(130, dpi), DpiScale(288, dpi), DpiScale(22, dpi),
+                DpiScale(16, dpi), DpiScale(130, dpi), clientW - DpiScale(32, dpi), DpiScale(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_VER), g_hInst, nullptr);
 
             std::wstring authorText = std::wstring(L"作者：") + MFilesConst::APP_AUTHOR;
             CreateWindowExW(0, L"STATIC", authorText.c_str(),
                 WS_CHILD | WS_VISIBLE | SS_CENTER,
-                DpiScale(16, dpi), DpiScale(156, dpi), DpiScale(288, dpi), DpiScale(22, dpi),
+                DpiScale(16, dpi), DpiScale(156, dpi), clientW - DpiScale(32, dpi), DpiScale(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_AUTHOR), g_hInst, nullptr);
+
+            HWND hUrl = CreateWindowExW(0, L"STATIC", kProjectUrlW,
+                WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOTIFY,
+                DpiScale(16, dpi), DpiScale(184, dpi), clientW - DpiScale(32, dpi), DpiScale(22, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_URL), g_hInst, nullptr);
+
+            HWND hCopy = CreateWindowExW(0, L"STATIC", L"Copyright © 2026 softmgr. All rights reserved.",
+                WS_CHILD | WS_VISIBLE | SS_CENTER,
+                DpiScale(12, dpi), DpiScale(210, dpi), clientW - DpiScale(24, dpi), DpiScale(20, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_ABOUT_COPYRIGHT), g_hInst, nullptr);
+
+            int btnW = DpiScale(200, dpi);
+            int btnH = DpiScale(32, dpi);
+            int btnX = (clientW - btnW) / 2;
 
             CreateWindowExW(0, L"BUTTON", L"检查更新",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                DpiScale(44, dpi), DpiScale(196, dpi), DpiScale(110, dpi), DpiScale(30, dpi),
+                btnX, DpiScale(244, dpi), btnW, btnH,
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_CHECK_UPD), g_hInst, nullptr);
 
             CreateWindowExW(0, L"BUTTON", L"关闭",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(166, dpi), DpiScale(196, dpi), DpiScale(110, dpi), DpiScale(30, dpi),
+                btnX, DpiScale(284, dpi), btnW, btnH,
                 hwnd, reinterpret_cast<HMENU>(IDCANCEL), g_hInst, nullptr);
 
             ApplyFontToChildren(hwnd, g_hAboutFont);
             SendMessageW(hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_hAboutBoldFont), TRUE);
+            SendMessageW(hUrl, WM_SETFONT, reinterpret_cast<WPARAM>(g_hAboutLinkFont), TRUE);
+            SendMessageW(hCopy, WM_SETFONT, reinterpret_cast<WPARAM>(g_hAboutSmallFont), TRUE);
             return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            HWND hCtrl = reinterpret_cast<HWND>(lParam);
+            if (hCtrl == GetDlgItem(hwnd, IDC_ABOUT_URL)) {
+                SetTextColor(hdc, RGB(0, 102, 204));
+                SetBkMode(hdc, TRANSPARENT);
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+            }
+            if (hCtrl == GetDlgItem(hwnd, IDC_ABOUT_COPYRIGHT)) {
+                SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+                SetBkMode(hdc, TRANSPARENT);
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+            }
+            break;
+        }
+        case WM_SETCURSOR: {
+            HWND hCtrl = reinterpret_cast<HWND>(wParam);
+            if (hCtrl == GetDlgItem(hwnd, IDC_ABOUT_URL)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == IDC_BTN_CHECK_UPD) {
+            int code = HIWORD(wParam);
+            if (id == IDC_ABOUT_URL && code == STN_CLICKED) {
+                ShellExecuteW(nullptr, L"open", kProjectUrlW, nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (id == IDC_BTN_CHECK_UPD) {
                 if (g_isCheckingUpdate) return 0;
                 g_isCheckingUpdate = true;
                 HWND hBtn = GetDlgItem(hwnd, IDC_BTN_CHECK_UPD);
@@ -1640,6 +1708,12 @@ namespace {
             return 0;
         case WM_DESTROY:
             g_hAboutWnd = nullptr;
+            SetOtherSubWindowsEnabled(true);
+            if (g_hSettingsWnd && IsWindow(g_hSettingsWnd) && IsWindowVisible(g_hSettingsWnd)) {
+                SetForegroundWindow(g_hSettingsWnd);
+            } else if (g_hConnectWnd && IsWindow(g_hConnectWnd) && IsWindowVisible(g_hConnectWnd)) {
+                SetForegroundWindow(g_hConnectWnd);
+            }
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1770,6 +1844,10 @@ namespace {
         case WM_COMMAND: {
             UINT id = LOWORD(wParam);
             if (id == IDM_CONNECT) {
+                if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
+                    SetForegroundWindow(g_hAboutWnd);
+                    return 0;
+                }
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE;
@@ -1826,6 +1904,10 @@ namespace {
             } else if (id == IDM_OPEN_RECV_DIR) {
                 ShellExecuteW(nullptr, L"open", AppConfig::Instance().GetSaveDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (id == IDM_SETTINGS) {
+                if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
+                    SetForegroundWindow(g_hAboutWnd);
+                    return 0;
+                }
                 if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
@@ -1846,7 +1928,7 @@ namespace {
                 if (!g_hAboutWnd || !IsWindow(g_hAboutWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-                    RECT wrc = CalcWindowRectForClient(320, 244, style, 0, dpi);
+                    RECT wrc = CalcWindowRectForClient(340, 334, style, WS_EX_TOPMOST, dpi);
                     int w = wrc.right - wrc.left;
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
@@ -1855,9 +1937,11 @@ namespace {
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                 }
+                SetOtherSubWindowsEnabled(false);
                 if (IsIconic(g_hAboutWnd)) {
                     ShowWindow(g_hAboutWnd, SW_RESTORE);
                 }
+                SetWindowPos(g_hAboutWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetForegroundWindow(g_hAboutWnd);
             } else if (id == IDM_EXIT) {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();

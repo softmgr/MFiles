@@ -52,6 +52,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var mainScroll: ScrollView
 
     private var refreshBgSwitchState: (() -> Unit)? = null
+    private var refreshBgSwitchState: (() -> Unit)? = null
+    private var isTempFillOverride = false
+    private var savedLockedIp = ""
+    private var savedLockedCode = ""
     private val logLines = ArrayDeque<String>()
     private var cachedQrBitmap: Bitmap? = null
     private var cachedQrKey: String = ""
@@ -177,23 +181,44 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    // 点击任意非输入框区域时自动收起键盘
+    // 点击任意非输入框区域时自动收起键盘，并还原临时启用的“填入”状态
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.action == MotionEvent.ACTION_DOWN) {
+            val rawX = ev.rawX.toInt()
+            val rawY = ev.rawY.toInt()
+
             val v = currentFocus
             if (v is EditText) {
                 val outRect = Rect()
                 v.getGlobalVisibleRect(outRect)
-                if (!outRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                if (!outRect.contains(rawX, rawY)) {
                     v.clearFocus()
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.hideSoftInputFromWindow(v.windowToken, 0)
                 }
             }
+
+            if (isTempFillOverride) {
+                val rIp = Rect().also { etIp.getGlobalVisibleRect(it) }
+                val rCode = Rect().also { etCode.getGlobalVisibleRect(it) }
+                val rBtn = Rect().also { btnConnect.getGlobalVisibleRect(it) }
+                val rDisc = Rect().also { discoveredContainer.getGlobalVisibleRect(it) }
+                if (!rIp.contains(rawX, rawY) &&
+                    !rCode.contains(rawX, rawY) &&
+                    !rBtn.contains(rawX, rawY) &&
+                    !rDisc.contains(rawX, rawY)
+                ) {
+                    isTempFillOverride = false
+                    etIp.setText(savedLockedIp)
+                    etCode.setText(savedLockedCode)
+                    setConnectionInputsEnabled(false)
+                }
+            }
+
             openSwipeLayout?.let { opened ->
                 val swipeRect = Rect()
                 opened.getGlobalVisibleRect(swipeRect)
-                if (!swipeRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                if (!swipeRect.contains(rawX, rawY)) {
                     opened.closeSwipe()
                 }
             }
@@ -998,6 +1023,7 @@ class MainActivity : ComponentActivity() {
         svc.onDiscoveryUpdated = { runOnUiThread { refreshAll() } }
         svc.onPeerConnected = {
             runOnUiThread {
+                isTempFillOverride = false
                 activeZoomQrDialog?.dismiss()
                 activeZoomQrDialog = null
             }
@@ -1115,6 +1141,17 @@ class MainActivity : ComponentActivity() {
         dlg.show()
     }
 
+    private fun setConnectionInputsEnabled(enabled: Boolean) {
+        val night = isNightMode()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        etIp.isEnabled = enabled
+        etCode.isEnabled = enabled
+        etIp.alpha = if (enabled) 1.0f else 0.6f
+        etCode.alpha = if (enabled) 1.0f else 0.6f
+        btnConnect.isEnabled = enabled
+        btnConnect.background = makeRoundedBg(if (enabled) accentColor else 0x598E8E93.toInt())
+    }
+
     private fun refreshAll() {
         val svc = service ?: return
         refreshLocalIpAndQrIfNeeded()
@@ -1136,19 +1173,26 @@ class MainActivity : ComponentActivity() {
 
         val savedPeers = svc.getSavedPeers()
         val activePeer = savedPeers.firstOrNull { it.connected }
-        val locked = (activePeer != null)
-        if (activePeer != null) {
-            etIp.setText(activePeer.ip)
-            if (activePeer.pairCode.isNotEmpty()) {
-                etCode.setText(activePeer.pairCode)
-            }
+        if (activePeer == null) {
+            isTempFillOverride = false
         }
-        etIp.isEnabled = !locked
-        etCode.isEnabled = !locked
-        etIp.alpha = if (locked) 0.6f else 1.0f
-        etCode.alpha = if (locked) 0.6f else 1.0f
-        btnConnect.isEnabled = !locked
-        btnConnect.background = makeRoundedBg(if (locked) 0x598E8E93.toInt() else accentColor)
+        if (!isTempFillOverride) {
+            val locked = (activePeer != null)
+            if (activePeer != null) {
+                val ipText = if (activePeer.port > 0 && activePeer.port != Constants.DEFAULT_PORT) {
+                    "${activePeer.ip}:${activePeer.port}"
+                } else {
+                    activePeer.ip
+                }
+                etIp.setText(ipText)
+                if (activePeer.pairCode.isNotEmpty()) {
+                    etCode.setText(activePeer.pairCode)
+                }
+            }
+            setConnectionInputsEnabled(!locked)
+        } else {
+            setConnectionInputsEnabled(true)
+        }
         // 保持扫码按钮始终可用，支持继续扫码连接多台设备
         btnScan.isEnabled = true
         btnScan.alpha = 1.0f
@@ -1335,7 +1379,7 @@ class MainActivity : ComponentActivity() {
             })
             return
         }
-        val locked = svc.getConnectedPeers().isNotEmpty()
+
         for (d in list) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1349,10 +1393,18 @@ class MainActivity : ComponentActivity() {
                     bottomMargin = dp(6)
                 }
                 setOnClickListener {
-                    if (locked) return@setOnClickListener
-                    etIp.setText(d.ip)
+                    if (svc.getConnectedPeers().isNotEmpty()) {
+                        if (!isTempFillOverride) {
+                            savedLockedIp = etIp.text.toString()
+                            savedLockedCode = etCode.text.toString()
+                        }
+                        isTempFillOverride = true
+                        setConnectionInputsEnabled(true)
+                    }
+                    val ipText = if (d.port > 0 && d.port != Constants.DEFAULT_PORT) "${d.ip}:${d.port}" else d.ip
+                    etIp.setText(ipText)
+                    etCode.setText("")
                     etCode.requestFocus()
-                    etCode.setSelection(etCode.text?.length ?: 0)
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.showSoftInput(etCode, InputMethodManager.SHOW_IMPLICIT)
                 }
@@ -1785,6 +1837,7 @@ class MainActivity : ComponentActivity() {
         val primaryText = if (night) Color.WHITE else Color.BLACK
         val secondaryText = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
         val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        val projectUrl = "https://github.com/softmgr/MFiles-Public"
 
         val dlg = Dialog(this)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -1794,7 +1847,7 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             background = makeRoundedBg(cardBg, radiusDp = 16)
             setPadding(dp(24), dp(24), dp(24), dp(20))
-            layoutParams = ViewGroup.LayoutParams(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = ViewGroup.LayoutParams(dp(310), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
         val ivLogo = ImageView(this).apply {
@@ -1825,6 +1878,28 @@ class MainActivity : ComponentActivity() {
             textSize = 13.5f
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(6))
+        }
+
+        val tvRepoUrl = TextView(this).apply {
+            text = projectUrl
+            textSize = 12.5f
+            setTextColor(accentColor)
+            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(4))
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(projectUrl)))
+                } catch (_: Exception) {}
+            }
+        }
+
+        val tvCopyright = TextView(this).apply {
+            text = "Copyright © 2026 softmgr. All rights reserved."
+            textSize = 11f
+            setTextColor(secondaryText)
+            gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(14))
         }
 
@@ -1842,7 +1917,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             background = makeRoundedBg(accentColor, radiusDp = 8)
             stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(dp(180), dp(40)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(190), dp(40)).apply {
                 bottomMargin = dp(8)
             }
         }
@@ -1853,7 +1928,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             background = makeRoundedBg(if (night) 0xFF2C2C2E.toInt() else 0xFFF2F2F7.toInt(), radiusDp = 8)
             stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(dp(180), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(190), dp(36))
             setOnClickListener { dlg.dismiss() }
         }
 
@@ -1923,6 +1998,8 @@ class MainActivity : ComponentActivity() {
         root.addView(tvName)
         root.addView(tvVer)
         root.addView(tvAuthor)
+        root.addView(tvRepoUrl)
+        root.addView(tvCopyright)
         root.addView(tvStatus)
         root.addView(btnCheck)
         root.addView(btnClose)
