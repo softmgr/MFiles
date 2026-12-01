@@ -356,15 +356,33 @@ class MainActivity : ComponentActivity() {
                     3 -> { // 设置（齿轮）
                         val cx = w * 0.50f
                         val cy = h * 0.50f
-                        canvas.drawCircle(cx, cy, w * 0.16f, p)
-                        val rIn = w * 0.27f
-                        val rOut = w * 0.38f
-                        for (i in 0 until 8) {
-                            val rad = Math.toRadians(i * 45.0)
-                            val cos = Math.cos(rad).toFloat()
-                            val sin = Math.sin(rad).toFloat()
-                            canvas.drawLine(cx + rIn * cos, cy + rIn * sin, cx + rOut * cos, cy + rOut * sin, p)
+                        val rInner = w * 0.27f
+                        val rOuter = w * 0.39f
+                        val gearPath = Path()
+                        val teeth = 8
+                        for (i in 0 until teeth) {
+                            val baseDeg = i * (360.0 / teeth)
+                            val angles = doubleArrayOf(
+                                baseDeg - 11.0,
+                                baseDeg - 6.0,
+                                baseDeg + 6.0,
+                                baseDeg + 11.0
+                            )
+                            val radii = floatArrayOf(rInner, rOuter, rOuter, rInner)
+                            for (k in 0 until 4) {
+                                val rad = Math.toRadians(angles[k])
+                                val px = cx + radii[k] * Math.cos(rad).toFloat()
+                                val py = cy + radii[k] * Math.sin(rad).toFloat()
+                                if (i == 0 && k == 0) {
+                                    gearPath.moveTo(px, py)
+                                } else {
+                                    gearPath.lineTo(px, py)
+                                }
+                            }
                         }
+                        gearPath.close()
+                        canvas.drawPath(gearPath, p)
+                        canvas.drawCircle(cx, cy, w * 0.13f, p)
                     }
                 }
             }
@@ -408,6 +426,80 @@ class MainActivity : ComponentActivity() {
             override fun setColorFilter(colorFilter: ColorFilter?) { strokePaint.colorFilter = colorFilter }
             @Deprecated("Deprecated in Java")
             override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    // 支持在底部导航栏上按住并左右滑动切换页面
+    private inner class NavBarSwipeLayout(context: Context) : LinearLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var isDraggingNav = false
+        private var startTab = 0
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    isDraggingNav = false
+                    startTab = currentTab
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (!isDraggingNav && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
+                        isDraggingNav = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDraggingNav = false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            val count = navTabViews.size.coerceAtLeast(1)
+            val w = width.toFloat().coerceAtLeast(1f)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    startTab = currentTab
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    if (!isDraggingNav && kotlin.math.abs(dx) > touchSlop) {
+                        isDraggingNav = true
+                    }
+                    if (isDraggingNav) {
+                        val hovered = ((ev.x / w) * count).toInt().coerceIn(0, count - 1)
+                        if (hovered != currentTab) {
+                            pagePager.switchToPage(hovered, true)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDraggingNav && ev.actionMasked == MotionEvent.ACTION_UP && currentTab == startTab) {
+                        val dx = ev.x - downX
+                        if (kotlin.math.abs(dx) > touchSlop * 1.5f) {
+                            val next = if (dx < 0f) (currentTab + 1).coerceAtMost(count - 1) else (currentTab - 1).coerceAtLeast(0)
+                            if (next != currentTab) {
+                                pagePager.switchToPage(next, true)
+                            }
+                        }
+                    }
+                    isDraggingNav = false
+                    return true
+                }
+            }
+            return super.onTouchEvent(ev)
         }
     }
 
@@ -1467,7 +1559,7 @@ class MainActivity : ComponentActivity() {
             setStroke(dp(1), if (night) 0x33FFFFFF.toInt() else 0x22000000.toInt())
         }
 
-        val floatingNavBar = LinearLayout(this).apply {
+        val floatingNavBar = NavBarSwipeLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = glassCapsuleBg
