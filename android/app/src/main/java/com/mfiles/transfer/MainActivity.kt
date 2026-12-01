@@ -58,6 +58,9 @@ class MainActivity : ComponentActivity() {
     private val navTabViews = mutableListOf<NavTabSlot>()
     private lateinit var etListenPort: EditText
     private lateinit var tvPortStatus: TextView
+    private lateinit var btnSavePort: Button
+    private var touchDownX = 0f
+    private var touchDownY = 0f
 
     private var refreshBgSwitchState: (() -> Unit)? = null
     private var isTempFillOverride = false
@@ -200,20 +203,37 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun dismissAllInputsAndRevertPort(revertPort: Boolean = true) {
+        val v = currentFocus
+        if (v is EditText) {
+            v.clearFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(v.windowToken, 0)
+        }
+        if (revertPort && ::etListenPort.isInitialized) {
+            val curPortStr = (service?.getListenPort() ?: Constants.DEFAULT_PORT).toString()
+            if (etListenPort.text.toString() != curPortStr) {
+                etListenPort.setText(curPortStr)
+            }
+        }
+    }
+
     // 点击任意非输入框区域时自动收起键盘，并还原临时启用的“填入”状态
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val rawX = ev.rawX.toInt()
+        val rawY = ev.rawY.toInt()
         if (ev.action == MotionEvent.ACTION_DOWN) {
-            val rawX = ev.rawX.toInt()
-            val rawY = ev.rawY.toInt()
+            touchDownX = ev.rawX
+            touchDownY = ev.rawY
 
             val v = currentFocus
             if (v is EditText) {
                 val outRect = Rect()
                 v.getGlobalVisibleRect(outRect)
-                if (!outRect.contains(rawX, rawY)) {
-                    v.clearFocus()
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.hideSoftInputFromWindow(v.windowToken, 0)
+                val hitSaveBtn = (v === etListenPort) && ::btnSavePort.isInitialized &&
+                    Rect().also { btnSavePort.getGlobalVisibleRect(it) }.contains(rawX, rawY)
+                if (!outRect.contains(rawX, rawY) && !hitSaveBtn) {
+                    dismissAllInputsAndRevertPort(revertPort = (v === etListenPort))
                 }
             }
 
@@ -239,6 +259,13 @@ class MainActivity : ComponentActivity() {
                 opened.getGlobalVisibleRect(swipeRect)
                 if (!swipeRect.contains(rawX, rawY)) {
                     opened.closeSwipe()
+                }
+            }
+        } else if (ev.action == MotionEvent.ACTION_MOVE) {
+            val slop = ViewConfiguration.get(this).scaledTouchSlop
+            if (kotlin.math.abs(ev.rawX - touchDownX) > slop || kotlin.math.abs(ev.rawY - touchDownY) > slop) {
+                if (currentFocus is EditText) {
+                    dismissAllInputsAndRevertPort(revertPort = true)
                 }
             }
         }
@@ -532,6 +559,7 @@ class MainActivity : ComponentActivity() {
         }
 
         fun switchToPage(targetIndex: Int, animated: Boolean = true) {
+            dismissAllInputsAndRevertPort(revertPort = true)
             val clamped = targetIndex.coerceIn(0, (childCount - 1).coerceAtLeast(0))
             activeAnimator?.cancel()
             val w = width.toFloat()
@@ -1312,8 +1340,14 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(78), dp(36)).apply {
                 rightMargin = dp(8)
             }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) {
+                    val curPort = (service?.getListenPort() ?: Constants.DEFAULT_PORT).toString()
+                    if (text.toString() != curPort) setText(curPort)
+                }
+            }
         }
-        val btnSavePort = Button(this).apply {
+        btnSavePort = Button(this).apply {
             text = "保存"
             textSize = 13.5f
             setTextColor(Color.WHITE)
@@ -1326,14 +1360,12 @@ class MainActivity : ComponentActivity() {
             minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
             setOnClickListener {
-                etListenPort.clearFocus()
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.hideSoftInputFromWindow(etListenPort.windowToken, 0)
                 val parsed = etListenPort.text.toString().trim().toIntOrNull()
                 if (parsed == null || parsed !in 1024..65535) {
                     tvPortStatus.text = "端口号无效，请输入 1024 ~ 65535 之间的数字"
                     tvPortStatus.setTextColor(destructiveText)
                     tvPortStatus.visibility = View.VISIBLE
+                    dismissAllInputsAndRevertPort(revertPort = false)
                     return@setOnClickListener
                 }
                 val ok = service?.setListenPort(parsed) ?: false
@@ -1344,6 +1376,7 @@ class MainActivity : ComponentActivity() {
                     tvPortStatus.setTextColor(if (night) 0xFF30D158.toInt() else 0xFF34C759.toInt())
                     tvPortStatus.visibility = View.VISIBLE
                 }
+                dismissAllInputsAndRevertPort(revertPort = false)
             }
         }
         tvPortStatus = TextView(this).apply {

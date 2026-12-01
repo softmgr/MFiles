@@ -49,7 +49,11 @@ final class MainTabUIState: ObservableObject {
     @Published var portStatusText: String?
     @Published var portStatusIsError: Bool = false
 
-    func dismissKeyboardAndCancelTempOverride() {
+    // 记录“连接”与“保存”按钮的全局屏幕区域，防止窗口级失焦监听抢先重置正在提交的输入
+    var connectButtonGlobalFrame: CGRect = .zero
+    var savePortButtonGlobalFrame: CGRect = .zero
+
+    func dismissKeyboardAndCancelTempOverride(revertPort: Bool = true) {
         focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if swipedPeerId != nil {
@@ -60,7 +64,62 @@ final class MainTabUIState: ObservableObject {
             ipInput = savedLockedIp
             codeInput = savedLockedCode
         }
+        if revertPort {
+            let currentPortStr = String(TransferManager.shared.listenPort)
+            if portInput != currentPortStr {
+                portInput = currentPortStr
+            }
+        }
     }
+}
+
+// 窗口级点击空白收起键盘与还原未保存输入监听器（不阻塞正常点击传递）
+private final class WindowInputDismissRecognizer: UIGestureRecognizer {
+    var onShouldDismiss: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+    }
+
+    private func isTouchInsideTextField(_ view: UIView?) -> Bool {
+        var cur = view
+        while let v = cur {
+            if v is UITextField || v is UITextView {
+                return true
+            }
+            cur = v.superview
+        }
+        return false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard let touch = touches.first else {
+            state = .failed
+            return
+        }
+        if isTouchInsideTextField(touch.view) {
+            state = .failed
+            return
+        }
+        let globalPt = touch.location(in: nil)
+        let uiState = MainTabUIState.shared
+        if (!uiState.connectButtonGlobalFrame.isEmpty && uiState.connectButtonGlobalFrame.contains(globalPt)) ||
+           (!uiState.savePortButtonGlobalFrame.isEmpty && uiState.savePortButtonGlobalFrame.contains(globalPt)) {
+            state = .failed
+            return
+        }
+        onShouldDismiss?()
+        state = .failed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
 }
 
 // MARK: - 原生 UITabBarController + 硬件级交互式左右滑动切页引擎
@@ -128,6 +187,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var panStartIdx = 0
     private var isAnimatingTransition = false
     private var tabBarPanStartIdx = 0
+    private var windowDismissRecognizer: WindowInputDismissRecognizer?
 
     var isTransitioningTab: Bool {
         return isInteractivePanning || isAnimatingTransition
@@ -137,6 +197,16 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         let gr = UIPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
         gr.delegate = self
         gr.cancelsTouchesInView = true
+        return gr
+    }()
+
+    // 任意页面上下滚动或左右滑动开始时，立即关闭键盘并还原未保存输入框
+    private lazy var scrollDismissPanRecognizer: UIPanGestureRecognizer = {
+        let gr = UIPanGestureRecognizer(target: self, action: #selector(handleScrollDismissPan(_:)))
+        gr.delegate = self
+        gr.cancelsTouchesInView = false
+        gr.delaysTouchesBegan = false
+        gr.delaysTouchesEnded = false
         return gr
     }()
 
@@ -180,6 +250,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         selectedIndex = MainTabUIState.shared.selectedTab
 
         view.addGestureRecognizer(pagePanRecognizer)
+        view.addGestureRecognizer(scrollDismissPanRecognizer)
 
         // iOS 14~25 原生 UITabBar 补充按住左右滑动切换页面（iOS 26+ 使用系统原生液态玻璃滑动交互）
         if #unavailable(iOS 26.0) {
@@ -188,6 +259,34 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             barPan.delegate = self
             tabBar.addGestureRecognizer(barPan)
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        installWindowDismissMonitor()
+    }
+
+    deinit {
+        if let gr = windowDismissRecognizer {
+            gr.view?.removeGestureRecognizer(gr)
+        }
+    }
+
+    private func installWindowDismissMonitor() {
+        guard let win = view.window else { return }
+        if let existing = windowDismissRecognizer {
+            if existing.view !== win {
+                existing.view?.removeGestureRecognizer(existing)
+                win.addGestureRecognizer(existing)
+            }
+            return
+        }
+        let gr = WindowInputDismissRecognizer(target: nil, action: nil)
+        gr.onShouldDismiss = {
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+        }
+        win.addGestureRecognizer(gr)
+        windowDismissRecognizer = gr
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
@@ -243,6 +342,9 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === scrollDismissPanRecognizer {
+            return true
+        }
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         let v = pan.velocity(in: pan.view)
         guard abs(v.x) > abs(v.y) * 1.35 else { return false }
@@ -264,11 +366,24 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         return true
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === scrollDismissPanRecognizer || otherGestureRecognizer === scrollDismissPanRecognizer {
+            return true
+        }
+        return false
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === pagePanRecognizer && otherGestureRecognizer.view is SwipeCardContainerView {
             return true
         }
         return false
+    }
+
+    @objc private func handleScrollDismissPan(_ gr: UIPanGestureRecognizer) {
+        if gr.state == .began {
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+        }
     }
 
     @objc private func handlePagePan(_ gr: UIPanGestureRecognizer) {
@@ -343,6 +458,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         guard count > 0, tabBar.bounds.width > 0 else { return }
         switch gr.state {
         case .began:
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
             tabBarPanStartIdx = selectedIndex
         case .changed:
             let pt = gr.location(in: tabBar)
@@ -603,12 +719,14 @@ private struct HomeTabView: View {
                 .clipped()
 
                 Button("连接") {
+                    let targetIp = uiState.ipInput.trimmingCharacters(in: .whitespaces)
+                    let targetCode = uiState.codeInput.trimmingCharacters(in: .whitespaces)
                     uiState.focusCodeField = false
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     mgr.connectToPeer(
-                        ip: uiState.ipInput.trimmingCharacters(in: .whitespaces),
+                        ip: targetIp,
                         port: mgr.listenPort,
-                        pairCode: uiState.codeInput.trimmingCharacters(in: .whitespaces),
+                        pairCode: targetCode,
                         isFreshPair: true
                     )
                 }
@@ -619,6 +737,15 @@ private struct HomeTabView: View {
                 .foregroundColor(.white)
                 .cornerRadius(8)
                 .disabled(isInputsLocked)
+                .background(
+                    GeometryReader { geo -> Color in
+                        let rect = geo.frame(in: .global)
+                        DispatchQueue.main.async {
+                            uiState.connectButtonGlobalFrame = rect
+                        }
+                        return Color.clear
+                    }
+                )
             }
 
             // 操作按钮栏（左右各占屏幕一半宽度）
@@ -673,7 +800,7 @@ private struct HomeTabView: View {
                             .lineLimit(1)
                         Spacer()
                         if fallbackCount > 0 {
-                            Button("导出(\(fallbackCount))") {
+                            Button("导出(\(String(fallbackCount)))") {
                                 exportPendingFallbackFiles()
                             }
                             .font(.caption.weight(.semibold))
@@ -752,7 +879,7 @@ private struct HomeTabView: View {
                                             uiState.isTempFillOverride = true
                                         }
                                         uiState.ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
-                                            ? "\(d.ip):\(d.port)"
+                                            ? "\(d.ip):\(String(d.port))"
                                             : d.ip
                                         uiState.codeInput = ""
                                         uiState.focusCodeField = true
@@ -845,13 +972,6 @@ private struct HomeTabView: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
-        .background(
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    uiState.dismissKeyboardAndCancelTempOverride()
-                }
-        )
     }
 }
 
@@ -904,29 +1024,30 @@ private struct SettingsTabView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("监听端口号")
                                     .font(.subheadline.weight(.semibold))
-                                Text("默认 \(Constants.DEFAULT_PORT)（范围 1024-65535）")
+                                Text("默认 \(String(Constants.DEFAULT_PORT))（范围 1024-65535）")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                             Spacer()
-                            TextField("\(Constants.DEFAULT_PORT)", text: $uiState.portInput)
+                            TextField(String(Constants.DEFAULT_PORT), text: $uiState.portInput)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
                                 .keyboardType(.numberPad)
                                 .multilineTextAlignment(.center)
                                 .frame(width: 78)
 
                             Button("保存") {
-                                uiState.dismissKeyboardAndCancelTempOverride()
                                 let trimmed = uiState.portInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard let p = UInt16(trimmed), p >= 1024, p <= 65535 else {
                                     uiState.portStatusIsError = true
                                     uiState.portStatusText = "端口号无效，请输入 1024 ~ 65535 之间的数字"
+                                    uiState.dismissKeyboardAndCancelTempOverride(revertPort: false)
                                     return
                                 }
                                 if mgr.updateListenPort(p) {
                                     uiState.portStatusIsError = false
-                                    uiState.portStatusText = "已保存并监听端口 \(p)"
+                                    uiState.portStatusText = "已保存并监听端口 \(String(p))"
                                 }
+                                uiState.dismissKeyboardAndCancelTempOverride(revertPort: true)
                             }
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 14)
@@ -934,6 +1055,15 @@ private struct SettingsTabView: View {
                             .background(Color.accentColor)
                             .foregroundColor(.white)
                             .cornerRadius(8)
+                            .background(
+                                GeometryReader { geo -> Color in
+                                    let rect = geo.frame(in: .global)
+                                    DispatchQueue.main.async {
+                                        uiState.savePortButtonGlobalFrame = rect
+                                    }
+                                    return Color.clear
+                                }
+                            )
                         }
 
                         if let status = uiState.portStatusText {
@@ -987,13 +1117,10 @@ private struct SettingsTabView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            Color(.systemBackground)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    uiState.dismissKeyboardAndCancelTempOverride()
-                }
-        )
+        .background(Color(.systemBackground))
+        .onDisappear {
+            uiState.savePortButtonGlobalFrame = .zero
+        }
     }
 }
 
@@ -1011,7 +1138,7 @@ struct ContentView: View {
         guard !uiState.isTempFillOverride else { return }
         if let active = activeConnectedPeers.first {
             uiState.ipInput = (active.port > 0 && active.port != Constants.DEFAULT_PORT)
-                ? "\(active.ip):\(active.port)"
+                ? "\(active.ip):\(String(active.port))"
                 : active.ip
             if !active.pairCode.isEmpty {
                 uiState.codeInput = active.pairCode
@@ -1111,7 +1238,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            uiState.portInput = "\(mgr.listenPort)"
+            uiState.portInput = String(mgr.listenPort)
             UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn
             mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
