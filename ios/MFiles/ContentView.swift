@@ -19,177 +19,37 @@ private enum TopVCNavigator {
     }
 }
 
-// 为 iOS 14~25 原生 UITabBar 补充按住左右滑动切换标签页能力（iOS 26+ 使用系统自带液态玻璃滑动交互）
-private struct TabBarSwipeBridge: UIViewRepresentable {
-    @Binding var selectedTab: Int
-    var tabCount: Int = 4
+// MARK: - 跨页面共享界面状态
+final class MainTabUIState: ObservableObject {
+    static let shared = MainTabUIState()
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selectedTab: $selectedTab, tabCount: tabCount)
-    }
+    @Published var selectedTab: Int = 0
+    @Published var isSwipingPeerRow: Bool = false
+    @Published var swipedPeerId: String?
 
-    func makeUIView(context: Context) -> BridgeProbeView {
-        let v = BridgeProbeView()
-        v.onWindowAttached = { [weak coordinator = context.coordinator] probe in
-            coordinator?.attachToTabBar(from: probe)
-        }
-        return v
-    }
-
-    func updateUIView(_ uiView: BridgeProbeView, context: Context) {
-        context.coordinator.selectedTab = $selectedTab
-        context.coordinator.attachToTabBar(from: uiView)
-    }
-
-    final class BridgeProbeView: UIView {
-        var onWindowAttached: ((UIView) -> Void)?
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window != nil {
-                DispatchQueue.main.async {
-                    self.onWindowAttached?(self)
-                }
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var selectedTab: Binding<Int>
-        let tabCount: Int
-        private weak var attachedTabBar: UITabBar?
-        private var startTab: Int = 0
-
-        init(selectedTab: Binding<Int>, tabCount: Int) {
-            self.selectedTab = selectedTab
-            self.tabCount = tabCount
-        }
-
-        func attachToTabBar(from probe: UIView) {
-            // iOS 26+ 原生液态玻璃 TabBar 已自带手指拖动切换交互
-            if #available(iOS 26.0, *) { return }
-            guard let tabBar = findTabBar(from: probe), attachedTabBar !== tabBar else { return }
-            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTabBarPan(_:)))
-            pan.cancelsTouchesInView = false
-            pan.delegate = self
-            tabBar.addGestureRecognizer(pan)
-            attachedTabBar = tabBar
-        }
-
-        private func findTabBar(from view: UIView) -> UITabBar? {
-            var responder: UIResponder? = view
-            while let cur = responder {
-                if let tbc = cur as? UITabBarController {
-                    return tbc.tabBar
-                }
-                responder = cur.next
-            }
-            guard let root = view.window?.rootViewController else { return nil }
-            return searchTabBar(in: root.view)
-        }
-
-        private func searchTabBar(in root: UIView?) -> UITabBar? {
-            guard let root = root else { return nil }
-            if let tb = root as? UITabBar { return tb }
-            for sub in root.subviews {
-                if let found = searchTabBar(in: sub) { return found }
-            }
-            return nil
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
-            let v = pan.velocity(in: pan.view)
-            return abs(v.x) > abs(v.y) * 1.2
-        }
-
-        @objc private func handleTabBarPan(_ gr: UIPanGestureRecognizer) {
-            guard let bar = gr.view, bar.bounds.width > 0 else { return }
-            switch gr.state {
-            case .began:
-                startTab = selectedTab.wrappedValue
-            case .changed:
-                let pt = gr.location(in: bar)
-                let idx = Int((pt.x / bar.bounds.width) * CGFloat(tabCount)).clamped(to: 0...(tabCount - 1))
-                if idx != selectedTab.wrappedValue {
-                    let gen = UIImpactFeedbackGenerator(style: .light)
-                    gen.impactOccurred()
-                    selectedTab.wrappedValue = idx
-                }
-            case .ended:
-                if selectedTab.wrappedValue == startTab {
-                    let dx = gr.translation(in: bar).x
-                    if abs(dx) > 24 {
-                        let next = dx < 0
-                            ? min(selectedTab.wrappedValue + 1, tabCount - 1)
-                            : max(selectedTab.wrappedValue - 1, 0)
-                        if next != selectedTab.wrappedValue {
-                            let gen = UIImpactFeedbackGenerator(style: .light)
-                            gen.impactOccurred()
-                            selectedTab.wrappedValue = next
-                        }
-                    }
-                }
-            default:
-                break
-            }
-        }
-    }
-}
-
-private extension Int {
-    func clamped(to range: ClosedRange<Int>) -> Int {
-        return Swift.min(Swift.max(self, range.lowerBound), range.upperBound)
-    }
-}
-
-struct ContentView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var mgr = TransferManager.shared
-    @ObservedObject private var storage = StorageManager.shared
-
-    @State private var selectedTab: Int = 0
-    @State private var pageDragOffset: CGFloat = 0
-    @State private var isPageDragging: Bool = false
-    @State private var isSwipingPeerRow = false
-
-    // 设置页：监听端口号输入状态
-    @State private var portInput: String = ""
-    @State private var portStatusText: String?
-    @State private var portStatusIsError: Bool = false
-
-    @State private var ipInput = ""
-    @State private var codeInput = ""
-    @State private var focusCodeField = false
-    @State private var showFilePicker = false
-    @State private var showTargetSheet = false
-    @State private var showZoomedQr = false
-    @State private var showLcSetupAlert = false
-    @State private var hasCheckedLcOnLaunch = false
-    @State private var pendingUrls: [URL] = []
-    @State private var pendingClip: String?
-    @State private var selectedTargetIds: Set<String> = []
-    @State private var swipedPeerId: String?
+    @Published var ipInput: String = ""
+    @Published var codeInput: String = ""
+    @Published var focusCodeField: Bool = false
+    @Published var showFilePicker: Bool = false
+    @Published var showTargetSheet: Bool = false
+    @Published var showZoomedQr: Bool = false
+    @Published var showLcSetupAlert: Bool = false
+    @Published var hasCheckedLcOnLaunch: Bool = false
+    @Published var pendingUrls: [URL] = []
+    @Published var pendingClip: String?
+    @Published var selectedTargetIds: Set<String> = []
 
     // 已连接设备时点击“填入”的临时编辑覆盖状态
-    @State private var isTempFillOverride = false
-    @State private var savedLockedIp = ""
-    @State private var savedLockedCode = ""
+    @Published var isTempFillOverride: Bool = false
+    var savedLockedIp: String = ""
+    var savedLockedCode: String = ""
 
-    private var activeConnectedPeers: [PeerInfo] {
-        mgr.savedPeers.filter { $0.connected }
-    }
+    // 设置页：监听端口号
+    @Published var portInput: String = ""
+    @Published var portStatusText: String?
+    @Published var portStatusIsError: Bool = false
 
-    private var isInputsLocked: Bool {
-        !activeConnectedPeers.isEmpty && !isTempFillOverride
-    }
-
-    private var connectedPeerHighlightColor: Color {
-        colorScheme == .dark
-            ? Color(red: 0.28, green: 0.76, blue: 1.0)
-            : Color(red: 0.0, green: 0.44, blue: 0.85)
-    }
-
-    private func dismissKeyboardAndCancelTempOverride() {
+    func dismissKeyboardAndCancelTempOverride() {
         focusCodeField = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if swipedPeerId != nil {
@@ -201,21 +61,331 @@ struct ContentView: View {
             codeInput = savedLockedCode
         }
     }
+}
 
-    private func syncInputsWithConnectionState() {
-        guard !isTempFillOverride else { return }
-        if let active = activeConnectedPeers.first {
-            ipInput = (active.port > 0 && active.port != Constants.DEFAULT_PORT)
-                ? "\(active.ip):\(active.port)"
-                : active.ip
-            if !active.pairCode.isEmpty {
-                codeInput = active.pairCode
+// MARK: - 原生 UITabBarController + 硬件级交互式左右滑动切页引擎
+private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+    let isMovingRight: Bool
+    let isInteractive: Bool
+
+    init(isMovingRight: Bool, isInteractive: Bool) {
+        self.isMovingRight = isMovingRight
+        self.isInteractive = isInteractive
+    }
+
+    func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
+        return 0.26
+    }
+
+    func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
+        guard let fromView = transitionContext.view(forKey: .from),
+              let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
+            return
+        }
+
+        let container = transitionContext.containerView
+        let width = container.bounds.width
+        let offset = isMovingRight ? width : -width
+
+        UIView.performWithoutAnimation {
+            fromView.frame = container.bounds
+            toView.frame = container.bounds
+            container.addSubview(toView)
+            // 先完成目标页静态布局，再施加整页平移变换，防止内部按钮/文本在切换时各自飞动
+            toView.setNeedsLayout()
+            toView.layoutIfNeeded()
+            toView.transform = CGAffineTransform(translationX: offset, y: 0)
+        }
+
+        let duration = transitionDuration(using: transitionContext)
+        let options: UIView.AnimationOptions = isInteractive ? [.curveLinear] : [.curveEaseOut]
+
+        UIView.animate(withDuration: duration, delay: 0, options: options, animations: {
+            fromView.transform = CGAffineTransform(translationX: -offset, y: 0)
+            toView.transform = .identity
+        }, completion: { _ in
+            let cancelled = transitionContext.transitionWasCancelled
+            fromView.transform = .identity
+            toView.transform = .identity
+            if cancelled {
+                toView.removeFromSuperview()
+            } else {
+                fromView.removeFromSuperview()
             }
+            transitionContext.completeTransition(!cancelled)
+        })
+    }
+}
+
+private final class NativeMainTabBarController: UITabBarController, UITabBarControllerDelegate, UIGestureRecognizerDelegate {
+    private var interactiveTransition: UIPercentDrivenInteractiveTransition?
+    private var isInteractivePanning = false
+    private var panDirectionRight = true
+    private var isAnimatingTransition = false
+    private var tabBarPanStartIdx = 0
+
+    private lazy var pagePanRecognizer: UIPanGestureRecognizer = {
+        let gr = UIPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
+        gr.delegate = self
+        gr.cancelsTouchesInView = true
+        return gr
+    }()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        delegate = self
+
+        let homeVC = UIHostingController(rootView: HomeTabView())
+        homeVC.tabBarItem = UITabBarItem(
+            title: "主页",
+            image: UIImage(systemName: "house"),
+            selectedImage: UIImage(systemName: "house.fill")
+        )
+        homeVC.tabBarItem.tag = 0
+
+        let filesVC = UIHostingController(rootView: FilesTabView())
+        filesVC.tabBarItem = UITabBarItem(
+            title: "文件",
+            image: UIImage(systemName: "folder"),
+            selectedImage: UIImage(systemName: "folder.fill")
+        )
+        filesVC.tabBarItem.tag = 1
+
+        let historyVC = UIHostingController(rootView: HistoryTabView())
+        historyVC.tabBarItem = UITabBarItem(
+            title: "历史",
+            image: UIImage(systemName: "clock.arrow.circlepath"),
+            selectedImage: UIImage(systemName: "clock.arrow.circlepath")
+        )
+        historyVC.tabBarItem.tag = 2
+
+        let settingsVC = UIHostingController(rootView: SettingsTabView())
+        settingsVC.tabBarItem = UITabBarItem(
+            title: "设置",
+            image: UIImage(systemName: "gearshape"),
+            selectedImage: UIImage(systemName: "gearshape.fill")
+        )
+        settingsVC.tabBarItem.tag = 3
+
+        viewControllers = [homeVC, filesVC, historyVC, settingsVC]
+        selectedIndex = MainTabUIState.shared.selectedTab
+
+        view.addGestureRecognizer(pagePanRecognizer)
+
+        // iOS 14~25 原生 UITabBar 补充按住左右滑动切换页面（iOS 26+ 使用系统原生液态玻璃滑动交互）
+        if #unavailable(iOS 26.0) {
+            let barPan = UIPanGestureRecognizer(target: self, action: #selector(handleTabBarPan(_:)))
+            barPan.cancelsTouchesInView = false
+            barPan.delegate = self
+            tabBar.addGestureRecognizer(barPan)
         }
     }
 
+    func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+        let idx = tabBarController.selectedIndex
+        if MainTabUIState.shared.selectedTab != idx {
+            MainTabUIState.shared.selectedTab = idx
+        }
+        MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+    }
+
+    func tabBarController(
+        _ tabBarController: UITabBarController,
+        animationControllerForTransitionFrom fromVC: UIViewController,
+        to toVC: UIViewController
+    ) -> UIViewControllerAnimatedTransitioning? {
+        guard isInteractivePanning,
+              let vcs = viewControllers,
+              let fromIdx = vcs.firstIndex(of: fromVC),
+              let toIdx = vcs.firstIndex(of: toVC) else {
+            return nil
+        }
+        return SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: true)
+    }
+
+    func tabBarController(
+        _ tabBarController: UITabBarController,
+        interactionControllerFor animationController: UIViewControllerAnimatedTransitioning
+    ) -> UIViewControllerInteractiveTransitioning? {
+        return isInteractivePanning ? interactiveTransition : nil
+    }
+
+    private func isPointInsideSwipeCard(_ pointInRoot: CGPoint) -> Bool {
+        var cur: UIView? = view.hitTest(pointInRoot, with: nil)
+        while let v = cur {
+            if v is SwipeCardContainerView {
+                return true
+            }
+            cur = v.superview
+        }
+        return false
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+        let v = pan.velocity(in: pan.view)
+        guard abs(v.x) > abs(v.y) * 1.35 else { return false }
+
+        if pan === pagePanRecognizer {
+            guard !isAnimatingTransition else { return false }
+            let uiState = MainTabUIState.shared
+            if uiState.isSwipingPeerRow || uiState.swipedPeerId != nil {
+                return false
+            }
+            let loc = pan.location(in: view)
+            if tabBar.frame.contains(loc) || isPointInsideSwipeCard(loc) {
+                return false
+            }
+            let count = viewControllers?.count ?? 4
+            if selectedIndex == 0 && v.x > 0 { return false }
+            if selectedIndex == count - 1 && v.x < 0 { return false }
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === pagePanRecognizer && otherGestureRecognizer.view is SwipeCardContainerView {
+            return true
+        }
+        return false
+    }
+
+    @objc private func handlePagePan(_ gr: UIPanGestureRecognizer) {
+        let width = max(view.bounds.width, 1)
+        let tx = gr.translation(in: view).x
+        let vx = gr.velocity(in: view).x
+        let count = viewControllers?.count ?? 4
+
+        switch gr.state {
+        case .began:
+            let movingRight = (tx < 0) || (tx == 0 && vx < 0)
+            let targetIdx = movingRight ? selectedIndex + 1 : selectedIndex - 1
+            guard targetIdx >= 0 && targetIdx < count else { return }
+
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+            panDirectionRight = movingRight
+            isInteractivePanning = true
+            isAnimatingTransition = true
+
+            let driver = UIPercentDrivenInteractiveTransition()
+            driver.completionCurve = .easeOut
+            interactiveTransition = driver
+            selectedIndex = targetIdx
+
+        case .changed:
+            guard isInteractivePanning, let driver = interactiveTransition else { return }
+            let rawProgress = panDirectionRight ? (-tx / width) : (tx / width)
+            let clamped = min(max(rawProgress, 0.001), 0.999)
+            driver.update(clamped)
+
+        case .ended, .cancelled:
+            guard isInteractivePanning, let driver = interactiveTransition else {
+                isInteractivePanning = false
+                isAnimatingTransition = false
+                return
+            }
+            let rawProgress = panDirectionRight ? (-tx / width) : (tx / width)
+            let directionalVelocity = panDirectionRight ? -vx : vx
+            let shouldFinish = (gr.state == .ended) && (rawProgress > 0.24 || directionalVelocity > 320)
+
+            driver.completionSpeed = 1.0
+            if shouldFinish {
+                let gen = UIImpactFeedbackGenerator(style: .light)
+                gen.impactOccurred()
+                driver.finish()
+            } else {
+                driver.cancel()
+            }
+
+            let finalIdx = selectedIndex
+            isInteractivePanning = false
+            interactiveTransition = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                self.isAnimatingTransition = false
+                if MainTabUIState.shared.selectedTab != self.selectedIndex {
+                    MainTabUIState.shared.selectedTab = self.selectedIndex
+                } else if MainTabUIState.shared.selectedTab != finalIdx {
+                    MainTabUIState.shared.selectedTab = finalIdx
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    @objc private func handleTabBarPan(_ gr: UIPanGestureRecognizer) {
+        let count = viewControllers?.count ?? 4
+        guard count > 0, tabBar.bounds.width > 0 else { return }
+        switch gr.state {
+        case .began:
+            tabBarPanStartIdx = selectedIndex
+        case .changed:
+            let pt = gr.location(in: tabBar)
+            let idx = min(max(Int((pt.x / tabBar.bounds.width) * CGFloat(count)), 0), count - 1)
+            if idx != selectedIndex {
+                let gen = UIImpactFeedbackGenerator(style: .light)
+                gen.impactOccurred()
+                selectedIndex = idx
+                MainTabUIState.shared.selectedTab = idx
+            }
+        case .ended:
+            if selectedIndex == tabBarPanStartIdx {
+                let dx = gr.translation(in: tabBar).x
+                if abs(dx) > 24 {
+                    let next = dx < 0 ? min(selectedIndex + 1, count - 1) : max(selectedIndex - 1, 0)
+                    if next != selectedIndex {
+                        let gen = UIImpactFeedbackGenerator(style: .light)
+                        gen.impactOccurred()
+                        selectedIndex = next
+                        MainTabUIState.shared.selectedTab = next
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+}
+
+private struct NativeMainTabContainer: UIViewControllerRepresentable {
+    @Binding var selectedTab: Int
+
+    func makeUIViewController(context: Context) -> NativeMainTabBarController {
+        return NativeMainTabBarController()
+    }
+
+    func updateUIViewController(_ uiViewController: NativeMainTabBarController, context: Context) {
+        if uiViewController.selectedIndex != selectedTab {
+            uiViewController.selectedIndex = selectedTab
+        }
+    }
+}
+
+// MARK: - 第 1 页：主页
+private struct HomeTabView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var mgr = TransferManager.shared
+    @ObservedObject private var storage = StorageManager.shared
+    @ObservedObject private var uiState = MainTabUIState.shared
+
+    private var activeConnectedPeers: [PeerInfo] {
+        mgr.savedPeers.filter { $0.connected }
+    }
+
+    private var isInputsLocked: Bool {
+        !activeConnectedPeers.isEmpty && !uiState.isTempFillOverride
+    }
+
+    private var connectedPeerHighlightColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.28, green: 0.76, blue: 1.0)
+            : Color(red: 0.0, green: 0.44, blue: 0.85)
+    }
+
     private func confirmDeletePeerNative(_ target: PeerInfo) {
-        dismissKeyboardAndCancelTempOverride()
+        uiState.dismissKeyboardAndCancelTempOverride()
         guard let presenter = TopVCNavigator.topMostViewController() else {
             mgr.forgetPeer(target.deviceId)
             return
@@ -233,7 +403,7 @@ struct ContentView: View {
     }
 
     private func presentAboutNative() {
-        dismissKeyboardAndCancelTempOverride()
+        uiState.dismissKeyboardAndCancelTempOverride()
         guard let presenter = TopVCNavigator.topMostViewController() else { return }
         var hostVC: UIHostingController<AboutSheetView>?
         let aboutView = AboutSheetView(onClose: {
@@ -246,7 +416,7 @@ struct ContentView: View {
     }
 
     private func presentNativeFolderPicker() {
-        dismissKeyboardAndCancelTempOverride()
+        uiState.dismissKeyboardAndCancelTempOverride()
         NativeFolderPicker.shared.present(
             onPicked: { url in
                 if storage.saveAuthorizedRootFolder(url) {
@@ -276,16 +446,16 @@ struct ContentView: View {
     }
 
     private func presentQrScannerNative() {
-        dismissKeyboardAndCancelTempOverride()
+        uiState.dismissKeyboardAndCancelTempOverride()
         guard let presenter = TopVCNavigator.topMostViewController() else { return }
         var hostVC: UIHostingController<QrScannerSheet>?
         let scannerView = QrScannerSheet(
             onScanned: { rawCode in
                 hostVC?.dismiss(animated: true) {
                     if let info = mgr.decodeEncryptedQrPayload(rawCode) {
-                        isTempFillOverride = false
-                        ipInput = info.ip
-                        codeInput = info.pairCode
+                        uiState.isTempFillOverride = false
+                        uiState.ipInput = info.ip
+                        uiState.codeInput = info.pairCode
                         mgr.log("扫码识别成功：\(info.name.isEmpty ? info.ip : info.name) (\(info.ip):\(String(info.port)))")
                         mgr.connectToPeer(ip: info.ip, port: info.port, pairCode: info.pairCode, isFreshPair: true)
                     } else {
@@ -303,583 +473,548 @@ struct ContentView: View {
         presenter.present(vc, animated: true, completion: nil)
     }
 
-    // 为任意页面包裹无回弹抽搐的左右滑动切页容器
-    private func swipeablePage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        let pageContent = content()
-        return GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            pageContent
-                .frame(width: w, height: geo.size.height)
-                .offset(x: pageDragOffset)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 22, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard !isSwipingPeerRow, swipedPeerId == nil else { return }
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-                            if !isPageDragging {
-                                guard abs(dx) > abs(dy) * 1.45 else { return }
-                                isPageDragging = true
-                            }
-                            let atStart = (selectedTab == 0 && dx > 0)
-                            let atEnd = (selectedTab == 3 && dx < 0)
-                            pageDragOffset = (atStart || atEnd) ? dx * 0.22 : dx
-                        }
-                        .onEnded { value in
-                            guard isPageDragging else { return }
-                            let dx = value.translation.width
-                            let predicted = value.predictedEndTranslation.width
-                            var nextTab = selectedTab
-                            if dx < -w * 0.22 || predicted < -w * 0.45 {
-                                nextTab = min(selectedTab + 1, 3)
-                            } else if dx > w * 0.22 || predicted > w * 0.45 {
-                                nextTab = max(selectedTab - 1, 0)
-                            }
-                            if nextTab != selectedTab {
-                                dismissKeyboardAndCancelTempOverride()
-                                let gen = UIImpactFeedbackGenerator(style: .light)
-                                gen.impactOccurred()
-                                // 从进入方向滑入目标页，避免回弹重播
-                                let incomingOffset: CGFloat = (nextTab > selectedTab) ? w * 0.35 : -w * 0.35
-                                selectedTab = nextTab
-                                pageDragOffset = incomingOffset
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    pageDragOffset = 0
-                                    isPageDragging = false
-                                }
-                            } else {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                                    pageDragOffset = 0
-                                    isPageDragging = false
-                                }
-                            }
-                        }
-                )
+    private func dispatchSend(urls: [URL], clip: String?) {
+        let active = mgr.connectedPeers()
+        if active.isEmpty {
+            mgr.log("当前无已连接设备，请先配对连接")
+            StorageManager.shared.cleanupTempFileUrls(urls)
+            return
         }
+        if active.count == 1 {
+            if !urls.isEmpty { mgr.sendFiles(urls: urls, targetIds: [active[0].deviceId]) }
+            if let c = clip { mgr.sendClipboard(text: c, targetIds: [active[0].deviceId]) }
+            return
+        }
+        uiState.pendingUrls = urls
+        uiState.pendingClip = clip
+        uiState.selectedTargetIds = Set(active.map { $0.deviceId })
+        uiState.showTargetSheet = true
     }
 
-    // MARK: - 第 1 页：主页
-    private var homePageView: some View {
-        swipeablePage {
-            VStack(spacing: 10) {
-                // 顶部信息卡片：左侧二维码 + 中间设备名/IP/配对码 + 右侧扫码图标与「关于」入口
-                HStack(alignment: .center, spacing: 10) {
-                    if let qr = mgr.cachedQrImage {
-                        Image(uiImage: qr)
-                            .resizable()
-                            .interpolation(.none)
-                            .frame(width: 88, height: 88)
-                            .cornerRadius(6)
-                            .onTapGesture {
-                                dismissKeyboardAndCancelTempOverride()
-                                showZoomedQr = true
-                            }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        SeamlessDeviceNameField(
-                            placeholder: "设备名称",
-                            text: Binding(
-                                get: { mgr.deviceName },
-                                set: { mgr.previewDeviceName($0) }
-                            ),
-                            onCommit: {
-                                mgr.commitDeviceName()
-                            }
-                        )
-                        .frame(height: 22)
-                        .clipped()
-
-                        Text(mgr.localIpDisplay)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(2)
-
-                        Text("配对码：\(mgr.identity.pairCode)")
-                            .font(.headline)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-
-                    VStack(alignment: .trailing, spacing: 8) {
-                        Button {
-                            presentQrScannerNative()
-                        } label: {
-                            Image("btn_scan")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 44, height: 44)
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                if let qr = mgr.cachedQrImage {
+                    Image(uiImage: qr)
+                        .resizable()
+                        .interpolation(.none)
+                        .frame(width: 88, height: 88)
+                        .cornerRadius(6)
+                        .onTapGesture {
+                            uiState.dismissKeyboardAndCancelTempOverride()
+                            uiState.showZoomedQr = true
                         }
-
-                        Spacer(minLength: 0)
-
-                        Button {
-                            presentAboutNative()
-                        } label: {
-                            Text("关于")
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(.accentColor)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Color(.tertiarySystemFill))
-                                .cornerRadius(12)
-                        }
-                    }
-                    .frame(height: 88)
                 }
-                .padding(10)
-                .background(Color(.secondarySystemBackground))
-                .cornerRadius(8)
 
-                // 连接输入栏
-                HStack(spacing: 10) {
-                    TextField("目标 IP 地址", text: $ipInput)
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                        .keyboardType(.numbersAndPunctuation)
-                        .disabled(isInputsLocked)
-                        .frame(minWidth: 0, maxWidth: .infinity)
-
-                    FocusableNumberField(
-                        placeholder: "6位配对码",
-                        text: $codeInput,
-                        isFocused: $focusCodeField,
-                        isEnabled: !isInputsLocked
+                VStack(alignment: .leading, spacing: 4) {
+                    SeamlessDeviceNameField(
+                        placeholder: "设备名称",
+                        text: Binding(
+                            get: { mgr.deviceName },
+                            set: { mgr.previewDeviceName($0) }
+                        ),
+                        onCommit: {
+                            mgr.commitDeviceName()
+                        }
                     )
-                    .frame(width: 96, height: 34)
+                    .frame(height: 22)
                     .clipped()
 
-                    Button("连接") {
-                        focusCodeField = false
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                        mgr.connectToPeer(
-                            ip: ipInput.trimmingCharacters(in: .whitespaces),
-                            port: mgr.listenPort,
-                            pairCode: codeInput.trimmingCharacters(in: .whitespaces),
-                            isFreshPair: true
+                    Text(mgr.localIpDisplay)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+
+                    Text("配对码：\(mgr.identity.pairCode)")
+                        .font(.headline)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+
+                VStack(alignment: .trailing, spacing: 8) {
+                    Button {
+                        presentQrScannerNative()
+                    } label: {
+                        Image("btn_scan")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 44, height: 44)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        presentAboutNative()
+                    } label: {
+                        Text("关于")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color(.tertiarySystemFill))
+                            .cornerRadius(12)
+                    }
+                }
+                .frame(height: 88)
+            }
+            .padding(10)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(8)
+
+            // 连接输入栏
+            HStack(spacing: 10) {
+                TextField("目标 IP 地址", text: $uiState.ipInput)
+                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                    .keyboardType(.numbersAndPunctuation)
+                    .disabled(isInputsLocked)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+
+                FocusableNumberField(
+                    placeholder: "6位配对码",
+                    text: $uiState.codeInput,
+                    isFocused: $uiState.focusCodeField,
+                    isEnabled: !isInputsLocked
+                )
+                .frame(width: 96, height: 34)
+                .clipped()
+
+                Button("连接") {
+                    uiState.focusCodeField = false
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    mgr.connectToPeer(
+                        ip: uiState.ipInput.trimmingCharacters(in: .whitespaces),
+                        port: mgr.listenPort,
+                        pairCode: uiState.codeInput.trimmingCharacters(in: .whitespaces),
+                        isFreshPair: true
+                    )
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(width: 68)
+                .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
+                .foregroundColor(.white)
+                .cornerRadius(8)
+                .disabled(isInputsLocked)
+            }
+
+            // 操作按钮栏（左右各占屏幕一半宽度）
+            HStack(spacing: 10) {
+                Button {
+                    uiState.dismissKeyboardAndCancelTempOverride()
+                    uiState.showFilePicker = true
+                } label: {
+                    Text("传送文件")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.accentColor)
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                }
+                .sheet(isPresented: $uiState.showFilePicker) {
+                    MultiFilePicker { urls in
+                        dispatchSend(urls: urls, clip: nil)
+                    }
+                }
+
+                Button {
+                    uiState.dismissKeyboardAndCancelTempOverride()
+                    let txt = UIPasteboard.general.string ?? ""
+                    if txt.isEmpty {
+                        mgr.log("当前剪贴板无文本内容")
+                    } else {
+                        dispatchSend(urls: [], clip: txt)
+                    }
+                } label: {
+                    Text("传送剪贴板")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(.accentColor)
+                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
                         )
+                }
+            }
+
+            // LiveContainer 专属目录状态与一次性提示栏（原生环境不显示）
+            if storage.isLiveContainer {
+                if !storage.hasValidAuthorizedFolder {
+                    let fallbackCount = storage.getPendingFallbackFiles().count
+                    HStack(spacing: 8) {
+                        Text("LC 容器：未绑定「文件」保存目录")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                        Spacer()
+                        if fallbackCount > 0 {
+                            Button("导出(\(fallbackCount))") {
+                                exportPendingFallbackFiles()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundColor(.accentColor)
+                            .cornerRadius(6)
+                        }
+                        Button("选择目录") {
+                            presentNativeFolderPicker()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.18))
+                        .foregroundColor(.orange)
+                        .cornerRadius(6)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .frame(width: 68)
-                    .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
-                    .foregroundColor(.white)
+                    .background(Color(.secondarySystemBackground))
                     .cornerRadius(8)
-                    .disabled(isInputsLocked)
-                }
+                } else if storage.showOneTimeBoundBanner {
+                    HStack(spacing: 8) {
+                        Text("已绑定「文件」目录：\(storage.displayFolderPath)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("更改") {
+                            presentNativeFolderPicker()
+                        }
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
 
-                // 操作按钮栏（左右各占屏幕一半宽度）
-                HStack(spacing: 10) {
-                    Button {
-                        dismissKeyboardAndCancelTempOverride()
-                        showFilePicker = true
-                    } label: {
-                        Text("传送文件")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
+                        Button("知道了") {
+                            storage.dismissOneTimeBanner()
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+                }
+            }
+
+            // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("同层局域网设备（点击填入）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        VStack(spacing: 6) {
+                            if mgr.discoveredDevices.isEmpty {
+                                Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                            } else {
+                                ForEach(mgr.discoveredDevices) { d in
+                                    Button {
+                                        if !activeConnectedPeers.isEmpty {
+                                            if !uiState.isTempFillOverride {
+                                                uiState.savedLockedIp = uiState.ipInput
+                                                uiState.savedLockedCode = uiState.codeInput
+                                            }
+                                            uiState.isTempFillOverride = true
+                                        }
+                                        uiState.ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
+                                            ? "\(d.ip):\(d.port)"
+                                            : d.ip
+                                        uiState.codeInput = ""
+                                        uiState.focusCodeField = true
+                                    } label: {
+                                        HStack {
+                                            Text("\(d.name) (\(d.ip))")
+                                                .font(.footnote)
+                                            Spacer()
+                                            Text("填入")
+                                                .font(.caption)
+                                                .foregroundColor(.accentColor)
+                                        }
+                                        .padding(10)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                    }
+                                    .buttonStyle(PlainButtonStyle())
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已配对 / 在线设备（最近连接排在首位）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        VStack(spacing: 6) {
+                            if mgr.savedPeers.isEmpty {
+                                Text("暂无已配对设备")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                            } else {
+                                ForEach(mgr.savedPeers) { p in
+                                    SwipeToDeletePeerRow(
+                                        peer: p,
+                                        connectedHighlightColor: connectedPeerHighlightColor,
+                                        openedPeerId: $uiState.swipedPeerId,
+                                        isDraggingRow: $uiState.isSwipingPeerRow,
+                                        onDismissKeyboard: {
+                                            uiState.dismissKeyboardAndCancelTempOverride()
+                                        },
+                                        onToggleConnect: {
+                                            if p.connected {
+                                                mgr.disconnectPeer(p.deviceId)
+                                            } else {
+                                                let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
+                                                mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
+                                            }
+                                        },
+                                        onDelete: {
+                                            confirmDeletePeerNative(p)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 常驻日志框（与上方卡片等宽）
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("运行与接收日志（最新在首行）：")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            if mgr.logs.isEmpty {
+                                Text("暂无日志")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(.systemGray6))
+                        .cornerRadius(8)
+                    }
+                }
+                .padding(.bottom, mgr.isTransferring ? 116 : 12)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .background(
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    uiState.dismissKeyboardAndCancelTempOverride()
+                }
+        )
+    }
+}
+
+// MARK: - 第 2 页：文件（空白占位页面）
+private struct FilesTabView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("文件")
+                .font(.title2.weight(.bold))
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+}
+
+// MARK: - 第 3 页：历史（空白占位页面）
+private struct HistoryTabView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("历史")
+                .font(.title2.weight(.bold))
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+}
+
+// MARK: - 第 4 页：设置（后台保活 + 屏幕常亮 + 监听端口号）
+private struct SettingsTabView: View {
+    @ObservedObject var mgr = TransferManager.shared
+    @ObservedObject private var uiState = MainTabUIState.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("设置")
+                .font(.title2.weight(.bold))
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+
+            ScrollView {
+                VStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("监听端口号")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("默认 \(Constants.DEFAULT_PORT)（范围 1024-65535）")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            TextField("\(Constants.DEFAULT_PORT)", text: $uiState.portInput)
+                                .textFieldStyle(RoundedBorderTextFieldStyle())
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.center)
+                                .frame(width: 78)
+
+                            Button("保存") {
+                                uiState.dismissKeyboardAndCancelTempOverride()
+                                let trimmed = uiState.portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard let p = UInt16(trimmed), p >= 1024, p <= 65535 else {
+                                    uiState.portStatusIsError = true
+                                    uiState.portStatusText = "端口号无效，请输入 1024 ~ 65535 之间的数字"
+                                    return
+                                }
+                                if mgr.updateListenPort(p) {
+                                    uiState.portStatusIsError = false
+                                    uiState.portStatusText = "已保存并监听端口 \(p)"
+                                }
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
                             .background(Color.accentColor)
                             .foregroundColor(.white)
                             .cornerRadius(8)
-                    }
-                    .sheet(isPresented: $showFilePicker) {
-                        MultiFilePicker { urls in
-                            dispatchSend(urls: urls, clip: nil)
                         }
-                    }
 
-                    Button {
-                        dismissKeyboardAndCancelTempOverride()
-                        let txt = UIPasteboard.general.string ?? ""
-                        if txt.isEmpty {
-                            mgr.log("当前剪贴板无文本内容")
-                        } else {
-                            dispatchSend(urls: [], clip: txt)
-                        }
-                    } label: {
-                        Text("传送剪贴板")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(Color(.secondarySystemBackground))
-                            .foregroundColor(.accentColor)
-                            .cornerRadius(8)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
-                            )
-                    }
-                }
-
-                // LiveContainer 专属目录状态与一次性提示栏（原生环境不显示）
-                if storage.isLiveContainer {
-                    if !storage.hasValidAuthorizedFolder {
-                        let fallbackCount = storage.getPendingFallbackFiles().count
-                        HStack(spacing: 8) {
-                            Text("LC 容器：未绑定「文件」保存目录")
+                        if let status = uiState.portStatusText {
+                            Text(status)
                                 .font(.caption)
-                                .foregroundColor(.orange)
-                                .lineLimit(1)
-                            Spacer()
-                            if fallbackCount > 0 {
-                                Button("导出(\(fallbackCount))") {
-                                    exportPendingFallbackFiles()
-                                }
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.accentColor.opacity(0.16))
-                                .foregroundColor(.accentColor)
-                                .cornerRadius(6)
-                            }
-                            Button("选择目录") {
-                                presentNativeFolderPicker()
-                            }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.18))
-                            .foregroundColor(.orange)
-                            .cornerRadius(6)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(8)
-                    } else if storage.showOneTimeBoundBanner {
-                        HStack(spacing: 8) {
-                            Text("已绑定「文件」目录：\(storage.displayFolderPath)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("更改") {
-                                presentNativeFolderPicker()
-                            }
-                            .font(.caption)
-                            .foregroundColor(.accentColor)
-
-                            Button("知道了") {
-                                storage.dismissOneTimeBanner()
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(8)
-                    }
-                }
-
-                // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        // 同层局域网设备（仅未配对新设备）
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("同层局域网设备（点击填入）：")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            VStack(spacing: 6) {
-                                if mgr.discoveredDevices.isEmpty {
-                                    Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(10)
-                                        .background(Color(.secondarySystemBackground))
-                                        .cornerRadius(8)
-                                } else {
-                                    ForEach(mgr.discoveredDevices) { d in
-                                        Button {
-                                            if !activeConnectedPeers.isEmpty {
-                                                if !isTempFillOverride {
-                                                    savedLockedIp = ipInput
-                                                    savedLockedCode = codeInput
-                                                }
-                                                isTempFillOverride = true
-                                            }
-                                            ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
-                                                ? "\(d.ip):\(d.port)"
-                                                : d.ip
-                                            codeInput = ""
-                                            focusCodeField = true
-                                        } label: {
-                                            HStack {
-                                                Text("\(d.name) (\(d.ip))")
-                                                    .font(.footnote)
-                                                Spacer()
-                                                Text("填入")
-                                                    .font(.caption)
-                                                    .foregroundColor(.accentColor)
-                                            }
-                                            .padding(10)
-                                            .background(Color(.secondarySystemBackground))
-                                            .cornerRadius(8)
-                                        }
-                                        .buttonStyle(PlainButtonStyle())
-                                    }
-                                }
-                            }
-                        }
-
-                        // 已配对 / 在线设备（最近连接排在首位，左滑显示删除按钮）
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("已配对 / 在线设备（最近连接排在首位）：")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            VStack(spacing: 6) {
-                                if mgr.savedPeers.isEmpty {
-                                    Text("暂无已配对设备")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(10)
-                                        .background(Color(.secondarySystemBackground))
-                                        .cornerRadius(8)
-                                } else {
-                                    ForEach(mgr.savedPeers) { p in
-                                        SwipeToDeletePeerRow(
-                                            peer: p,
-                                            connectedHighlightColor: connectedPeerHighlightColor,
-                                            openedPeerId: $swipedPeerId,
-                                            isDraggingRow: $isSwipingPeerRow,
-                                            onDismissKeyboard: {
-                                                dismissKeyboardAndCancelTempOverride()
-                                            },
-                                            onToggleConnect: {
-                                                if p.connected {
-                                                    mgr.disconnectPeer(p.deviceId)
-                                                } else {
-                                                    let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
-                                                    mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
-                                                }
-                                            },
-                                            onDelete: {
-                                                confirmDeletePeerNative(p)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // 常驻日志框（与上方卡片等宽）
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("运行与接收日志（最新在首行）：")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            LazyVStack(alignment: .leading, spacing: 3) {
-                                if mgr.logs.isEmpty {
-                                    Text("暂无日志")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                } else {
-                                    ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
-                                        Text(line)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .background(Color(.systemGray6))
-                            .cornerRadius(8)
+                                .foregroundColor(uiState.portStatusIsError ? .red : .green)
                         }
                     }
-                    .padding(.bottom, mgr.isTransferring ? 116 : 16)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        dismissKeyboardAndCancelTempOverride()
-                    }
-            )
-        }
-    }
+                    .padding(14)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
 
-    // MARK: - 第 2 页：文件（空白占位页面）
-    private var filesPageView: some View {
-        swipeablePage {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("文件")
-                    .font(.title2.weight(.bold))
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-        }
-    }
-
-    // MARK: - 第 3 页：历史（空白占位页面）
-    private var historyPageView: some View {
-        swipeablePage {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("历史")
-                    .font(.title2.weight(.bold))
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-        }
-    }
-
-    // MARK: - 第 4 页：设置（后台保活 + 屏幕常亮 + 监听端口号）
-    private var settingsPageView: some View {
-        swipeablePage {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("设置")
-                    .font(.title2.weight(.bold))
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
-
-                ScrollView {
-                    VStack(spacing: 12) {
-                        // 监听端口号卡片（与 Windows 端功能一致）
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("监听端口号")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("默认 \(Constants.DEFAULT_PORT)（范围 1024-65535）")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                TextField("\(Constants.DEFAULT_PORT)", text: $portInput)
-                                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                                    .keyboardType(.numberPad)
-                                    .multilineTextAlignment(.center)
-                                    .frame(width: 78)
-
-                                Button("保存") {
-                                    dismissKeyboardAndCancelTempOverride()
-                                    let trimmed = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard let p = UInt16(trimmed), p >= 1024, p <= 65535 else {
-                                        portStatusIsError = true
-                                        portStatusText = "端口号无效，请输入 1024 ~ 65535 之间的数字"
-                                        return
-                                    }
-                                    if mgr.updateListenPort(p) {
-                                        portStatusIsError = false
-                                        portStatusText = "已保存并监听端口 \(p)"
-                                    }
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(Color.accentColor)
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                            }
-
-                            if let status = portStatusText {
-                                Text(status)
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("后台保活")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("切到后台或锁屏后维持局域网设备连接")
                                     .font(.caption)
-                                    .foregroundColor(portStatusIsError ? .red : .green)
+                                    .foregroundColor(.secondary)
                             }
+                            Spacer()
+                            Toggle("", isOn: $mgr.keepAliveInBackground)
+                                .labelsHidden()
                         }
-                        .padding(14)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(12)
+                        .padding(.vertical, 10)
 
-                        // 后台保活 + 屏幕常亮卡片
-                        VStack(spacing: 0) {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("后台保活")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("切到后台或锁屏后维持局域网设备连接")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Toggle("", isOn: $mgr.keepAliveInBackground)
-                                    .labelsHidden()
+                        Divider()
+
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("屏幕常亮")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("保持屏幕唤醒，防止大文件传输中途休眠")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             }
-                            .padding(.vertical, 10)
-
-                            Divider()
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("屏幕常亮")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("保持屏幕唤醒，防止大文件传输中途休眠")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Toggle("", isOn: $mgr.keepScreenOn)
-                                    .labelsHidden()
-                            }
-                            .padding(.vertical, 10)
+                            Spacer()
+                            Toggle("", isOn: $mgr.keepScreenOn)
+                                .labelsHidden()
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 4)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(12)
+                        .padding(.vertical, 10)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        dismissKeyboardAndCancelTempOverride()
-                    }
-            )
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            Color(.systemBackground)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    uiState.dismissKeyboardAndCancelTempOverride()
+                }
+        )
+    }
+}
+
+// MARK: - 主容器视图
+struct ContentView: View {
+    @ObservedObject var mgr = TransferManager.shared
+    @ObservedObject private var storage = StorageManager.shared
+    @ObservedObject private var uiState = MainTabUIState.shared
+
+    private var activeConnectedPeers: [PeerInfo] {
+        mgr.savedPeers.filter { $0.connected }
+    }
+
+    private func syncInputsWithConnectionState() {
+        guard !uiState.isTempFillOverride else { return }
+        if let active = activeConnectedPeers.first {
+            uiState.ipInput = (active.port > 0 && active.port != Constants.DEFAULT_PORT)
+                ? "\(active.ip):\(active.port)"
+                : active.ip
+            if !active.pairCode.isEmpty {
+                uiState.codeInput = active.pairCode
+            }
+        }
+    }
+
+    private func presentNativeFolderPicker() {
+        uiState.dismissKeyboardAndCancelTempOverride()
+        NativeFolderPicker.shared.present(
+            onPicked: { url in
+                if storage.saveAuthorizedRootFolder(url) {
+                    mgr.log("已绑定「文件」保存目录：\(storage.displayFolderPath)")
+                } else {
+                    mgr.log("绑定目录失败，请重新选择「下载」或「我的iPhone」下的目录")
+                }
+            },
+            onCancel: {
+                mgr.log("已取消目录选择")
+            }
+        )
     }
 
     var body: some View {
         ZStack {
-            // 原生系统 TabView（iOS 26 / iOS 27 自动呈现原生液态玻璃导航栏，iOS 14~25 呈现原生标准导航栏）
-            TabView(selection: $selectedTab) {
-                homePageView
-                    .tabItem {
-                        Image(systemName: "house.fill")
-                        Text("主页")
-                    }
-                    .tag(0)
-
-                filesPageView
-                    .tabItem {
-                        Image(systemName: "folder.fill")
-                        Text("文件")
-                    }
-                    .tag(1)
-
-                historyPageView
-                    .tabItem {
-                        Image(systemName: "clock.arrow.circlepath")
-                        Text("历史")
-                    }
-                    .tag(2)
-
-                settingsPageView
-                    .tabItem {
-                        Image(systemName: "gearshape.fill")
-                        Text("设置")
-                    }
-                    .tag(3)
-            }
-            .background(
-                TabBarSwipeBridge(selectedTab: $selectedTab)
-                    .frame(width: 0, height: 0)
-            )
+            NativeMainTabContainer(selectedTab: $uiState.selectedTab)
+                .ignoresSafeArea()
 
             // 浮动传输进度条（悬浮于原生 TabBar 上方）
             if mgr.isTransferring {
@@ -922,7 +1057,7 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if showZoomedQr, let qr = mgr.cachedQrImage {
+            if uiState.showZoomedQr, let qr = mgr.cachedQrImage {
                 ZStack {
                     Color.black.opacity(0.85)
                         .ignoresSafeArea()
@@ -947,62 +1082,64 @@ struct ContentView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    showZoomedQr = false
+                    uiState.showZoomedQr = false
                 }
             }
         }
         .onAppear {
-            portInput = "\(mgr.listenPort)"
+            uiState.portInput = "\(mgr.listenPort)"
             UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn
             mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
-            if !hasCheckedLcOnLaunch {
-                hasCheckedLcOnLaunch = true
+            if !uiState.hasCheckedLcOnLaunch {
+                uiState.hasCheckedLcOnLaunch = true
                 storage.refreshAuthorizationState()
                 if storage.isLiveContainer && !storage.hasValidAuthorizedFolder {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                        showLcSetupAlert = true
+                        uiState.showLcSetupAlert = true
                     }
                 }
             }
-        }
-        .onChange(of: selectedTab) { _ in
-            dismissKeyboardAndCancelTempOverride()
         }
         .onChange(of: mgr.keepScreenOn) { newVal in
             UIApplication.shared.isIdleTimerDisabled = newVal
         }
         .onChange(of: mgr.savedPeers) { _ in
             if activeConnectedPeers.isEmpty {
-                isTempFillOverride = false
+                uiState.isTempFillOverride = false
             }
             syncInputsWithConnectionState()
         }
         .onChange(of: mgr.peerConnectedTick) { _ in
-            isTempFillOverride = false
+            uiState.isTempFillOverride = false
             syncInputsWithConnectionState()
-            if showZoomedQr {
-                showZoomedQr = false
+            if uiState.showZoomedQr {
+                uiState.showZoomedQr = false
             }
         }
         .onChange(of: mgr.peerConnectFailedTick) { _ in
-            if isTempFillOverride {
-                isTempFillOverride = false
-                ipInput = savedLockedIp
-                codeInput = savedLockedCode
+            if uiState.isTempFillOverride {
+                uiState.isTempFillOverride = false
+                uiState.ipInput = uiState.savedLockedIp
+                uiState.codeInput = uiState.savedLockedCode
             }
         }
-        .sheet(isPresented: $showTargetSheet) {
+        .sheet(isPresented: $uiState.showTargetSheet) {
             NavigationView {
                 List(mgr.connectedPeers()) { peer in
                     Button {
-                        if selectedTargetIds.contains(peer.deviceId) { selectedTargetIds.remove(peer.deviceId) }
-                        else { selectedTargetIds.insert(peer.deviceId) }
+                        if uiState.selectedTargetIds.contains(peer.deviceId) {
+                            uiState.selectedTargetIds.remove(peer.deviceId)
+                        } else {
+                            uiState.selectedTargetIds.insert(peer.deviceId)
+                        }
                     } label: {
                         HStack {
                             Text("\(peer.name) (\(peer.ip))")
                             Spacer()
-                            if selectedTargetIds.contains(peer.deviceId) { Image(systemName: "checkmark") }
+                            if uiState.selectedTargetIds.contains(peer.deviceId) {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
@@ -1010,25 +1147,25 @@ struct ContentView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") {
-                            let leftover = pendingUrls
-                            pendingUrls = []
-                            pendingClip = nil
-                            showTargetSheet = false
+                            let leftover = uiState.pendingUrls
+                            uiState.pendingUrls = []
+                            uiState.pendingClip = nil
+                            uiState.showTargetSheet = false
                             StorageManager.shared.cleanupTempFileUrls(leftover)
                         }
                     }
                     ToolbarItemGroup(placement: .confirmationAction) {
                         Button("反选") {
                             let allIds = Set(mgr.connectedPeers().map { $0.deviceId })
-                            selectedTargetIds = allIds.subtracting(selectedTargetIds)
+                            uiState.selectedTargetIds = allIds.subtracting(uiState.selectedTargetIds)
                         }
                         Button("确认发送") {
-                            let ids = Array(selectedTargetIds)
-                            let urlsToSend = pendingUrls
-                            let clipToSend = pendingClip
-                            pendingUrls = []
-                            pendingClip = nil
-                            showTargetSheet = false
+                            let ids = Array(uiState.selectedTargetIds)
+                            let urlsToSend = uiState.pendingUrls
+                            let clipToSend = uiState.pendingClip
+                            uiState.pendingUrls = []
+                            uiState.pendingClip = nil
+                            uiState.showTargetSheet = false
                             guard !ids.isEmpty else {
                                 StorageManager.shared.cleanupTempFileUrls(urlsToSend)
                                 return
@@ -1040,15 +1177,15 @@ struct ContentView: View {
                 }
             }
             .onDisappear {
-                if !pendingUrls.isEmpty {
-                    let leftover = pendingUrls
-                    pendingUrls = []
-                    pendingClip = nil
+                if !uiState.pendingUrls.isEmpty {
+                    let leftover = uiState.pendingUrls
+                    uiState.pendingUrls = []
+                    uiState.pendingClip = nil
                     StorageManager.shared.cleanupTempFileUrls(leftover)
                 }
             }
         }
-        .alert(isPresented: $showLcSetupAlert) {
+        .alert(isPresented: $uiState.showLcSetupAlert) {
             Alert(
                 title: Text("检测到运行于 LiveContainer"),
                 message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。\n\n提示：若点击「打开」无反应，请先在 LiveContainer 中长按本应用图标 →「设置」→ 开启「修复文件导入」。"),
@@ -1060,24 +1197,6 @@ struct ContentView: View {
                 secondaryButton: .cancel(Text("暂不设置"))
             )
         }
-    }
-
-    private func dispatchSend(urls: [URL], clip: String?) {
-        let active = mgr.connectedPeers()
-        if active.isEmpty {
-            mgr.log("当前无已连接设备，请先配对连接")
-            StorageManager.shared.cleanupTempFileUrls(urls)
-            return
-        }
-        if active.count == 1 {
-            if !urls.isEmpty { mgr.sendFiles(urls: urls, targetIds: [active[0].deviceId]) }
-            if let c = clip { mgr.sendClipboard(text: c, targetIds: [active[0].deviceId]) }
-            return
-        }
-        pendingUrls = urls
-        pendingClip = clip
-        selectedTargetIds = Set(active.map { $0.deviceId })
-        showTargetSheet = true
     }
 }
 
