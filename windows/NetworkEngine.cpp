@@ -861,7 +861,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 uint64_t finalTotal = 0;
                 {
                     MutexGuard plk(progressMutex_);
-                    finalTotal = std::max(progress_.totalBytes, progress_.transferredBytes);
+                    finalTotal = (std::max)(progress_.totalBytes, progress_.transferredBytes);
                     progress_.active = true;
                     progress_.isSending = false;
                     progress_.transferredBytes = finalTotal;
