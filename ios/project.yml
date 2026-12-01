@@ -30,29 +30,28 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
     postBuildScripts:
-      - name: Optimize AppIcon and Embed Entitlements
+      - name: Deduplicate AppIcon and Embed Entitlements
         script: |
           APP_DIR="${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
           ASSETS_DIR="${SRCROOT}/MFiles/Assets.xcassets"
 
-          # 以 iOS 15.0 为目标重编 Assets.car，仅生成 1 份 universal 图标（包含 Light/Dark/Tinted）
+          # 删除 Xcode 默认生成的双端 Assets.car 以及多余的 iPad 散图（AppIcon76x76@2x~ipad.png）
+          rm -f "$APP_DIR/Assets.car" "$APP_DIR"/AppIcon*.png
+
+          # 仅针对 iphone 编译 Assets.xcassets，彻底剔除 iPad 重复图标，并启用空间压缩
           xcrun actool "$ASSETS_DIR" \
             --compile "$APP_DIR" \
             --platform iphoneos \
-            --minimum-deployment-target 15.0 \
+            --minimum-deployment-target 14.0 \
             --target-device iphone \
-            --target-device ipad \
+            --optimization space \
             --app-icon AppIcon \
             --output-partial-info-plist /tmp/mfiles_assetcatalog.plist
 
-          # 生成两张小尺寸 PNG 供 iOS 14（iPhone/iPad）回退读取
-          /usr/bin/sips -z 120 120 "$ASSETS_DIR/AppIcon.appiconset/MFiles-Light.png" --out "$APP_DIR/AppIcon60x60@2x.png" >/dev/null
-          /usr/bin/sips -z 180 180 "$ASSETS_DIR/AppIcon.appiconset/MFiles-Light.png" --out "$APP_DIR/AppIcon60x60@3x.png" >/dev/null
-
-          # 移除 CFBundleIcons~ipad，使 iPad 统一复用 CFBundleIcons
+          # 删除 Info.plist 中的 CFBundleIcons~ipad，让 iPad 自动回退读取 CFBundleIcons
           /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad" "$APP_DIR/Info.plist" 2>/dev/null || true
 
-          # 重新进行 ad-hoc 签名（必须在修改 Assets.car 和 Info.plist 之后执行）
+          # 重新进行 ad-hoc 签名
           if [ "$CODE_SIGNING_ALLOWED" = "NO" ]; then
             if [ -d "$APP_DIR/PlugIns/Share.appex" ]; then
               /usr/bin/codesign --force --sign - --entitlements "${SRCROOT}/ShareExtension/ShareExtension.entitlements" --timestamp=none "$APP_DIR/PlugIns/Share.appex"
