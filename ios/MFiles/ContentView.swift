@@ -67,6 +67,7 @@ final class MainTabUIState: ObservableObject {
 private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimatedTransitioning {
     let isMovingRight: Bool
     let isInteractive: Bool
+    var onTransitionFinished: ((Bool) -> Void)?
 
     init(isMovingRight: Bool, isInteractive: Bool) {
         self.isMovingRight = isMovingRight
@@ -81,6 +82,7 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
         guard let fromView = transitionContext.view(forKey: .from),
               let toView = transitionContext.view(forKey: .to) else {
             transitionContext.completeTransition(false)
+            onTransitionFinished?(false)
             return
         }
 
@@ -114,6 +116,7 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
                 fromView.removeFromSuperview()
             }
             transitionContext.completeTransition(!cancelled)
+            self.onTransitionFinished?(!cancelled)
         })
     }
 }
@@ -122,8 +125,13 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var interactiveTransition: UIPercentDrivenInteractiveTransition?
     private var isInteractivePanning = false
     private var panDirectionRight = true
+    private var panStartIdx = 0
     private var isAnimatingTransition = false
     private var tabBarPanStartIdx = 0
+
+    var isTransitioningTab: Bool {
+        return isInteractivePanning || isAnimatingTransition
+    }
 
     private lazy var pagePanRecognizer: UIPanGestureRecognizer = {
         let gr = UIPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
@@ -201,7 +209,19 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
               let toIdx = vcs.firstIndex(of: toVC) else {
             return nil
         }
-        return SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: true)
+        let anim = SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: true)
+        anim.onTransitionFinished = { [weak self] completed in
+            guard let self = self else { return }
+            let expectedIdx = completed ? toIdx : fromIdx
+            self.isAnimatingTransition = false
+            if self.selectedIndex != expectedIdx {
+                self.selectedIndex = expectedIdx
+            }
+            if MainTabUIState.shared.selectedTab != expectedIdx {
+                MainTabUIState.shared.selectedTab = expectedIdx
+            }
+        }
+        return anim
     }
 
     func tabBarController(
@@ -264,6 +284,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             guard targetIdx >= 0 && targetIdx < count else { return }
 
             MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+            panStartIdx = selectedIndex
             panDirectionRight = movingRight
             isInteractivePanning = true
             isAnimatingTransition = true
@@ -288,6 +309,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             let rawProgress = panDirectionRight ? (-tx / width) : (tx / width)
             let directionalVelocity = panDirectionRight ? -vx : vx
             let shouldFinish = (gr.state == .ended) && (rawProgress > 0.24 || directionalVelocity > 320)
+            let expectedIdx = shouldFinish ? selectedIndex : panStartIdx
 
             driver.completionSpeed = 1.0
             if shouldFinish {
@@ -298,15 +320,16 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 driver.cancel()
             }
 
-            let finalIdx = selectedIndex
             isInteractivePanning = false
             interactiveTransition = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                guard self.isAnimatingTransition else { return }
                 self.isAnimatingTransition = false
-                if MainTabUIState.shared.selectedTab != self.selectedIndex {
-                    MainTabUIState.shared.selectedTab = self.selectedIndex
-                } else if MainTabUIState.shared.selectedTab != finalIdx {
-                    MainTabUIState.shared.selectedTab = finalIdx
+                if self.selectedIndex != expectedIdx {
+                    self.selectedIndex = expectedIdx
+                }
+                if MainTabUIState.shared.selectedTab != expectedIdx {
+                    MainTabUIState.shared.selectedTab = expectedIdx
                 }
             }
 
@@ -357,6 +380,7 @@ private struct NativeMainTabContainer: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: NativeMainTabBarController, context: Context) {
+        guard !uiViewController.isTransitioningTab else { return }
         if uiViewController.selectedIndex != selectedTab {
             uiViewController.selectedIndex = selectedTab
         }
