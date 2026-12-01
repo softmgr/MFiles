@@ -717,8 +717,20 @@ namespace {
         std::wstring fileLabel = snap.currentFile.empty() ? L"准备传输..." : Utf8ToWide(snap.currentFile);
         SetWindowTextW(GetDlgItem(g_hProgressWnd, IDC_PROG_LABEL), fileLabel.c_str());
 
-        int pct = (snap.totalBytes > 0) ? static_cast<int>((snap.transferredBytes * 100ULL) / snap.totalBytes) : 0;
-        SendMessageW(GetDlgItem(g_hProgressWnd, IDC_PROG_BAR), PBM_SETPOS, pct, 0);
+        int permille = (snap.totalBytes > 0)
+            ? static_cast<int>((snap.transferredBytes * 1000ULL) / snap.totalBytes)
+            : 1000;
+        if (permille > 1000) permille = 1000;
+        int pct = permille / 10;
+        HWND hBar = GetDlgItem(g_hProgressWnd, IDC_PROG_BAR);
+        SendMessageW(hBar, PBM_SETRANGE, 0, MAKELPARAM(0, 1001));
+        SendMessageW(hBar, PBM_SETPOS, permille + 1, 0);
+        SendMessageW(hBar, PBM_SETPOS, permille, 0);
+
+        HWND hAbort = GetDlgItem(g_hProgressWnd, IDC_PROG_ABORT);
+        if (hAbort) {
+            EnableWindow(hAbort, (permille < 1000) ? TRUE : FALSE);
+        }
 
         wchar_t stat[128] = { 0 };
         swprintf_s(stat, L"进度：%d%%  (%.2f MB / %.2f MB)   速度：%.2f MB/s",

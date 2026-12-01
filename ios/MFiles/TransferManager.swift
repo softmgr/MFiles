@@ -34,8 +34,10 @@ final class TransferManager: ObservableObject {
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [String] = []
     @Published var isTransferring = false
+    @Published var isProgressFinishing = false
     @Published var progressLabel = ""
     @Published var progressValue: Double = 0.0
+    private var progressGen: UInt64 = 0
     @Published var peerConnectedTick: Int = 0
     @Published var peerConnectFailedTick: Int = 0
     private let keepScreenOnKey = "mfiles_keep_screen_on"
@@ -1698,6 +1700,7 @@ final class TransferManager: ObservableObject {
                 session.recvLock.unlock()
 
                 DispatchQueue.main.async {
+                    self.progressGen &+= 1
                     self.isTransferring = true
                     self.progressLabel = "正在接收：\(curName)"
                     self.progressValue = pct
@@ -1727,12 +1730,7 @@ final class TransferManager: ObservableObject {
                     session.tempFileUrl = nil
                 }
                 session.recvLock.unlock()
-                DispatchQueue.main.async {
-                    self.isTransferring = false
-                    if UIApplication.shared.applicationState == .background {
-                        self.performBackgroundSuspend()
-                    }
-                }
+                finishTransferProgressWithFullBar()
                 triggerHaptic()
                 wakeScreenOnceOnReceive()
                 if let info = committedInfo {
@@ -1779,6 +1777,7 @@ final class TransferManager: ObservableObject {
                     session.recvLock.unlock()
                     if !alreadyAborted {
                         DispatchQueue.main.async {
+                            self.progressGen &+= 1
                             self.isTransferring = false
                             if UIApplication.shared.applicationState == .background {
                                 self.performBackgroundSuspend()
@@ -1813,6 +1812,7 @@ final class TransferManager: ObservableObject {
    
         if hadIncompleteRecv {
             DispatchQueue.main.async {
+                self.progressGen &+= 1
                 self.isTransferring = false
                 if UIApplication.shared.applicationState == .background {
                     self.performBackgroundSuspend()
@@ -1991,6 +1991,7 @@ final class TransferManager: ObservableObject {
                     let pct = totalBytes > 0 ? Double(sentBytes) / Double(totalBytes) : 1.0
                     DispatchQueue.main.async {
                         guard !self.abortRequested else { return }
+                        self.progressGen &+= 1
                         self.isTransferring = true
                         self.progressLabel = "正在发送：\(u.lastPathComponent)"
                         self.progressValue = pct
@@ -2023,10 +2024,15 @@ final class TransferManager: ObservableObject {
             self.abortedSendTargetIds.removeAll()
             self.sendAbortLock.unlock()
 
-            DispatchQueue.main.async {
-                self.isTransferring = false
-                if UIApplication.shared.applicationState == .background {
-                    self.performBackgroundSuspend()
+            if !self.abortRequested && !sendFailed {
+                self.finishTransferProgressWithFullBar()
+            } else {
+                DispatchQueue.main.async {
+                    self.progressGen &+= 1
+                    self.isTransferring = false
+                    if UIApplication.shared.applicationState == .background {
+                        self.performBackgroundSuspend()
+                    }
                 }
             }
             let tmpPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path
@@ -2042,6 +2048,24 @@ final class TransferManager: ObservableObject {
                 self.log("发送中断：目标设备已断开连接")
             } else {
                 self.log("文件发送完成（共 \(urls.count) 个）")
+            }
+        }
+    }
+
+    private func finishTransferProgressWithFullBar() {
+        DispatchQueue.main.async {
+            self.progressGen &+= 1
+            let gen = self.progressGen
+            self.isTransferring = true
+            self.isProgressFinishing = true
+            self.progressValue = 1.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard self.progressGen == gen else { return }
+                self.isProgressFinishing = false
+                self.isTransferring = false
+                if UIApplication.shared.applicationState == .background {
+                    self.performBackgroundSuspend()
+                }
             }
         }
     }
@@ -2087,6 +2111,7 @@ final class TransferManager: ObservableObject {
         }
 
         DispatchQueue.main.async {
+            self.progressGen &+= 1
             self.isTransferring = false
             if UIApplication.shared.applicationState == .background {
                 self.performBackgroundSuspend()

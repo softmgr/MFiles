@@ -1185,7 +1185,7 @@ class TransferService : Service() {
                     }
                     if (committed) {
                         setTransferWakeLocks(false)
-                        onProgressUpdated?.invoke(ProgressState(false))
+                        onProgressUpdated?.invoke(ProgressState(false, false, "接收完成", 100))
                         triggerHaptic()
                         wakeScreenOnce()
                     }
@@ -1527,6 +1527,7 @@ class TransferService : Service() {
 
             setTransferWakeLocks(true)
             var sendFailed = false
+            var completedNormally = false
             try {
                 data class FileEntry(val uri: Uri, val name: String, val size: Long)
                 val entries = uris.map { uri ->
@@ -1622,6 +1623,7 @@ class TransferService : Service() {
                 }
 
                 if (!abortRequested.get() && !sendFailed) {
+                    completedNormally = true
                     triggerHaptic()
                 }
                 when {
@@ -1636,7 +1638,10 @@ class TransferService : Service() {
                 activeSendTargetIds.clear()
                 abortedSendTargetIds.clear()
                 setTransferWakeLocks(false)
-                onProgressUpdated?.invoke(ProgressState(false))
+                onProgressUpdated?.invoke(
+                    if (completedNormally) ProgressState(false, true, "发送完成", 100)
+                    else ProgressState(false)
+                )
             }
         }
     }

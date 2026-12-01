@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var progressLayout: LinearLayout
     private lateinit var tvProgress: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var btnAbortTransfer: Button
     private lateinit var tvLogs: TextView
     private lateinit var mainScroll: ScrollView
 
@@ -59,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private var cachedQrBitmap: Bitmap? = null
     private var cachedQrKey: String = ""
     private var lastDisplayedIpJoined: String = ""
+    private var progressHideToken = 0
 
     private var activeScannerDialog: Dialog? = null
     private var activeZoomQrDialog: Dialog? = null
@@ -990,7 +992,7 @@ class MainActivity : ComponentActivity() {
                 topMargin = dp(6)
             }
         }
-        val btnAbort = Button(this).apply {
+        btnAbortTransfer = Button(this).apply {
             text = "中止传送"
             textSize = 13.5f
             setTextColor(destructiveText)
@@ -1009,7 +1011,7 @@ class MainActivity : ComponentActivity() {
         }
         progressLayout.addView(tvProgress)
         progressLayout.addView(progressBar)
-        progressLayout.addView(btnAbort)
+        progressLayout.addView(btnAbortTransfer)
         screenRoot.addView(progressLayout)
 
         setContentView(screenRoot)
@@ -1039,10 +1041,36 @@ class MainActivity : ComponentActivity() {
         }
         svc.onProgressUpdated = { state ->
             runOnUiThread {
-                progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
-                mainScroll.setPadding(0, 0, 0, if (state.active) dp(116) else 0)
-                tvProgress.text = "${state.label} (${state.percent}%)"
-                progressBar.progress = state.percent
+                progressHideToken++
+                val token = progressHideToken
+                if (state.active) {
+                    progressLayout.visibility = View.VISIBLE
+                    mainScroll.setPadding(0, 0, 0, dp(116))
+                    tvProgress.text = "${state.label} (${state.percent}%)"
+                    progressBar.progress = state.percent
+                    btnAbortTransfer.isEnabled = true
+                    btnAbortTransfer.alpha = 1.0f
+                } else if (state.percent >= 100) {
+                    progressLayout.visibility = View.VISIBLE
+                    mainScroll.setPadding(0, 0, 0, dp(116))
+                    tvProgress.text = "${state.label} (100%)"
+                    progressBar.progress = 100
+                    btnAbortTransfer.isEnabled = false
+                    btnAbortTransfer.alpha = 0.45f
+                    progressLayout.postDelayed({
+                        if (progressHideToken == token) {
+                            progressLayout.visibility = View.GONE
+                            mainScroll.setPadding(0, 0, 0, 0)
+                            btnAbortTransfer.isEnabled = true
+                            btnAbortTransfer.alpha = 1.0f
+                        }
+                    }, 120L)
+                } else {
+                    progressLayout.visibility = View.GONE
+                    mainScroll.setPadding(0, 0, 0, 0)
+                    btnAbortTransfer.isEnabled = true
+                    btnAbortTransfer.alpha = 1.0f
+                }
             }
         }
         svc.onLog = { msg -> runOnUiThread { appendLog(msg) } }

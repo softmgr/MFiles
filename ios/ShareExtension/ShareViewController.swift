@@ -230,7 +230,7 @@ private enum ShareCrypto {
     }
 }
 
-final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIAdaptivePresentationControllerDelegate {
     private let frameMagic: UInt16 = 0x4D46
     private let maxFrameSize: UInt32 = 64 * 1024 * 1024
     // 512KB 分块配合 autoreleasepool：内存峰值低于 20MB（远低于扩展 120MB 上限），同时减少一半加密与发送次数
@@ -248,7 +248,18 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     private var defaultSaveLabel: String = "我的iPhone/传送门"
 
     private var isPreparing = true
-    private var isBusy = false
+    private var isBusy = false {
+        didSet {
+            let busy = isBusy
+            closeButton.isEnabled = !busy
+            closeButton.alpha = busy ? 0.4 : 1.0
+            if #available(iOS 13.0, *) {
+                isModalInPresentation = busy
+                navigationController?.isModalInPresentation = busy
+                parent?.isModalInPresentation = busy
+            }
+        }
+    }
     private var isFinished = false
     private var isSendAborted = false
     private var didStartPreparing = false
@@ -279,10 +290,21 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        presentationController?.delegate = self
+        navigationController?.presentationController?.delegate = self
+        parent?.presentationController?.delegate = self
         guard !didStartPreparing else { return }
         didStartPreparing = true
         startLanDiscovery()
         prepareIncomingAttachments()
+    }
+
+    func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
+        return !isBusy
+    }
+
+    private func setBusyState(_ busy: Bool) {
+        isBusy = busy
     }
 
     deinit {
@@ -582,7 +604,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             showStatus(text: "保存失败：分享缓存不可用", style: .error, progress: nil, showAbort: false)
             return
         }
-        isBusy = true
+        setBusyState(true)
         tableView.reloadData()
         showStatus(text: "正在保存到传送门...", style: .loading, progress: nil, showAbort: false)
 
@@ -615,7 +637,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 try? FileManager.default.removeItem(at: sDir)
                 self.stagingDir = nil
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.isFinished = true
                     self.showStatus(text: "已保存 \(savedCount) 个文件至 \(lastLabel)", style: .success, progress: nil, showAbort: false)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
@@ -637,7 +659,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 self.stagingDir = nil
             } catch {
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(text: "保存失败：无法写入共享队列", style: .error, progress: nil, showAbort: false)
                 }
@@ -645,7 +667,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             }
 
             DispatchQueue.main.async {
-                self.isBusy = false
+                self.setBusyState(false)
                 self.isFinished = true
                 self.showStatus(text: "正在打开传送门完成保存...", style: .loading, progress: nil, showAbort: false)
                 self.openHostApp {
@@ -674,7 +696,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             return
         }
 
-        isBusy = true
+        setBusyState(true)
         isSendAborted = false
         tableView.reloadData()
         showStatus(text: "正在连接 \(peer.name) (\(targetIp))...", style: .loading, progress: nil, showAbort: true)
@@ -758,7 +780,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             if self.isSendAborted {
                 cleanupTransport()
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(text: "已中止连接，可重新选择目标", style: .error, progress: nil, showAbort: false)
                 }
@@ -767,7 +789,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
 
             guard nwConn != nil || bsdFd >= 0 else {
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(
                         text: "连接失败：无法连接 \(peer.name)（\(connectErrMsg)），请重新选择",
@@ -801,7 +823,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 cleanupTransport()
                 let aborted = self.isSendAborted
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(
                         text: aborted ? "已中止传送，可重新选择目标" : "握手失败：与 \(peer.name) 通信异常或密钥不匹配，请重新选择",
@@ -818,7 +840,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 cleanupTransport()
                 let reason = (status == 0x02) ? "对方已解除配对" : "配对码验证失败"
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(
                         text: "连接被拒绝：\(reason)，请重新选择",
@@ -850,7 +872,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             guard self.sendEncryptedFrame(plain: beginPkt, key: cryptoKey, nwConn: nwConn, fd: bsdFd) else {
                 cleanupTransport()
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(text: "发送失败：连接已断开，请重新选择", style: .error, progress: nil, showAbort: false)
                 }
@@ -949,7 +971,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             let wasAborted = self.isSendAborted
             guard sendSuccess && !wasAborted else {
                 DispatchQueue.main.async {
-                    self.isBusy = false
+                    self.setBusyState(false)
                     self.tableView.reloadData()
                     self.showStatus(
                         text: wasAborted ? "已中止传送，可重新选择目标" : "发送中断：与 \(peer.name) 的连接已断开，请重新选择",
@@ -971,7 +993,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             self.stagingDir = nil
 
             DispatchQueue.main.async {
-                self.isBusy = false
+                self.setBusyState(false)
                 self.isFinished = true
                 self.showStatus(text: "已成功发送至 \(peer.name)", style: .success, progress: 1.0, showAbort: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
@@ -1747,6 +1769,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     @objc private func handleManualClose() {
+        guard !isBusy else { return }
         isFinished = true
         isSendAborted = true
         stopLanDiscovery()

@@ -858,9 +858,14 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 committed = true;
             }
             if (committed) {
+                uint64_t finalTotal = 0;
                 {
                     MutexGuard plk(progressMutex_);
-                    progress_.active = false;
+                    finalTotal = std::max(progress_.totalBytes, progress_.transferredBytes);
+                    progress_.active = true;
+                    progress_.isSending = false;
+                    progress_.transferredBytes = finalTotal;
+                    progress_.totalBytes = finalTotal;
                 }
                 AppendLog(L"文件接收完成：" + savedPath);
                 if (onProgressChanged) onProgressChanged();
@@ -872,6 +877,14 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                         : (L"已保存文件：" + fileName);
                     onTrayNotify(L"文件接收完成（来自 " + Utf8ToWide(session->info.name) + L"）", detail);
                 }
+                Sleep(120);
+                {
+                    MutexGuard plk(progressMutex_);
+                    if (!progress_.isSending && progress_.transferredBytes == finalTotal) {
+                        progress_.active = false;
+                    }
+                }
+                if (onProgressChanged) onProgressChanged();
             }
         } else if (cmd == PacketCmd::TaskAbort) {
             uint64_t pktTaskId = (pkt.size() >= 9) ? ReadU64BE(&pkt[1]) : 0;
@@ -1574,16 +1587,25 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             g_abortedSendTargets.clear();
         }
 
+        if (!abortRequested_ && !sendFailed) {
+            {
+                MutexGuard plk(progressMutex_);
+                progress_.active = true;
+                progress_.transferredBytes = totalBytes;
+                progress_.totalBytes = totalBytes;
+            }
+            AppendLog(L"文件发送完成");
+            if (onProgressChanged) onProgressChanged();
+            Sleep(120);
+        } else if (abortRequested_) {
+            AppendLog(g_peerAbortedSend.load() ? L"对方中止了文件传输" : L"已中止文件发送");
+        } else {
+            AppendLog(L"发送中断：目标设备已断开连接");
+        }
+
         {
             MutexGuard plk(progressMutex_);
             progress_.active = false;
-        }
-        if (abortRequested_) {
-            AppendLog(g_peerAbortedSend.load() ? L"对方中止了文件传输" : L"已中止文件发送");
-        } else if (sendFailed) {
-            AppendLog(L"发送中断：目标设备已断开连接");
-        } else {
-            AppendLog(L"文件发送完成");
         }
         if (onProgressChanged) onProgressChanged();
     }).detach();

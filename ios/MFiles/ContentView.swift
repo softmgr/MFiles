@@ -561,10 +561,11 @@ struct ContentView: View {
                             Text("中止传送")
                                 .font(.subheadline.weight(.medium))
                                 .frame(width: 170, height: 38)
-                                .background(Color.red.opacity(0.14))
-                                .foregroundColor(.red)
+                                .background(Color.red.opacity(mgr.isProgressFinishing ? 0.06 : 0.14))
+                                .foregroundColor(Color.red.opacity(mgr.isProgressFinishing ? 0.4 : 1.0))
                                 .cornerRadius(8)
                         }
+                        .disabled(mgr.isProgressFinishing)
                         .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .padding(12)
