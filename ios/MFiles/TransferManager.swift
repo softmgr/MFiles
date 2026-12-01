@@ -40,6 +40,8 @@ final class TransferManager: ObservableObject {
     private var progressGen: UInt64 = 0
     @Published var peerConnectedTick: Int = 0
     @Published var peerConnectFailedTick: Int = 0
+    @Published var listenPort: UInt16 = Constants.DEFAULT_PORT
+    private let listenPortKey = "listen_port"
     private let keepScreenOnKey = "mfiles_keep_screen_on"
     @Published var keepScreenOn: Bool = UserDefaults.standard.bool(forKey: "mfiles_keep_screen_on") {
         didSet {
@@ -145,6 +147,10 @@ final class TransferManager: ObservableObject {
     private var lastUnpairPushTime: [String: Date] = [:]
 
     private init() {
+        let savedPort = UserDefaults.standard.integer(forKey: listenPortKey)
+        if savedPort >= 1024 && savedPort <= 65535 {
+            self.listenPort = UInt16(savedPort)
+        }
         if UserDefaults.standard.object(forKey: keepAliveBgKey) == nil {
             self.keepAliveInBackground = true
         } else {
@@ -196,6 +202,39 @@ final class TransferManager: ObservableObject {
         refreshLocalNetworkInfoIfNeeded()
         DispatchQueue.global(qos: .utility).async {
             self.sendDiscoveryBroadcastOnce()
+        }
+    }
+
+    @discardableResult
+    func updateListenPort(_ newPort: UInt16) -> Bool {
+        guard newPort >= 1024 && newPort <= 65535 else { return false }
+        let oldPort = listenPort
+        listenPort = newPort
+        UserDefaults.standard.set(Int(newPort), forKey: listenPortKey)
+        if oldPort != newPort {
+            restartTcpListener()
+            refreshLocalNetworkInfoIfNeeded()
+            DispatchQueue.global(qos: .utility).async {
+                self.sendDiscoveryBroadcastOnce()
+            }
+        }
+        return true
+    }
+
+    private func restartTcpListener() {
+        lifecycleLock.lock()
+        if listenFd >= 0 {
+            let fdToClose = listenFd
+            listenFd = -1
+            Darwin.close(fdToClose)
+        }
+        isStartingTcp = false
+        let shouldStart = running && !isInBackgroundSuspended
+        lifecycleLock.unlock()
+
+        log("监听端口已更改为 \(listenPort)")
+        if shouldStart {
+            startTcpServer()
         }
     }
 
@@ -295,7 +334,7 @@ final class TransferManager: ObservableObject {
             }
         }
         refreshLocalNetworkInfoIfNeeded()
-        log("\(Constants.APP_NAME) \(Constants.APP_VERSION) 服务已启动，配对码：\(identity.pairCode)")
+        log("\(Constants.APP_NAME) \(Constants.APP_VERSION) 服务已启动，监听端口：\(listenPort)，配对码：\(identity.pairCode)")
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
             self.reconnectLastPeerIfNeeded()
         }
@@ -397,6 +436,7 @@ final class TransferManager: ObservableObject {
             return
         }
         isStartingTcp = true
+        let bindPort = listenPort
         lifecycleLock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -413,7 +453,7 @@ final class TransferManager: ObservableObject {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = Constants.DEFAULT_PORT.bigEndian
+            addr.sin_port = bindPort.bigEndian
             addr.sin_addr.s_addr = INADDR_ANY.bigEndian
 
             let bindRes = withUnsafePointer(to: &addr) {
@@ -426,7 +466,7 @@ final class TransferManager: ObservableObject {
                 self.lifecycleLock.lock()
                 self.isStartingTcp = false
                 self.lifecycleLock.unlock()
-                self.log("TCP 端口绑定失败")
+                self.log("TCP 端口 \(bindPort) 绑定失败")
                 return
             }
             self.lifecycleLock.lock()
@@ -484,9 +524,10 @@ final class TransferManager: ObservableObject {
 
     private func sendDiscoveryBroadcastOnce() {
         guard udpFd >= 0 else { return }
+        let localPort = self.listenPort
         var pkt = Data("MFDP".utf8)
-        pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-        pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        pkt.append(UInt8((localPort >> 8) & 0xFF))
+        pkt.append(UInt8(localPort & 0xFF))
         let idB = Data(self.identity.deviceId.utf8)
         let nmB = Data(self.deviceName.utf8)
         pkt.append(UInt8(idB.count)); pkt.append(idB)
@@ -517,9 +558,10 @@ final class TransferManager: ObservableObject {
         dst.sin_port = udpPort.bigEndian
         guard inet_pton(AF_INET, ip, &dst.sin_addr) == 1 else { return }
 
+        let localPort = self.listenPort
         var pkt = Data("MFCR".utf8)
-        pkt.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-        pkt.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        pkt.append(UInt8((localPort >> 8) & 0xFF))
+        pkt.append(UInt8(localPort & 0xFF))
         let idB = Data(identity.deviceId.utf8)
         pkt.append(UInt8(idB.count))
         pkt.append(idB)
@@ -709,14 +751,15 @@ final class TransferManager: ObservableObject {
                             }
                             if nwAttempt.conn != nil || bsdFd >= 0 {
                                 let tmp = Session(fd: bsdFd, info: PeerInfo(deviceId: devId, name: devName, ip: ipStr, port: targetPort, pairCode: ""), nwConn: nwAttempt.conn)
+                                let localPort = self.listenPort
                                 let idB = Data(self.identity.deviceId.utf8)
                                 let nmB = Data(self.deviceName.utf8)
                                 let ownB = Data(self.identity.pairCode.utf8)
                                 var req = Data([0x01, UInt8(idB.count)])
                                 req.append(idB)
                                 req.append(UInt8(nmB.count)); req.append(nmB)
-                                req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-                                req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                                req.append(UInt8((localPort >> 8) & 0xFF))
+                                req.append(UInt8(localPort & 0xFF))
                                 req.append(0)
                                 req.append(UInt8(ownB.count)); req.append(ownB)
                                 req.append(0x02) // 0x02 = 离线解除配对同步探测
@@ -740,9 +783,10 @@ final class TransferManager: ObservableObject {
 
                 // 原路发回 from（保留 NAT 映射源端口），穿透跨路由 NAT 映射
                 if isReply == 0x00 {
+                    let localPort = self.listenPort
                     var reply = Data("MFDP".utf8)
-                    reply.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-                    reply.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                    reply.append(UInt8((localPort >> 8) & 0xFF))
+                    reply.append(UInt8(localPort & 0xFF))
                     let idB = Data(self.identity.deviceId.utf8)
                     let nmB = Data(self.deviceName.utf8)
                     reply.append(UInt8(idB.count)); reply.append(idB)
@@ -1411,6 +1455,7 @@ final class TransferManager: ObservableObject {
 
         if isOutbound {
             let isReconnect = !isFreshPair && savedPeers.contains(where: { $0.ip == remoteIp })
+            let localPort = self.listenPort
             let idB = Data(identity.deviceId.utf8)
             let nmB = Data(deviceName.utf8)
             let cdB = Data(expectedCode.utf8)
@@ -1418,8 +1463,8 @@ final class TransferManager: ObservableObject {
             var req = Data([0x01, UInt8(idB.count)])
             req.append(idB)
             req.append(UInt8(nmB.count)); req.append(nmB)
-            req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-            req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+            req.append(UInt8((localPort >> 8) & 0xFF))
+            req.append(UInt8(localPort & 0xFF))
             req.append(UInt8(cdB.count)); req.append(cdB)
             req.append(UInt8(ownB.count)); req.append(ownB)
             req.append(isReconnect ? 0x01 : 0x00)
@@ -1497,14 +1542,15 @@ final class TransferManager: ObservableObject {
             let peerMode: UInt8 = (pos < req.count) ? req[pos] : 0x01
 
             func sendAck(_ st: UInt8) {
+                let localPort = self.listenPort
                 let idB = Data(identity.deviceId.utf8)
                 let nmB = Data(deviceName.utf8)
                 let ownB = Data(identity.pairCode.utf8)
                 var ack = Data([0x02, st, UInt8(idB.count)])
                 ack.append(idB)
                 ack.append(UInt8(nmB.count)); ack.append(nmB)
-                ack.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-                ack.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                ack.append(UInt8((localPort >> 8) & 0xFF))
+                ack.append(UInt8(localPort & 0xFF))
                 ack.append(UInt8(ownB.count)); ack.append(ownB)
                 _ = sendFrame(session: session, plain: ack)
             }
@@ -1705,6 +1751,7 @@ final class TransferManager: ObservableObject {
 
                 DispatchQueue.main.async {
                     self.progressGen &+= 1
+                    self.isProgressFinishing = false
                     self.isTransferring = true
                     self.progressLabel = "正在接收：\(curName)"
                     self.progressValue = pct
@@ -1782,6 +1829,7 @@ final class TransferManager: ObservableObject {
                     if !alreadyAborted {
                         DispatchQueue.main.async {
                             self.progressGen &+= 1
+                            self.isProgressFinishing = false
                             self.isTransferring = false
                             if UIApplication.shared.applicationState == .background {
                                 self.performBackgroundSuspend()
@@ -1817,6 +1865,7 @@ final class TransferManager: ObservableObject {
         if hadIncompleteRecv {
             DispatchQueue.main.async {
                 self.progressGen &+= 1
+                self.isProgressFinishing = false
                 self.isTransferring = false
                 if UIApplication.shared.applicationState == .background {
                     self.performBackgroundSuspend()
@@ -2118,6 +2167,7 @@ final class TransferManager: ObservableObject {
 
         DispatchQueue.main.async {
             self.progressGen &+= 1
+            self.isProgressFinishing = false
             self.isTransferring = false
             if UIApplication.shared.applicationState == .background {
                 self.performBackgroundSuspend()
@@ -2161,7 +2211,8 @@ final class TransferManager: ObservableObject {
         let joined = ips.isEmpty ? "未连接 Wi-Fi" : ips.joined(separator: " / ")
         let primaryIp = ips.first ?? "127.0.0.1"
         let currentName = deviceName
-        let key = "\(primaryIp):\(Constants.DEFAULT_PORT):\(currentName)"
+        let port = listenPort
+        let key = "\(primaryIp):\(port):\(currentName)"
    
         DispatchQueue.main.async {
             if self.localIpDisplay != joined {
@@ -2169,12 +2220,12 @@ final class TransferManager: ObservableObject {
             }
             if self.cachedQrKey != key || self.cachedQrImage == nil {
                 self.cachedQrKey = key
-                self.cachedQrImage = self.generateEncryptedQrImage(ip: primaryIp, name: currentName)
+                self.cachedQrImage = self.generateEncryptedQrImage(ip: primaryIp, port: port, name: currentName)
             }
         }
     }
 
-    private func generateEncryptedQrImage(ip: String, name: String) -> UIImage? {
+    private func generateEncryptedQrImage(ip: String, port: UInt16, name: String) -> UIImage? {
         var shortName = name
         while shortName.utf8.count > 16 {
             shortName.removeLast()
@@ -2192,8 +2243,8 @@ final class TransferManager: ObservableObject {
         }
         let cdB = Data(identity.pairCode.utf8)
         let nmB = Data(shortName.utf8)
-        plain.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-        plain.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+        plain.append(UInt8((port >> 8) & 0xFF))
+        plain.append(UInt8(port & 0xFF))
         plain.append(UInt8(cdB.count)); plain.append(cdB)
         plain.append(UInt8(nmB.count)); plain.append(nmB)
 
@@ -2436,6 +2487,7 @@ final class TransferManager: ObservableObject {
                 }
                 if nwAttempt.conn != nil || bsdFd >= 0 {
                     let tmp = Session(fd: bsdFd, info: target, nwConn: nwAttempt.conn)
+                    let localPort = self.listenPort
                     let idB = Data(self.identity.deviceId.utf8)
                     let nmB = Data(self.deviceName.utf8)
                     let cdB = Data(target.pairCode.utf8)
@@ -2443,8 +2495,8 @@ final class TransferManager: ObservableObject {
                     var req = Data([0x01, UInt8(idB.count)])
                     req.append(idB)
                     req.append(UInt8(nmB.count)); req.append(nmB)
-                    req.append(UInt8((Constants.DEFAULT_PORT >> 8) & 0xFF))
-                    req.append(UInt8(Constants.DEFAULT_PORT & 0xFF))
+                    req.append(UInt8((localPort >> 8) & 0xFF))
+                    req.append(UInt8(localPort & 0xFF))
                     req.append(UInt8(cdB.count)); req.append(cdB)
                     req.append(UInt8(ownB.count)); req.append(ownB)
                     if self.sendFrame(session: tmp, plain: req), self.recvFrame(session: tmp) != nil {

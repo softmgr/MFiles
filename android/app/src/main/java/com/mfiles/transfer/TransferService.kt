@@ -402,7 +402,7 @@ class TransferService : Service() {
         )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("传送门 跨路由传输运行中")
-            .setContentText("本机固定配对码：${identity.pairCode} | 端口：${Constants.DEFAULT_PORT}")
+            .setContentText("本机固定配对码：${identity.pairCode} | 端口：${getListenPort()}")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -440,6 +440,78 @@ class TransferService : Service() {
         return sb.toString()
     }
 
+    fun getListenPort(): Int {
+        val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+        val saved = prefs.getInt("listen_port", Constants.DEFAULT_PORT)
+        return if (saved in 1024..65535) saved else Constants.DEFAULT_PORT
+    }
+
+    fun setListenPort(newPort: Int): Boolean {
+        if (newPort !in 1024..65535) return false
+        val oldPort = getListenPort()
+        getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("listen_port", newPort).apply()
+        if (oldPort != newPort) {
+            restartTcpListener()
+            updateForegroundNotification()
+            lastBroadcastSentMs = 0L
+        }
+        return true
+    }
+
+    private fun updateForegroundNotification() {
+        val channelId = "mfiles_transfer_channel"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            101,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(this, channelId)
+            .setContentTitle("传送门 跨路由传输运行中")
+            .setContentText("本机固定配对码：${identity.pairCode} | 端口：${getListenPort()}")
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+        nm.notify(101, notif)
+    }
+
+    private fun startTcpListenerLoop(port: Int) {
+        ioPool.execute {
+            try {
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
+                serverSocket = ss
+                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 已监听端口 $port，配对码：${identity.pairCode}")
+                reconnectLastPeerIfNeeded()
+                while (running.get() && serverSocket === ss && !ss.isClosed) {
+                    val cs = ss.accept() ?: break
+                    val remoteIp = (cs.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
+                    ioPool.execute { handleSocket(cs, remoteIp, false, "") }
+                }
+            } catch (e: Exception) {
+                if (running.get() && serverSocket?.isClosed != true) {
+                    log("端口 $port 监听异常：${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun restartTcpListener() {
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+        if (running.get()) {
+            startTcpListenerLoop(getListenPort())
+        }
+    }
+
     fun getDeviceName(): String {
         val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
         val saved = prefs.getString("custom_device_name", null)
@@ -468,8 +540,8 @@ class TransferService : Service() {
                 val nameBytes = finalName.toByteArray(Charsets.UTF_8)
                 val out = ByteArrayOutputStream().apply {
                     write("MFDP".toByteArray(Charsets.UTF_8))
-                    write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                    write(Constants.DEFAULT_PORT and 0xFF)
+                    write((getListenPort() shr 8) and 0xFF)
+                    write(getListenPort() and 0xFF)
                     write(idBytes.size); write(idBytes)
                     write(nameBytes.size); write(nameBytes)
                     write(0x00)
@@ -546,8 +618,8 @@ class TransferService : Service() {
             val idB = identity.deviceId.toByteArray(Charsets.UTF_8)
             val pkt = ByteArrayOutputStream().apply {
                 write("MFCR".toByteArray(Charsets.UTF_8))
-                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                write(Constants.DEFAULT_PORT and 0xFF)
+                write((getListenPort() shr 8) and 0xFF)
+                write(getListenPort() and 0xFF)
                 write(idB.size)
                 write(idB)
             }.toByteArray()
@@ -562,7 +634,7 @@ class TransferService : Service() {
             try {
                 serverSocket = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(Constants.DEFAULT_PORT))
+                    InetSocketAddress(getListenPort())
                 }
                 log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 服务已启动，配对码：${identity.pairCode}")
                 reconnectLastPeerIfNeeded()
@@ -605,7 +677,7 @@ class TransferService : Service() {
                                     val targetPort = when {
                                         senderTcpPort > 0 -> senderTcpPort
                                         saved.port > 0 -> saved.port
-                                        else -> Constants.DEFAULT_PORT
+                                        else -> getListenPort()
                                     }
                                     connectToPeer(senderIp, targetPort, saved.pairCode, isAutoReconnect = true)
                                 }
@@ -641,8 +713,8 @@ class TransferService : Service() {
                                     val nmB = getDeviceName().toByteArray(Charsets.UTF_8)
                                     val reply = ByteArrayOutputStream().apply {
                                         write("MFDP".toByteArray(Charsets.UTF_8))
-                                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                                        write(Constants.DEFAULT_PORT and 0xFF)
+                                        write((getListenPort() shr 8) and 0xFF)
+                                        write(getListenPort() and 0xFF)
                                         write(idB.size); write(idB)
                                         write(nmB.size); write(nmB)
                                         write(0x01)
@@ -658,7 +730,7 @@ class TransferService : Service() {
                                     ioPool.execute {
                                         try {
                                             val s = Socket()
-                                            val targetPort = if (port > 0) port else Constants.DEFAULT_PORT
+                                            val targetPort = if (port > 0) port else getListenPort()
                                             s.connect(InetSocketAddress(senderIp, targetPort), 1500)
                                             val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
                                             val tmp = PeerSession(s, PeerInfo(devId, devName, senderIp, targetPort, ""))
@@ -669,8 +741,8 @@ class TransferService : Service() {
                                                 write(0x01)
                                                 write(idB.size); write(idB)
                                                 write(nmB.size); write(nmB)
-                                                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                                                write(Constants.DEFAULT_PORT and 0xFF)
+                                                write((getListenPort() shr 8) and 0xFF)
+                                                write(getListenPort() and 0xFF)
                                                 write(0)
                                                 write(ownB.size); write(ownB)
                                                 write(0x02) // 0x02 = 离线解除配对同步探测
@@ -727,8 +799,8 @@ class TransferService : Service() {
                         val nameBytes = getDeviceName().toByteArray(Charsets.UTF_8)
                         val out = ByteArrayOutputStream().apply {
                             write("MFDP".toByteArray(Charsets.UTF_8))
-                            write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                            write(Constants.DEFAULT_PORT and 0xFF)
+                            write((getListenPort() shr 8) and 0xFF)
+                            write(getListenPort() and 0xFF)
                             write(idBytes.size); write(idBytes)
                             write(nameBytes.size); write(nameBytes)
                             write(0x00)
@@ -935,8 +1007,8 @@ class TransferService : Service() {
                 write(0x01)
                 write(idB.size); write(idB)
                 write(nmB.size); write(nmB)
-                write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                write(Constants.DEFAULT_PORT and 0xFF)
+                write((getListenPort() shr 8) and 0xFF)
+                write(getListenPort() and 0xFF)
                 write(cdB.size); write(cdB)
                 write(ownB.size); write(ownB)
                 write(if (isReconnect) 0x01 else 0x00)
@@ -1012,8 +1084,8 @@ class TransferService : Service() {
                     write(st)
                     write(idB.size); write(idB)
                     write(nmB.size); write(nmB)
-                    write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                    write(Constants.DEFAULT_PORT and 0xFF)
+                    write((getListenPort() shr 8) and 0xFF)
+                    write(getListenPort() and 0xFF)
                     write(ownB.size); write(ownB)
                 }.toByteArray()
                 sendEncryptedFrame(tempSess, ack)
@@ -1806,7 +1878,7 @@ class TransferService : Service() {
             ioPool.execute {
                 try {
                     val s = Socket()
-                    val port = if (savedCopy.port > 0) savedCopy.port else Constants.DEFAULT_PORT
+                    val port = if (savedCopy.port > 0) savedCopy.port else getListenPort()
                     s.connect(InetSocketAddress(savedCopy.ip, port), 1500)
                     val inStm = DataInputStream(BufferedInputStream(s.getInputStream()))
                     val tmp = PeerSession(s, savedCopy)
@@ -1818,8 +1890,8 @@ class TransferService : Service() {
                         write(0x01)
                         write(idB.size); write(idB)
                         write(nmB.size); write(nmB)
-                        write((Constants.DEFAULT_PORT shr 8) and 0xFF)
-                        write(Constants.DEFAULT_PORT and 0xFF)
+                        write((getListenPort() shr 8) and 0xFF)
+                        write(getListenPort() and 0xFF)
                         write(cdB.size); write(cdB)
                         write(ownB.size); write(ownB)
                     }.toByteArray()

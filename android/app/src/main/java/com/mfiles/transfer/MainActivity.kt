@@ -1,6 +1,7 @@
 package com.mfiles.transfer
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -14,13 +15,12 @@ import android.media.ImageReader
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
+import android.text.InputFilter
 import android.text.InputType
-import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.TextUtils
-import android.text.style.RelativeSizeSpan
-import android.text.style.StyleSpan
 import android.view.*
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.ComponentActivity
@@ -52,15 +52,22 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvLogs: TextView
     private lateinit var mainScroll: ScrollView
 
+    // 4 页面与悬浮液态玻璃底部导航栏
+    private var currentTab = 0
+    private lateinit var pagePager: PageSwipeContainer
+    private val navTabViews = mutableListOf<NavTabSlot>()
+    private lateinit var etListenPort: EditText
+    private lateinit var tvPortStatus: TextView
+
     private var refreshBgSwitchState: (() -> Unit)? = null
     private var isTempFillOverride = false
     private var savedLockedIp = ""
     private var savedLockedCode = ""
+    private var progressHideToken = 0
     private val logLines = ArrayDeque<String>()
     private var cachedQrBitmap: Bitmap? = null
     private var cachedQrKey: String = ""
     private var lastDisplayedIpJoined: String = ""
-    private var progressHideToken = 0
 
     private var activeScannerDialog: Dialog? = null
     private var activeZoomQrDialog: Dialog? = null
@@ -73,6 +80,14 @@ class MainActivity : ComponentActivity() {
     private var activeCaptureSession: CameraCaptureSession? = null
     private var activeImageReader: ImageReader? = null
     private var cameraThread: HandlerThread? = null
+
+    private data class NavTabSlot(
+        val container: LinearLayout,
+        val pillBg: android.graphics.drawable.GradientDrawable,
+        val iconView: ImageView,
+        val labelView: TextView,
+        val index: Int
+    )
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
@@ -116,6 +131,9 @@ class MainActivity : ComponentActivity() {
             bound = true
             bindCallbacks()
             syncLogsFromService()
+            if (::etListenPort.isInitialized) {
+                etListenPort.setText((service?.getListenPort() ?: Constants.DEFAULT_PORT).toString())
+            }
             refreshAll()
             service?.reconnectLastPeerIfNeeded()
         }
@@ -199,7 +217,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            if (isTempFillOverride) {
+            if (isTempFillOverride && currentTab == 0) {
                 val rIp = Rect().also { etIp.getGlobalVisibleRect(it) }
                 val rCode = Rect().also { etCode.getGlobalVisibleRect(it) }
                 val rBtn = Rect().also { btnConnect.getGlobalVisibleRect(it) }
@@ -287,17 +305,88 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun makeDeviceMonitorDrawable(tintColor: Int): android.graphics.drawable.Drawable {
+    private fun makeTabIconDrawable(tabIndex: Int, tintColor: Int): android.graphics.drawable.Drawable {
         return object : android.graphics.drawable.Drawable() {
-            private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = dp(1).coerceAtLeast(2) * 1.4f
-                strokeCap = android.graphics.Paint.Cap.ROUND
-                strokeJoin = android.graphics.Paint.Join.ROUND
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).coerceAtLeast(2) * 1.35f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
                 color = tintColor
             }
 
-            override fun draw(canvas: android.graphics.Canvas) {
+            override fun draw(canvas: Canvas) {
+                val w = bounds.width().toFloat()
+                val h = bounds.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+                when (tabIndex) {
+                    0 -> { // 主页（房子）
+                        val path = Path().apply {
+                            moveTo(w * 0.16f, h * 0.48f)
+                            lineTo(w * 0.50f, h * 0.18f)
+                            lineTo(w * 0.84f, h * 0.48f)
+                            moveTo(w * 0.25f, h * 0.42f)
+                            lineTo(w * 0.25f, h * 0.82f)
+                            lineTo(w * 0.75f, h * 0.82f)
+                            lineTo(w * 0.75f, h * 0.42f)
+                        }
+                        canvas.drawPath(path, p)
+                    }
+                    1 -> { // 文件（文件夹）
+                        val path = Path().apply {
+                            moveTo(w * 0.16f, h * 0.28f)
+                            lineTo(w * 0.42f, h * 0.28f)
+                            lineTo(w * 0.50f, h * 0.36f)
+                            lineTo(w * 0.84f, h * 0.36f)
+                            lineTo(w * 0.84f, h * 0.78f)
+                            lineTo(w * 0.16f, h * 0.78f)
+                            close()
+                        }
+                        canvas.drawPath(path, p)
+                    }
+                    2 -> { // 历史（时钟箭头）
+                        val cx = w * 0.50f
+                        val cy = h * 0.50f
+                        val r = w * 0.33f
+                        val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                        canvas.drawArc(oval, -45f, 300f, false, p)
+                        canvas.drawLine(cx, cy - r * 0.52f, cx, cy, p)
+                        canvas.drawLine(cx, cy, cx + r * 0.42f, cy + r * 0.22f, p)
+                    }
+                    3 -> { // 设置（齿轮）
+                        val cx = w * 0.50f
+                        val cy = h * 0.50f
+                        canvas.drawCircle(cx, cy, w * 0.16f, p)
+                        val rIn = w * 0.27f
+                        val rOut = w * 0.38f
+                        for (i in 0 until 8) {
+                            val rad = Math.toRadians(i * 45.0)
+                            val cos = Math.cos(rad).toFloat()
+                            val sin = Math.sin(rad).toFloat()
+                            canvas.drawLine(cx + rIn * cos, cy + rIn * sin, cx + rOut * cos, cy + rOut * sin, p)
+                        }
+                    }
+                }
+            }
+
+            override fun setAlpha(alpha: Int) { p.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { p.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun makeDeviceMonitorDrawable(tintColor: Int): android.graphics.drawable.Drawable {
+        return object : android.graphics.drawable.Drawable() {
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).coerceAtLeast(2) * 1.4f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = tintColor
+            }
+
+            override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
                 if (w <= 0f || h <= 0f) return
@@ -305,7 +394,7 @@ class MainActivity : ComponentActivity() {
                 val padX = w * 0.10f
                 val topY = h * 0.16f
                 val screenBottom = h * 0.68f
-                val rect = android.graphics.RectF(padX, topY, w - padX, screenBottom)
+                val rect = RectF(padX, topY, w - padX, screenBottom)
                 val corner = w * 0.10f
                 canvas.drawRoundRect(rect, corner, corner, strokePaint)
 
@@ -315,16 +404,170 @@ class MainActivity : ComponentActivity() {
                 canvas.drawLine(w * 0.30f, baseY, w * 0.70f, baseY, strokePaint)
             }
 
-            override fun setAlpha(alpha: Int) {
-                strokePaint.alpha = alpha
-            }
-
-            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-                strokePaint.colorFilter = colorFilter
-            }
-
+            override fun setAlpha(alpha: Int) { strokePaint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { strokePaint.colorFilter = colorFilter }
             @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    // 支持左右滑动切换 4 个页面（自动避让已配对设备的左滑删除手势）
+    private inner class PageSwipeContainer(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
+        private var velocityTracker: VelocityTracker? = null
+        private var downX = 0f
+        private var downY = 0f
+        private var isHorizontalPaging = false
+        private var ignoreGesture = false
+        private var activeAnimator: ValueAnimator? = null
+        private var dragOffsetPx = 0f
+
+        private fun isTouchInsidePeerRow(rawX: Float, rawY: Float): Boolean {
+            if (currentTab != 0 || !::peersContainer.isInitialized) return false
+            val rect = Rect()
+            peersContainer.getGlobalVisibleRect(rect)
+            return rect.contains(rawX.toInt(), rawY.toInt())
+        }
+
+        private fun applyPagePositions(offsetPx: Float) {
+            dragOffsetPx = offsetPx
+            val w = width.toFloat()
+            if (w <= 0f) return
+            for (i in 0 until childCount) {
+                getChildAt(i).translationX = (i - currentTab) * w + offsetPx
+            }
+        }
+
+        fun switchToPage(targetIndex: Int, animated: Boolean = true) {
+            val clamped = targetIndex.coerceIn(0, (childCount - 1).coerceAtLeast(0))
+            activeAnimator?.cancel()
+            val w = width.toFloat()
+            if (!animated || w <= 0f) {
+                currentTab = clamped
+                dragOffsetPx = 0f
+                for (i in 0 until childCount) {
+                    getChildAt(i).translationX = (i - currentTab) * w
+                }
+                updateNavBarSelection(clamped)
+                return
+            }
+
+            val startOffset = dragOffsetPx
+            val endOffset = (currentTab - clamped) * w
+            updateNavBarSelection(clamped)
+            activeAnimator = ValueAnimator.ofFloat(startOffset, endOffset).apply {
+                duration = 260L
+                interpolator = DecelerateInterpolator(2.2f)
+                addUpdateListener { anim ->
+                    val cur = anim.animatedValue as Float
+                    for (i in 0 until childCount) {
+                        getChildAt(i).translationX = (i - currentTab) * w + cur
+                    }
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        currentTab = clamped
+                        dragOffsetPx = 0f
+                        for (i in 0 until childCount) {
+                            getChildAt(i).translationX = (i - currentTab) * w
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            val w = (right - left).toFloat()
+            for (i in 0 until childCount) {
+                getChildAt(i).translationX = (i - currentTab) * w + dragOffsetPx
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    isHorizontalPaging = false
+                    ignoreGesture = isSwipingPeerRow || openSwipeLayout != null || isTouchInsidePeerRow(ev.rawX, ev.rawY)
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (ignoreGesture || isSwipingPeerRow) return false
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (!isHorizontalPaging && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.45f) {
+                        activeAnimator?.cancel()
+                        isHorizontalPaging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    isHorizontalPaging = false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (ignoreGesture || isSwipingPeerRow) return false
+            velocityTracker?.addMovement(ev)
+            val w = width.toFloat().coerceAtLeast(1f)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (!isHorizontalPaging && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.45f) {
+                        activeAnimator?.cancel()
+                        isHorizontalPaging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (isHorizontalPaging) {
+                        val atLeftEdge = (currentTab == 0 && dx > 0f)
+                        val atRightEdge = (currentTab == childCount - 1 && dx < 0f)
+                        val adjusted = if (atLeftEdge || atRightEdge) dx * 0.28f else dx
+                        applyPagePositions(adjusted)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    var vx = 0f
+                    velocityTracker?.let { vt ->
+                        vt.computeCurrentVelocity(1000)
+                        vx = vt.xVelocity
+                        vt.recycle()
+                    }
+                    velocityTracker = null
+                    val wasPaging = isHorizontalPaging
+                    isHorizontalPaging = false
+                    if (wasPaging) {
+                        val nextTab = when {
+                            ev.actionMasked == MotionEvent.ACTION_CANCEL -> currentTab
+                            vx < -minFlingVelocity * 2.0f || dragOffsetPx < -w * 0.22f -> (currentTab + 1).coerceAtMost(childCount - 1)
+                            vx > minFlingVelocity * 2.0f || dragOffsetPx > w * 0.22f -> (currentTab - 1).coerceAtLeast(0)
+                            else -> currentTab
+                        }
+                        switchToPage(nextTab, true)
+                        return true
+                    }
+                }
+            }
+            return true
         }
     }
 
@@ -360,7 +603,7 @@ class MainActivity : ComponentActivity() {
                 foregroundView.animate()
                     .translationX(0f)
                     .setDuration(220L)
-                    .setInterpolator(android.view.animation.DecelerateInterpolator(2.2f))
+                    .setInterpolator(DecelerateInterpolator(2.2f))
                     .withLayer()
                     .start()
             } else {
@@ -379,7 +622,7 @@ class MainActivity : ComponentActivity() {
                 foregroundView.animate()
                     .translationX(-deleteWidthPx)
                     .setDuration(220L)
-                    .setInterpolator(android.view.animation.DecelerateInterpolator(2.2f))
+                    .setInterpolator(DecelerateInterpolator(2.2f))
                     .withLayer()
                     .start()
             } else {
@@ -413,11 +656,7 @@ class MainActivity : ComponentActivity() {
                 vx > minFlingVelocity * 1.5f -> false
                 else -> curX < -deleteWidthPx * 0.42f
             }
-            if (shouldOpen) {
-                openSwipe(true)
-            } else {
-                closeSwipe(true)
-            }
+            if (shouldOpen) openSwipe(true) else closeSwipe(true)
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -446,7 +685,7 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    if (isHorizontalDrag || foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx) {
+                    if (isHorizontalDrag || (foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx)) {
                         settleSwipe(ev.actionMasked == MotionEvent.ACTION_CANCEL)
                     } else {
                         velocityTracker?.recycle()
@@ -504,9 +743,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateNavBarSelection(selectedIndex: Int) {
+        val night = isNightMode()
+        val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+        val inactiveColor = if (night) 0xCCAEAEB2.toInt() else 0xCC3C3C43.toInt()
+        val activePillBg = if (night) 0x330A84FF.toInt() else 0x1F007AFF.toInt()
+        val activePillStroke = if (night) 0x4D0A84FF.toInt() else 0x33007AFF.toInt()
+
+        for (slot in navTabViews) {
+            val active = (slot.index == selectedIndex)
+            slot.pillBg.setColor(if (active) activePillBg else Color.TRANSPARENT)
+            slot.pillBg.setStroke(if (active) dp(1) else 0, if (active) activePillStroke else Color.TRANSPARENT)
+            val tint = if (active) accentColor else inactiveColor
+            slot.iconView.setImageDrawable(makeTabIconDrawable(slot.index, tint))
+            slot.labelView.setTextColor(tint)
+            slot.labelView.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
     private fun buildUI() {
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
+        val primaryTextColor = if (night) Color.WHITE else Color.BLACK
         val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
         val borderColor = if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt()
         val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
@@ -518,9 +776,17 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
         }
 
-        val root = LinearLayout(this).apply {
+        pagePager = PageSwipeContainer(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // ==================== 第 1 页：主页（原有全部主控件） ====================
+        val homePage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(12), dp(12), dp(12), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -556,12 +822,12 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 0, 0, dp(2))
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(if (night) Color.WHITE else Color.BLACK)
+            setTextColor(primaryTextColor)
             hint = "设备名称"
             isSingleLine = true
             maxLines = 1
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
-            filters = arrayOf(android.text.InputFilter { source, start, end, dest, dstart, dend ->
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            filters = arrayOf(InputFilter { source, start, end, dest, dstart, dend ->
                 val cleanSrc = StringBuilder()
                 var i = start
                 while (i < end) {
@@ -583,7 +849,7 @@ class MainActivity : ComponentActivity() {
                 srcStr.substring(0, endIdx)
             })
             setOnEditorActionListener { v, actionId, _ ->
-                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
                     v.clearFocus()
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.hideSoftInputFromWindow(v.windowToken, 0)
@@ -611,7 +877,7 @@ class MainActivity : ComponentActivity() {
         tvPairCode = TextView(this).apply {
             textSize = 15.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(if (night) Color.WHITE else Color.BLACK)
+            setTextColor(primaryTextColor)
         }
         headerInfoCol.addView(etDeviceName)
         headerInfoCol.addView(tvLocalIp)
@@ -667,7 +933,7 @@ class MainActivity : ComponentActivity() {
         rightCol.addView(rightSpacer)
         rightCol.addView(btnAbout)
         topCard.addView(rightCol)
-        root.addView(topCard)
+        homePage.addView(topCard)
 
         // 手动连接区（0dp 水平内边距，左右边缘与上下卡片齐平）
         val inputRow = LinearLayout(this).apply {
@@ -711,14 +977,15 @@ class MainActivity : ComponentActivity() {
                 val ip = etIp.text.toString().trim()
                 val code = etCode.text.toString().trim()
                 if (ip.isNotEmpty() && code.isNotEmpty()) {
-                    service?.connectToPeer(ip, Constants.DEFAULT_PORT, code, isFreshPair = true)
+                    val targetPort = service?.getListenPort() ?: Constants.DEFAULT_PORT
+                    service?.connectToPeer(ip, targetPort, code, isFreshPair = true)
                 } else {
                     appendLog("请填写目标 IP 和 6 位配对码")
                 }
             }
         }
         inputRow.addView(etIp); inputRow.addView(etCode); inputRow.addView(btnConnect)
-        root.addView(inputRow)
+        homePage.addView(inputRow)
 
         // 操作按钮栏（左右各占一半，0dp 水平外边距，边缘与上下卡片齐平）
         val actionRow = LinearLayout(this).apply {
@@ -760,140 +1027,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
-        root.addView(actionRow)
+        homePage.addView(actionRow)
 
-        // 双列快捷开关栏：后台保活 + 屏幕常亮（与 iOS 端结构一致）
-        fun makeIosStyleSwitch(initialOn: Boolean): Triple<FrameLayout, android.graphics.drawable.GradientDrawable, View> {
-            val track = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(
-                    if (initialOn) 0xFF34C759.toInt()
-                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-                )
-            }
-            val thumb = View(this).apply {
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(Color.WHITE)
-                }
-                translationX = if (initialOn) dp(18).toFloat() else 0f
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
-            }
-            val box = FrameLayout(this).apply {
-                background = track
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                layoutParams = LinearLayout.LayoutParams(dp(42), dp(24))
-                addView(thumb)
-            }
-            return Triple(box, track, thumb)
-        }
-
-        val quickToggleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(10))
-        }
-
-        // 左列：后台保活（忽略电池优化白名单状态与引导）
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        var isIgnoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            pm?.isIgnoringBatteryOptimizations(packageName) == true
-        } else true
-
-        val (bgSwitchBox, bgTrack, bgThumb) = makeIosStyleSwitch(isIgnoringBatteryOpt)
-        refreshBgSwitchState = {
-            val ignored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                pm?.isIgnoringBatteryOptimizations(packageName) == true
-            } else true
-            bgTrack.setColor(
-                if (ignored) 0xFF34C759.toInt()
-                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-            )
-            bgThumb.translationX = if (ignored) dp(18).toFloat() else 0f
-        }
-
-        val bgCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = makeRoundedBg(cardBgColor)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(5)
-            }
-            addView(TextView(this@MainActivity).apply {
-                text = "后台保活"
-                textSize = 13f
-                setTextColor(if (night) Color.WHITE else Color.BLACK)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            addView(bgSwitchBox)
-            setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val curIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
-                    if (!curIgnored) {
-                        try {
-                            @SuppressLint("BatteryLife")
-                            val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = Uri.parse("package:$packageName")
-                            }
-                            startActivity(intent)
-                        } catch (_: Exception) {
-                            try {
-                                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            } catch (_: Exception) {}
-                        }
-                    } else {
-                        try {
-                            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        } catch (_: Exception) {}
-                    }
-                    postDelayed({ refreshBgSwitchState?.invoke() }, 800L)
-                }
-            }
-        }
-
-        // 右列：屏幕常亮
-        val (keepSwitchBox, keepTrack, keepThumb) = makeIosStyleSwitch(keepScreenOn)
-        val keepCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = makeRoundedBg(cardBgColor)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(5)
-            }
-            addView(TextView(this@MainActivity).apply {
-                text = "屏幕常亮"
-                textSize = 13f
-                setTextColor(if (night) Color.WHITE else Color.BLACK)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            addView(keepSwitchBox)
-            setOnClickListener {
-                keepScreenOn = !keepScreenOn
-                getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
-                    .edit().putBoolean("keep_screen_on", keepScreenOn).apply()
-                keepTrack.setColor(
-                    if (keepScreenOn) 0xFF34C759.toInt()
-                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
-                )
-                keepThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
-                if (keepScreenOn) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
-            }
-        }
-
-        quickToggleRow.addView(bgCard)
-        quickToggleRow.addView(keepCard)
-        root.addView(quickToggleRow)
-
-        // 中下部整体上下滚动区域：同层局域网设备 + 已配对/在线设备 + 运行日志框
         mainScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(84))
         }
 
         var lastScrollY = 0
@@ -923,7 +1063,6 @@ class MainActivity : ComponentActivity() {
         }
         scrollContent.addView(discoveredContainer)
 
-        // 已配对与在线设备列表
         scrollContent.addView(TextView(this).apply {
             text = "已配对 / 在线设备（最近连接排在首位）："
             textSize = 13f
@@ -935,7 +1074,6 @@ class MainActivity : ComponentActivity() {
         }
         scrollContent.addView(peersContainer)
 
-        // 底部常驻日志框（与上方控件等宽，最新日志显示在第 1 行）
         scrollContent.addView(TextView(this).apply {
             text = "运行与接收日志（最新在首行）："
             textSize = 13f
@@ -954,15 +1092,319 @@ class MainActivity : ComponentActivity() {
         }
         scrollContent.addView(tvLogs)
         mainScroll.addView(scrollContent)
-        root.addView(mainScroll)
-        screenRoot.addView(root)
+        homePage.addView(mainScroll)
 
-        // 浮动进度条状态卡片（文件名全宽 + 进度条 + 底部居中大号中止按钮）
+        // ==================== 第 2 页：文件（空白占位页面） ====================
+        val filesPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(84))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "文件"
+                textSize = 22f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(primaryTextColor)
+            })
+        }
+
+        // ==================== 第 3 页：历史（空白占位页面） ====================
+        val historyPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(84))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "历史"
+                textSize = 22f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(primaryTextColor)
+            })
+        }
+
+        // ==================== 第 4 页：设置（后台保活 + 屏幕常亮 + 监听端口号） ====================
+        fun makeIosStyleSwitch(initialOn: Boolean): Triple<FrameLayout, android.graphics.drawable.GradientDrawable, View> {
+            val track = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(
+                    if (initialOn) 0xFF34C759.toInt()
+                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                )
+            }
+            val thumb = View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.WHITE)
+                }
+                translationX = if (initialOn) dp(18).toFloat() else 0f
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20))
+            }
+            val box = FrameLayout(this).apply {
+                background = track
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(24))
+                addView(thumb)
+            }
+            return Triple(box, track, thumb)
+        }
+
+        val settingsPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(84))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "设置"
+                textSize = 22f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(primaryTextColor)
+                setPadding(0, 0, 0, dp(12))
+            })
+        }
+
+        // 1. 监听端口号设置卡片（与 Windows 端功能一致）
+        val initialPort = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+            .getInt("listen_port", Constants.DEFAULT_PORT)
+            .let { if (it in 1024..65535) it else Constants.DEFAULT_PORT }
+
+        val portCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeRoundedBg(cardBgColor, radiusDp = 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        val portRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val portTitleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(10)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "监听端口号"
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(primaryTextColor)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "默认 ${Constants.DEFAULT_PORT}（范围 1024-65535）"
+                textSize = 12f
+                setTextColor(secondaryTextColor)
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        etListenPort = EditText(this).apply {
+            setText(initialPort.toString())
+            textSize = 14f
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_NUMBER
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            filters = arrayOf(InputFilter.LengthFilter(5))
+            background = makeRoundedBg(if (night) 0xFF2C2C2E.toInt() else Color.WHITE, borderColor, 8)
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(78), dp(36)).apply {
+                rightMargin = dp(8)
+            }
+        }
+        val btnSavePort = Button(this).apply {
+            text = "保存"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(accentColor, radiusDp = 8)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
+            setOnClickListener {
+                etListenPort.clearFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.hideSoftInputFromWindow(etListenPort.windowToken, 0)
+                val parsed = etListenPort.text.toString().trim().toIntOrNull()
+                if (parsed == null || parsed !in 1024..65535) {
+                    tvPortStatus.text = "端口号无效，请输入 1024 ~ 65535 之间的数字"
+                    tvPortStatus.setTextColor(destructiveText)
+                    tvPortStatus.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                val ok = service?.setListenPort(parsed) ?: false
+                if (ok) {
+                    cachedQrKey = ""
+                    refreshLocalIpAndQrIfNeeded()
+                    tvPortStatus.text = "已保存并监听端口 $parsed"
+                    tvPortStatus.setTextColor(if (night) 0xFF30D158.toInt() else 0xFF34C759.toInt())
+                    tvPortStatus.visibility = View.VISIBLE
+                }
+            }
+        }
+        tvPortStatus = TextView(this).apply {
+            textSize = 12f
+            visibility = View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        portRow.addView(portTitleCol)
+        portRow.addView(etListenPort)
+        portRow.addView(btnSavePort)
+        portCard.addView(portRow)
+        portCard.addView(tvPortStatus)
+        settingsPage.addView(portCard)
+
+        // 2. 后台保活与屏幕常亮设置卡片
+        val toggleCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeRoundedBg(cardBgColor, radiusDp = 12)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isIgnoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } else true
+
+        val (bgSwitchBox, bgTrack, bgThumb) = makeIosStyleSwitch(isIgnoringBatteryOpt)
+        refreshBgSwitchState = {
+            val ignored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                pm?.isIgnoringBatteryOptimizations(packageName) == true
+            } else true
+            bgTrack.setColor(
+                if (ignored) 0xFF34C759.toInt()
+                else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+            )
+            bgThumb.translationX = if (ignored) dp(18).toFloat() else 0f
+        }
+
+        val bgRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(10)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = "后台保活"
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(primaryTextColor)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = "忽略电池优化以在锁屏或后台保持设备连接"
+                    textSize = 12f
+                    setTextColor(secondaryTextColor)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            })
+            addView(bgSwitchBox)
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val curIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                    if (!curIgnored) {
+                        try {
+                            @SuppressLint("BatteryLife")
+                            val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            } catch (_: Exception) {}
+                        }
+                    } else {
+                        try {
+                            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Exception) {}
+                    }
+                    postDelayed({ refreshBgSwitchState?.invoke() }, 800L)
+                }
+            }
+        }
+
+        val divider = View(this).apply {
+            setBackgroundColor(if (night) 0x26FFFFFF.toInt() else 0x1A000000.toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        }
+
+        val (keepSwitchBox, keepTrack, keepThumb) = makeIosStyleSwitch(keepScreenOn)
+        val keepRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(10)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = "屏幕常亮"
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(primaryTextColor)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = "传输大文件时保持屏幕唤醒，防止系统休眠"
+                    textSize = 12f
+                    setTextColor(secondaryTextColor)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            })
+            addView(keepSwitchBox)
+            setOnClickListener {
+                keepScreenOn = !keepScreenOn
+                getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+                    .edit().putBoolean("keep_screen_on", keepScreenOn).apply()
+                keepTrack.setColor(
+                    if (keepScreenOn) 0xFF34C759.toInt()
+                    else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
+                )
+                keepThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+
+        toggleCard.addView(bgRow)
+        toggleCard.addView(divider)
+        toggleCard.addView(keepRow)
+        settingsPage.addView(toggleCard)
+
+        pagePager.addView(homePage)
+        pagePager.addView(filesPage)
+        pagePager.addView(historyPage)
+        pagePager.addView(settingsPage)
+        screenRoot.addView(pagePager)
+
+        // ==================== 浮动进度条状态卡片（置于悬浮导航栏上方） ====================
         progressLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             background = makeRoundedBg(cardBgColor, borderColor, 12)
-            elevation = dp(8).toFloat()
+            elevation = dp(10).toFloat()
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -971,7 +1413,7 @@ class MainActivity : ComponentActivity() {
             ).apply {
                 leftMargin = dp(12)
                 rightMargin = dp(12)
-                bottomMargin = dp(12)
+                bottomMargin = dp(82)
             }
         }
         tvProgress = TextView(this).apply {
@@ -1014,6 +1456,70 @@ class MainActivity : ComponentActivity() {
         progressLayout.addView(btnAbortTransfer)
         screenRoot.addView(progressLayout)
 
+        // ==================== 仿 iOS 26 / iOS 27 App Store 悬浮液态玻璃底部导航栏 ====================
+        val glassCapsuleBg = android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+            if (night) intArrayOf(0xEB26262A.toInt(), 0xEB1A1A1E.toInt())
+            else intArrayOf(0xF2FFFFFF.toInt(), 0xECF4F4F8.toInt())
+        ).apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = dp(31).toFloat()
+            setStroke(dp(1), if (night) 0x33FFFFFF.toInt() else 0x22000000.toInt())
+        }
+
+        val floatingNavBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glassCapsuleBg
+            elevation = dp(10).toFloat()
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(60),
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(18)
+                rightMargin = dp(18)
+                bottomMargin = dp(12)
+            }
+        }
+
+        navTabViews.clear()
+        val tabTitles = listOf("主页", "文件", "历史", "设置")
+        for (i in tabTitles.indices) {
+            val pillDrawable = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(25).toFloat()
+            }
+            val ivIcon = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+            }
+            val tvLabel = TextView(this).apply {
+                text = tabTitles[i]
+                textSize = 10.5f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(2), 0, 0)
+            }
+            val slotContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                background = pillDrawable
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (i > 0) leftMargin = dp(4)
+                }
+                addView(ivIcon)
+                addView(tvLabel)
+                setOnClickListener {
+                    pagePager.switchToPage(i, true)
+                }
+            }
+            navTabViews.add(NavTabSlot(slotContainer, pillDrawable, ivIcon, tvLabel, i))
+            floatingNavBar.addView(slotContainer)
+        }
+        updateNavBarSelection(0)
+        screenRoot.addView(floatingNavBar)
+
         setContentView(screenRoot)
         applySystemBarTheme(night)
     }
@@ -1045,14 +1551,14 @@ class MainActivity : ComponentActivity() {
                 val token = progressHideToken
                 if (state.active) {
                     progressLayout.visibility = View.VISIBLE
-                    mainScroll.setPadding(0, 0, 0, dp(116))
+                    mainScroll.setPadding(0, 0, 0, dp(188))
                     tvProgress.text = "${state.label} (${state.percent}%)"
                     progressBar.progress = state.percent
                     btnAbortTransfer.isEnabled = true
                     btnAbortTransfer.alpha = 1.0f
                 } else if (state.percent >= 100) {
                     progressLayout.visibility = View.VISIBLE
-                    mainScroll.setPadding(0, 0, 0, dp(116))
+                    mainScroll.setPadding(0, 0, 0, dp(188))
                     tvProgress.text = "${state.label} (100%)"
                     progressBar.progress = 100
                     btnAbortTransfer.isEnabled = false
@@ -1060,14 +1566,14 @@ class MainActivity : ComponentActivity() {
                     progressLayout.postDelayed({
                         if (progressHideToken == token) {
                             progressLayout.visibility = View.GONE
-                            mainScroll.setPadding(0, 0, 0, 0)
+                            mainScroll.setPadding(0, 0, 0, dp(84))
                             btnAbortTransfer.isEnabled = true
                             btnAbortTransfer.alpha = 1.0f
                         }
                     }, 120L)
                 } else {
                     progressLayout.visibility = View.GONE
-                    mainScroll.setPadding(0, 0, 0, 0)
+                    mainScroll.setPadding(0, 0, 0, dp(84))
                     btnAbortTransfer.isEnabled = true
                     btnAbortTransfer.alpha = 1.0f
                 }
@@ -1107,10 +1613,11 @@ class MainActivity : ComponentActivity() {
         }
         tvPairCode.text = "配对码：${svc.identity.pairCode}"
 
+        val listenPort = svc.getListenPort()
         val ipList = svc.getLocalIpAddresses()
         val joined = ipList.joinToString("\n").ifEmpty { "未连接 Wi-Fi" }
         val primaryIp = ipList.firstOrNull() ?: "127.0.0.1"
-        val qrKey = "$primaryIp:${Constants.DEFAULT_PORT}:$currentName"
+        val qrKey = "$primaryIp:$listenPort:$currentName"
 
         if (joined != lastDisplayedIpJoined) {
             lastDisplayedIpJoined = joined
@@ -1120,7 +1627,7 @@ class MainActivity : ComponentActivity() {
             cachedQrKey = qrKey
             val payload = QrCodeHelper.buildEncryptedPayload(
                 primaryIp,
-                Constants.DEFAULT_PORT,
+                listenPort,
                 svc.identity.pairCode,
                 currentName
             )
@@ -1170,9 +1677,7 @@ class MainActivity : ComponentActivity() {
         container.setOnClickListener { dlg.dismiss() }
         headerTitle.setOnClickListener { dlg.dismiss() }
         bigQr.setOnClickListener { dlg.dismiss() }
-        dlg.setOnDismissListener {
-            activeZoomQrDialog = null
-        }
+        dlg.setOnDismissListener { activeZoomQrDialog = null }
         dlg.setContentView(container)
         activeZoomQrDialog = dlg
         dlg.show()
@@ -1847,12 +2352,8 @@ class MainActivity : ComponentActivity() {
                             }, handler)
                     } catch (_: Exception) {}
                 }
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                }
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                }
+                override fun onDisconnected(camera: CameraDevice) { camera.close() }
+                override fun onError(camera: CameraDevice, error: Int) { camera.close() }
             }, handler)
         } catch (_: Exception) {}
     }
@@ -1901,10 +2402,7 @@ class MainActivity : ComponentActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(primaryText)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val tvVer = TextView(this).apply {
@@ -1913,10 +2411,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val tvAuthor = TextView(this).apply {
@@ -1925,10 +2420,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val tvRepoUrl = TextView(this).apply {
@@ -1940,10 +2432,7 @@ class MainActivity : ComponentActivity() {
             paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
             gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener {
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(projectUrl)))
@@ -1959,22 +2448,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(14))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val tvStatus = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(secondaryText)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(0, dp(12), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val btnCheck = Button(this).apply {
@@ -1996,6 +2470,15 @@ class MainActivity : ComponentActivity() {
             stateListAnimator = null
             layoutParams = LinearLayout.LayoutParams(dp(200), dp(36))
             setOnClickListener { dlg.dismiss() }
+        }
+
+        val tvStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(secondaryText)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, dp(12), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         btnCheck.setOnClickListener {
