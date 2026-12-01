@@ -1942,7 +1942,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, dp(12), 0, 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2038,9 +2038,9 @@ class MainActivity : ComponentActivity() {
         root.addView(tvAuthor)
         root.addView(tvRepoUrl)
         root.addView(tvCopyright)
-        root.addView(tvStatus)
         root.addView(btnCheck)
         root.addView(btnClose)
+        root.addView(tvStatus)
 
         dlg.setContentView(root)
         dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
