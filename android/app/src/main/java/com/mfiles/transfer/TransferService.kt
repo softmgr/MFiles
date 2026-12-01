@@ -277,6 +277,7 @@ class TransferService : Service() {
 
     var onPeersUpdated: (() -> Unit)? = null
     var onPeerConnected: (() -> Unit)? = null
+    var onConnectFailed: (() -> Unit)? = null
     var onDiscoveryUpdated: (() -> Unit)? = null
     var onProgressUpdated: ((ProgressState) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
@@ -815,6 +816,7 @@ class TransferService : Service() {
                 }
 
                 log(if (isAutoReconnect) "自动重连失败（目标可能离线）" else "连接 $cleanIp:$resolvedPort 失败：无法连接到目标设备")
+                onConnectFailed?.invoke()
                 onPeersUpdated?.invoke()
             } finally {
                 connectingEndpoints.remove(endpointKey)
@@ -944,6 +946,7 @@ class TransferService : Service() {
             val ack = recvEncryptedFrame(inStream)
             if (ack == null || ack.size < 6 || ack[0] != 0x02.toByte()) {
                 log("握手失败：密钥不匹配或协议异常")
+                onConnectFailed?.invoke()
                 closeSession(tempSess); return
             }
             val status = ack[1].toInt() and 0xFF
@@ -964,6 +967,7 @@ class TransferService : Service() {
             }
             if (status != 0x00) {
                 log("配对失败：6位配对码错误")
+                onConnectFailed?.invoke()
                 closeSession(tempSess); return
             }
 

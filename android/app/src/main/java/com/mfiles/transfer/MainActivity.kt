@@ -1027,6 +1027,16 @@ class MainActivity : ComponentActivity() {
                 activeZoomQrDialog = null
             }
         }
+        svc.onConnectFailed = {
+            runOnUiThread {
+                if (isTempFillOverride) {
+                    isTempFillOverride = false
+                    etIp.setText(savedLockedIp)
+                    etCode.setText(savedLockedCode)
+                    setConnectionInputsEnabled(false)
+                }
+            }
+        }
         svc.onProgressUpdated = { state ->
             runOnUiThread {
                 progressLayout.visibility = if (state.active) View.VISIBLE else View.GONE
@@ -1837,6 +1847,7 @@ class MainActivity : ComponentActivity() {
         val secondaryText = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
         val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
         val projectUrl = "https://github.com/softmgr/MFiles-Public"
+        val dlgWidth = (resources.displayMetrics.widthPixels * 0.88f).toInt().coerceIn(dp(330), dp(400))
 
         val dlg = Dialog(this)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -1845,8 +1856,8 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = makeRoundedBg(cardBg, radiusDp = 16)
-            setPadding(dp(24), dp(24), dp(24), dp(20))
-            layoutParams = ViewGroup.LayoutParams(dp(310), ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(16), dp(24), dp(16), dp(20))
+            layoutParams = ViewGroup.LayoutParams(dlgWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
         val ivLogo = ImageView(this).apply {
@@ -1862,6 +1873,10 @@ class MainActivity : ComponentActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(primaryText)
             gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val tvVer = TextView(this).apply {
@@ -1870,6 +1885,10 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val tvAuthor = TextView(this).apply {
@@ -1877,16 +1896,26 @@ class MainActivity : ComponentActivity() {
             textSize = 13.5f
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val tvRepoUrl = TextView(this).apply {
             text = projectUrl
             textSize = 12.5f
+            isSingleLine = true
+            maxLines = 1
             setTextColor(accentColor)
             paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
             gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
             setOnClickListener {
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(projectUrl)))
@@ -1897,9 +1926,15 @@ class MainActivity : ComponentActivity() {
         val tvCopyright = TextView(this).apply {
             text = "Copyright © 2026 softmgr. All rights reserved."
             textSize = 11f
+            isSingleLine = true
+            maxLines = 1
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val tvStatus = TextView(this).apply {
@@ -1908,6 +1943,10 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             visibility = View.GONE
             setPadding(0, 0, 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val btnCheck = Button(this).apply {
@@ -1916,7 +1955,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             background = makeRoundedBg(accentColor, radiusDp = 8)
             stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(dp(190), dp(40)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(200), dp(40)).apply {
                 bottomMargin = dp(8)
             }
         }
@@ -1927,7 +1966,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(secondaryText)
             background = makeRoundedBg(if (night) 0xFF2C2C2E.toInt() else 0xFFF2F2F7.toInt(), radiusDp = 8)
             stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(dp(190), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(200), dp(36))
             setOnClickListener { dlg.dismiss() }
         }
 
@@ -2006,6 +2045,7 @@ class MainActivity : ComponentActivity() {
         dlg.setContentView(root)
         dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dlg.show()
+        dlg.window?.setLayout(dlgWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
     private fun isRemoteVersionNewer(remote: String, local: String): Boolean {

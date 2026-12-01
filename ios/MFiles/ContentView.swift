@@ -533,10 +533,13 @@ struct ContentView: View {
                 }
             }
             .padding(12)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                dismissKeyboardAndCancelTempOverride()
-            }
+            .background(
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissKeyboardAndCancelTempOverride()
+                    }
+            )
 
             // 浮动文件传输进度条（悬浮于主窗口底部，文件名全宽 + 进度条 + 居中大号中止按钮）
             if mgr.isTransferring {
@@ -636,6 +639,13 @@ struct ContentView: View {
             syncInputsWithConnectionState()
             if showZoomedQr {
                 showZoomedQr = false
+            }
+        }
+        .onChange(of: mgr.peerConnectFailedTick) { _ in
+            if isTempFillOverride {
+                isTempFillOverride = false
+                ipInput = savedLockedIp
+                codeInput = savedLockedCode
             }
         }
         .sheet(isPresented: $showTargetSheet) {
@@ -1177,12 +1187,15 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         onDeleteTapped?()
     }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if isOpenOrOpening && !deleteButton.isHidden && deleteButton.frame.contains(point) {
+            return deleteButton
+        }
+        return super.hitTest(point, with: event)
+    }
+
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
-        guard gr.state == .ended, isOpenOrOpening else { return }
-        let pt = gr.location(in: self)
-        if deleteButton.frame.contains(pt) {
-            didTapDelete()
-        } else {
+        if gr.state == .ended && isOpenOrOpening {
             settle(open: false, velocityX: 0)
         }
     }
@@ -1225,9 +1238,21 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         }
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === tapRecognizer {
+            // 触摸落在红色删除按钮上时，直接交给 UIButton 原生 .touchUpInside 处理
+            if touch.view is UIControl || deleteButton.frame.contains(touch.location(in: self)) {
+                return false
+            }
+        }
+        return true
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === tapRecognizer {
-            return isOpenOrOpening
+            guard isOpenOrOpening else { return false }
+            let pt = tapRecognizer.location(in: self)
+            return !deleteButton.frame.contains(pt)
         }
         if gestureRecognizer === panRecognizer {
             let v = panRecognizer.velocity(in: self)

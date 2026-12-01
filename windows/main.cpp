@@ -1851,7 +1851,7 @@ namespace {
                 if (!g_hConnectWnd || !IsWindow(g_hConnectWnd)) {
                     UINT dpi = GetWindowDpiSafe(hwnd);
                     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE;
-                    RECT wrc = CalcWindowRectForClient(kConnectMinClientW, kConnectMinClientH, style, 0, dpi);
+                    RECT wrc = CalcWindowRectForClient(kConnectMinClientW, kConnectMinClientH, style, WS_EX_TOPMOST, dpi);
                     int minW = wrc.right - wrc.left;
                     int minH = wrc.bottom - wrc.top;
                     int x = 0, y = 0, w = minW, h = minH;
@@ -1878,13 +1878,19 @@ namespace {
                         y = (wa.top + wa.bottom - h) / 2;
                     }
 
+                    // hWndParent 传 nullptr，确保最小化到任务栏而非任务栏上方小标题栏条
                     g_hConnectWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesConnectClass", L"传送门 - 连接与设备管理",
                         style, x, y, w, h,
-                        hwnd, nullptr, g_hInst, nullptr);
+                        nullptr, nullptr, g_hInst, nullptr);
                     RefreshConnectHeaderAndQr(g_hConnectWnd);
                     RefreshConnectWindowLists(g_hConnectWnd);
                     RefreshConnectLogs(g_hConnectWnd);
                 }
+                if (IsIconic(g_hConnectWnd)) {
+                    ShowWindow(g_hConnectWnd, SW_RESTORE);
+                    OpenIcon(g_hConnectWnd);
+                }
+                SetWindowPos(g_hConnectWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetForegroundWindow(g_hConnectWnd);
             } else if (id == IDM_SEND_FILES) {
                 OpenMultiFileDialogAndSend(hwnd);

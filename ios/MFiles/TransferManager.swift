@@ -37,6 +37,7 @@ final class TransferManager: ObservableObject {
     @Published var progressLabel = ""
     @Published var progressValue: Double = 0.0
     @Published var peerConnectedTick: Int = 0
+    @Published var peerConnectFailedTick: Int = 0
     private let keepScreenOnKey = "mfiles_keep_screen_on"
     @Published var keepScreenOn: Bool = UserDefaults.standard.bool(forKey: "mfiles_keep_screen_on") {
         didSet {
@@ -1067,6 +1068,9 @@ final class TransferManager: ObservableObject {
             self.log(isAutoReconnect
                 ? "自动重连失败（目标可能离线），可随时手动点击连接"
                 : "无法连接 \(cleanIp)（\(errReason)）")
+            DispatchQueue.main.async {
+                self.peerConnectFailedTick += 1
+            }
             self.refreshDeviceListsUI()
         }
     }
@@ -1418,6 +1422,9 @@ final class TransferManager: ObservableObject {
                   let ack = recvFrame(session: session), ack.count >= 6, ack[0] == 0x02 else {
                 closeSessionTransport(session)
                 log("握手失败：密钥不匹配")
+                DispatchQueue.main.async {
+                    self.peerConnectFailedTick += 1
+                }
                 return
             }
             let status = ack[1]
@@ -1444,6 +1451,9 @@ final class TransferManager: ObservableObject {
             guard status == 0x00 else {
                 closeSessionTransport(session)
                 log("配对失败：6位配对码错误")
+                DispatchQueue.main.async {
+                    self.peerConnectFailedTick += 1
+                }
                 return
             }
 
