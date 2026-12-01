@@ -1951,7 +1951,7 @@ namespace {
                     int h = wrc.bottom - wrc.top;
                     RECT wa{};
                     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                    g_hAboutWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesAboutClass", L"关于 传送门",
+                    g_hAboutWnd = CreateWindowExW(WS_EX_TOPMOST, L"MFilesAboutClass", L"关于",
                         style, (wa.left + wa.right - w) / 2, (wa.top + wa.bottom - h) / 2, w, h,
                         hwnd, nullptr, g_hInst, nullptr);
                 }
@@ -1965,7 +1965,7 @@ namespace {
                 auto peers = NetworkEngine::Instance().GetConnectedPeers();
                 if (!peers.empty()) {
                     std::wstring warn = L"当前仍有 " + std::to_wstring(peers.size()) + L" 台设备处于连接状态，确定要退出 传送门 吗？";
-                    if (ShowForegroundMessageBox(hwnd, warn.c_str(), L"传送门 退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                    if (ShowForegroundMessageBox(hwnd, warn.c_str(), L"退出确认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
                         return 0;
                     }
                 }
