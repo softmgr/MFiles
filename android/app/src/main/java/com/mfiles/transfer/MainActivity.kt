@@ -52,7 +52,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var mainScroll: ScrollView
 
     private var refreshBgSwitchState: (() -> Unit)? = null
-    private var refreshBgSwitchState: (() -> Unit)? = null
     private var isTempFillOverride = false
     private var savedLockedIp = ""
     private var savedLockedCode = ""
