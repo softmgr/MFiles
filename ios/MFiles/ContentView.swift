@@ -33,7 +33,6 @@ final class MainTabUIState: ObservableObject {
     @Published var showFilePicker: Bool = false
     @Published var showTargetSheet: Bool = false
     @Published var showZoomedQr: Bool = false
-    @Published var showLcSetupAlert: Bool = false
     @Published var hasCheckedLcOnLaunch: Bool = false
     @Published var pendingUrls: [URL] = []
     @Published var pendingClip: String?
@@ -49,12 +48,14 @@ final class MainTabUIState: ObservableObject {
     @Published var portStatusText: String?
     @Published var portStatusIsError: Bool = false
 
-    // 记录“连接”与“保存”按钮的全局屏幕区域，防止窗口级失焦监听抢先重置正在提交的输入
+    // 记录“连接”与“保存”按钮的全局屏幕区域，防止失焦监听抢先重置正在提交的输入
     var connectButtonGlobalFrame: CGRect = .zero
     var savePortButtonGlobalFrame: CGRect = .zero
 
     func dismissKeyboardAndCancelTempOverride(revertPort: Bool = true) {
-        focusCodeField = false
+        if focusCodeField {
+            focusCodeField = false
+        }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if swipedPeerId != nil {
             swipedPeerId = nil
@@ -73,8 +74,8 @@ final class MainTabUIState: ObservableObject {
     }
 }
 
-// 窗口级点击空白收起键盘与还原未保存输入监听器（不阻塞正常点击传递）
-private final class WindowInputDismissRecognizer: UIGestureRecognizer {
+// 标签页内容区点击空白收起键盘与还原未保存输入监听器（仅作用于标签页内部，不拦截任何弹窗/选择器）
+private final class TabContentInputDismissRecognizer: UIGestureRecognizer {
     var onShouldDismiss: (() -> Void)?
 
     override init(target: Any?, action: Selector?) {
@@ -187,7 +188,14 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var panStartIdx = 0
     private var isAnimatingTransition = false
     private var tabBarPanStartIdx = 0
-    private var windowDismissRecognizer: WindowInputDismissRecognizer?
+
+    private lazy var tabInputDismissRecognizer: TabContentInputDismissRecognizer = {
+        let gr = TabContentInputDismissRecognizer(target: nil, action: nil)
+        gr.onShouldDismiss = {
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+        }
+        return gr
+    }()
 
     var isTransitioningTab: Bool {
         return isInteractivePanning || isAnimatingTransition
@@ -251,6 +259,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
 
         view.addGestureRecognizer(pagePanRecognizer)
         view.addGestureRecognizer(scrollDismissPanRecognizer)
+        view.addGestureRecognizer(tabInputDismissRecognizer)
 
         // iOS 14~25 原生 UITabBar 补充按住左右滑动切换页面（iOS 26+ 使用系统原生液态玻璃滑动交互）
         if #unavailable(iOS 26.0) {
@@ -259,34 +268,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             barPan.delegate = self
             tabBar.addGestureRecognizer(barPan)
         }
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        installWindowDismissMonitor()
-    }
-
-    deinit {
-        if let gr = windowDismissRecognizer {
-            gr.view?.removeGestureRecognizer(gr)
-        }
-    }
-
-    private func installWindowDismissMonitor() {
-        guard let win = view.window else { return }
-        if let existing = windowDismissRecognizer {
-            if existing.view !== win {
-                existing.view?.removeGestureRecognizer(existing)
-                win.addGestureRecognizer(existing)
-            }
-            return
-        }
-        let gr = WindowInputDismissRecognizer(target: nil, action: nil)
-        gr.onShouldDismiss = {
-            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
-        }
-        win.addGestureRecognizer(gr)
-        windowDismissRecognizer = gr
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
@@ -1162,6 +1143,22 @@ struct ContentView: View {
         )
     }
 
+    private func presentLcSetupAlertNative() {
+        guard let presenter = TopVCNavigator.topMostViewController() else { return }
+        let alert = UIAlertController(
+            title: "检测到运行于 LiveContainer",
+            message: "为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。\n\n提示：若点击「打开」无反应，请先在 LiveContainer 中长按本应用图标 →「设置」→ 开启「修复文件导入」。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "暂不设置", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "去选择目录", style: .default) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self.presentNativeFolderPicker()
+            }
+        })
+        presenter.present(alert, animated: true, completion: nil)
+    }
+
     var body: some View {
         ZStack {
             NativeMainTabContainer(selectedTab: $uiState.selectedTab)
@@ -1247,7 +1244,7 @@ struct ContentView: View {
                 storage.refreshAuthorizationState()
                 if storage.isLiveContainer && !storage.hasValidAuthorizedFolder {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                        uiState.showLcSetupAlert = true
+                        presentLcSetupAlertNative()
                     }
                 }
             }
@@ -1335,18 +1332,6 @@ struct ContentView: View {
                     StorageManager.shared.cleanupTempFileUrls(leftover)
                 }
             }
-        }
-        .alert(isPresented: $uiState.showLcSetupAlert) {
-            Alert(
-                title: Text("检测到运行于 LiveContainer"),
-                message: Text("为使接收的文件可直接显示在系统「文件」App 中，请先选择一个目标目录（推荐在下一步直接点击「下载」或「我的iPhone」后点右上角「打开」）。\n\n程序将自动在该目录下创建「MFiles」目录用于后续读写。\n\n提示：若点击「打开」无反应，请先在 LiveContainer 中长按本应用图标 →「设置」→ 开启「修复文件导入」。"),
-                primaryButton: .default(Text("去选择目录")) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        presentNativeFolderPicker()
-                    }
-                },
-                secondaryButton: .cancel(Text("暂不设置"))
-            )
         }
     }
 }
