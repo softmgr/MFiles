@@ -305,9 +305,10 @@ struct ContentView: View {
 
     // 为任意页面包裹无回弹抽搐的左右滑动切页容器
     private func swipeablePage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        GeometryReader { geo in
+        let pageContent = content()
+        return GeometryReader { geo in
             let w = max(geo.size.width, 1)
-            content()
+            pageContent
                 .frame(width: w, height: geo.size.height)
                 .offset(x: pageDragOffset)
                 .simultaneousGesture(
