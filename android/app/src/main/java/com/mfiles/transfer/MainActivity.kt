@@ -230,9 +230,11 @@ class MainActivity : ComponentActivity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
-                registerReceiver(
+                ContextCompat.registerReceiver(
+                    this,
                     powerWhitelistReceiver,
-                    IntentFilter(PowerManager.ACTION_POWER_SAVE_WHITELIST_CHANGED)
+                    IntentFilter("android.os.action.POWER_SAVE_WHITELIST_CHANGED"),
+                    ContextCompat.RECEIVER_EXPORTED
                 )
                 isPowerReceiverRegistered = true
             } catch (_: Exception) {}

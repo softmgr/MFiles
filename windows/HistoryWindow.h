@@ -21,6 +21,10 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "shell32.lib")
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 class HistoryWindow {
 public:
     static HistoryWindow& Instance() {
@@ -56,19 +60,40 @@ public:
             classRegistered = true;
         }
 
-        int screenW = GetSystemMetrics(SM_CXSCREEN);
-        int screenH = GetSystemMetrics(SM_CYSCREEN);
-        int winW = (std::min)(820, (std::max)(620, screenW * 3 / 5));
-        int winH = (std::min)(560, (std::max)(420, screenH * 3 / 5));
-        int posX = (screenW - winW) / 2;
-        int posY = (screenH - winH) / 2;
+        UINT initDpi = QueryDpiForWindow(hOwner);
+        dpi_ = initDpi;
+
+        DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        RECT wrc = CalcWindowRectForClientDpi(kDefaultClientW, kDefaultClientH, style, 0, initDpi);
+        int winW = wrc.right - wrc.left;
+        int winH = wrc.bottom - wrc.top;
+
+        POINT ptCursor{};
+        GetCursorPos(&ptCursor);
+        HMONITOR hMon = (hOwner && IsWindow(hOwner))
+            ? MonitorFromWindow(hOwner, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(ptCursor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        RECT wa{};
+        if (GetMonitorInfoW(hMon, &mi)) {
+            wa = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        }
+
+        int workW = wa.right - wa.left;
+        int workH = wa.bottom - wa.top;
+        if (winW > workW - 24) winW = (std::max)(ScaleDpi(480, initDpi), workW - 24);
+        if (winH > workH - 24) winH = (std::max)(ScaleDpi(340, initDpi), workH - 24);
+        int posX = wa.left + (workW - winW) / 2;
+        int posY = wa.top + (workH - winH) / 2;
 
         // UTF-8 "传输历史": \u4F20\u8F93\u5386\u53F2
         hwnd_ = CreateWindowExW(
             0,
             L"MFilesHistoryWindowClass",
             L"\u4F20\u8F93\u5386\u53F2",
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            style,
             posX, posY, winW, winH,
             hOwner, nullptr, hInst_, this
         );
@@ -83,6 +108,11 @@ public:
 
 private:
     HistoryWindow() = default;
+
+    static constexpr int kDefaultClientW = 760;
+    static constexpr int kDefaultClientH = 500;
+    static constexpr int kMinClientW     = 540;
+    static constexpr int kMinClientH     = 360;
 
     static constexpr int kIdComboCategory = 3101;
     static constexpr int kIdEditSearch    = 3102;
@@ -111,6 +141,7 @@ private:
     HICON hIconBig_ = nullptr;
     HICON hIconSmall_ = nullptr;
     bool ownsExtractedIcons_ = false;
+    UINT dpi_ = 96;
 
     bool isDark_ = false;
     int32_t currentCategory_ = HistoryDatabase::CATEGORY_FILE;
@@ -125,6 +156,65 @@ private:
     int rightPressedRow_ = -1;
     POINT rightPressPt_{};
     bool rightLongPressTriggered_ = false;
+
+    static int ScaleDpi(int val, UINT dpi) {
+        return MulDiv(val, static_cast<int>(dpi), 96);
+    }
+
+    static UINT QueryDpiForWindow(HWND hwnd) {
+        using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+        static auto pGetDpiForWindow = reinterpret_cast<FnGetDpiForWindow>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")
+        );
+        if (pGetDpiForWindow && hwnd && IsWindow(hwnd)) {
+            UINT d = pGetDpiForWindow(hwnd);
+            if (d > 0) return d;
+        }
+        HDC hdc = GetDC(nullptr);
+        UINT sysDpi = 96;
+        if (hdc) {
+            int px = GetDeviceCaps(hdc, LOGPIXELSX);
+            if (px > 0) sysDpi = static_cast<UINT>(px);
+            ReleaseDC(nullptr, hdc);
+        }
+        return sysDpi;
+    }
+
+    static RECT CalcWindowRectForClientDpi(int clientW96, int clientH96, DWORD style, DWORD exStyle, UINT dpi) {
+        RECT rc{ 0, 0, ScaleDpi(clientW96, dpi), ScaleDpi(clientH96, dpi) };
+        using FnAdjustWindowRectExForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        static auto pAdjustForDpi = reinterpret_cast<FnAdjustWindowRectExForDpi>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi")
+        );
+        if (pAdjustForDpi) {
+            pAdjustForDpi(&rc, style, FALSE, exStyle, dpi);
+        } else {
+            AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+        }
+        return rc;
+    }
+
+    void RebuildAndApplyFont() {
+        HFONT hNewFont = CreateFontW(
+            -ScaleDpi(14, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI"
+        );
+        if (!hNewFont) return;
+
+        HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_ };
+        for (HWND c : ctrls) {
+            if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(hNewFont), TRUE);
+        }
+        if (hList_) {
+            HWND hHeader = ListView_GetHeader(hList_);
+            if (hHeader) {
+                SendMessageW(hHeader, WM_SETFONT, reinterpret_cast<WPARAM>(hNewFont), TRUE);
+            }
+        }
+        if (hFont_) DeleteObject(hFont_);
+        hFont_ = hNewFont;
+    }
 
     void ResolveMainIcons(HWND hOwner) {
         if (hIconBig_ || hIconSmall_) return;
@@ -368,28 +458,32 @@ private:
         GetClientRect(hwnd_, &rc);
         int w = rc.right - rc.left;
         int h = rc.bottom - rc.top;
-        int pad = 12;
-        int topH = 28;
 
-        int comboW = 126;
-        int clearHistW = 92;
-        int clearSearchW = 28;
-        int searchX = pad + comboW + 10;
-        int searchW = (std::max)(120, w - searchX - clearSearchW - 10 - clearHistW - pad);
+        int pad = ScaleDpi(12, dpi_);
+        int topH = ScaleDpi(28, dpi_);
+        int gap = ScaleDpi(10, dpi_);
 
-        if (hCombo_) MoveWindow(hCombo_, pad, pad, comboW, 200, TRUE);
+        int comboW = ScaleDpi(126, dpi_);
+        int comboDropH = ScaleDpi(220, dpi_);
+        int clearHistW = ScaleDpi(92, dpi_);
+        int clearSearchW = ScaleDpi(28, dpi_);
+        int searchX = pad + comboW + gap;
+        int searchW = (std::max)(ScaleDpi(120, dpi_), w - searchX - clearSearchW - gap - clearHistW - pad);
+
+        if (hCombo_) MoveWindow(hCombo_, pad, pad, comboW, comboDropH, TRUE);
         if (hEditSearch_) MoveWindow(hEditSearch_, searchX, pad, searchW, topH, TRUE);
-        if (hBtnClearQuery_) MoveWindow(hBtnClearQuery_, searchX + searchW + 2, pad, clearSearchW, topH, TRUE);
+        if (hBtnClearQuery_) MoveWindow(hBtnClearQuery_, searchX + searchW + ScaleDpi(2, dpi_), pad, clearSearchW, topH, TRUE);
         if (hBtnClearHist_) MoveWindow(hBtnClearHist_, w - pad - clearHistW, pad, clearHistW, topH, TRUE);
 
-        int listY = pad + topH + 10;
-        int listH = (std::max)(80, h - listY - pad);
+        int listY = pad + topH + gap;
+        int listH = (std::max)(ScaleDpi(80, dpi_), h - listY - pad);
         if (hList_) {
-            MoveWindow(hList_, pad, listY, w - pad * 2, listH, TRUE);
-            int c0 = 152;
-            int c1 = 56;
-            int c2 = 180;
-            int c3 = (std::max)(180, (w - pad * 2) - c0 - c1 - c2 - 24);
+            int listW = w - pad * 2;
+            MoveWindow(hList_, pad, listY, listW, listH, TRUE);
+            int c0 = ScaleDpi(152, dpi_);
+            int c1 = ScaleDpi(56, dpi_);
+            int c2 = ScaleDpi(180, dpi_);
+            int c3 = (std::max)(ScaleDpi(180, dpi_), listW - c0 - c1 - c2 - ScaleDpi(24, dpi_));
             ListView_SetColumnWidth(hList_, 0, c0);
             ListView_SetColumnWidth(hList_, 1, c1);
             ListView_SetColumnWidth(hList_, 2, c2);
@@ -397,9 +491,10 @@ private:
         }
 
         if (hToast_) {
-            int toastW = 164;
-            int toastH = 34;
-            MoveWindow(hToast_, (w - toastW) / 2, h - pad - toastH - 18, toastW, toastH, TRUE);
+            int toastW = ScaleDpi(164, dpi_);
+            int toastH = ScaleDpi(34, dpi_);
+            int toastBottom = ScaleDpi(18, dpi_);
+            MoveWindow(hToast_, (w - toastW) / 2, h - pad - toastH - toastBottom, toastW, toastH, TRUE);
             SetWindowPos(hToast_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
@@ -453,14 +548,15 @@ private:
         case WM_MOUSEMOVE: {
             int x = static_cast<short>(LOWORD(lParam));
             int y = static_cast<short>(HIWORD(lParam));
+            int moveSlop = ScaleDpi(6, self->dpi_);
             if (self->leftPressedRow_ >= 0) {
-                if (abs(x - self->leftPressPt_.x) > 6 || abs(y - self->leftPressPt_.y) > 6) {
+                if (abs(x - self->leftPressPt_.x) > moveSlop || abs(y - self->leftPressPt_.y) > moveSlop) {
                     self->leftPressedRow_ = -1;
                     KillTimer(self->hwnd_, kTimerLeftLongPress);
                 }
             }
             if (self->rightPressedRow_ >= 0) {
-                if (abs(x - self->rightPressPt_.x) > 6 || abs(y - self->rightPressPt_.y) > 6) {
+                if (abs(x - self->rightPressPt_.x) > moveSlop || abs(y - self->rightPressPt_.y) > moveSlop) {
                     self->rightPressedRow_ = -1;
                     KillTimer(self->hwnd_, kTimerRightLongPress);
                 }
@@ -517,16 +613,15 @@ private:
             INITCOMMONCONTROLSEX icex{ sizeof(icex), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
             InitCommonControlsEx(&icex);
 
+            dpi_ = QueryDpiForWindow(hwnd_);
             currentCategory_ = LoadSavedCategory();
-            hFont_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
             hToastBrush_ = CreateSolidBrush(RGB(32, 32, 36));
 
             hCombo_ = CreateWindowExW(
                 0, WC_COMBOBOXW, L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                0, 0, 120, 200, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdComboCategory)), hInst_, nullptr
+                0, 0, ScaleDpi(126, dpi_), ScaleDpi(220, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdComboCategory)), hInst_, nullptr
             );
             // "文件历史", "剪贴板历史"
             SendMessageW(hCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u6587\u4EF6\u5386\u53F2"));
@@ -536,7 +631,8 @@ private:
             hEditSearch_ = CreateWindowExW(
                 WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                0, 0, 200, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditSearch)), hInst_, nullptr
+                0, 0, ScaleDpi(200, dpi_), ScaleDpi(28, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditSearch)), hInst_, nullptr
             );
             SendMessageW(hEditSearch_, EM_SETCUEBANNER, TRUE,
                          reinterpret_cast<LPARAM>(L"\u8F93\u5165\u5173\u952E\u5B57\u6A21\u7CCA\u641C\u7D22..."));
@@ -544,20 +640,23 @@ private:
             hBtnClearQuery_ = CreateWindowExW(
                 0, L"BUTTON", L"\u00D7",
                 WS_CHILD | BS_PUSHBUTTON,
-                0, 0, 28, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearQuery)), hInst_, nullptr
+                0, 0, ScaleDpi(28, dpi_), ScaleDpi(28, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearQuery)), hInst_, nullptr
             );
 
             // "清空历史"
             hBtnClearHist_ = CreateWindowExW(
                 0, L"BUTTON", L"\u6E05\u7A7A\u5386\u53F2",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                0, 0, 92, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearHist)), hInst_, nullptr
+                0, 0, ScaleDpi(92, dpi_), ScaleDpi(28, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearHist)), hInst_, nullptr
             );
 
             hList_ = CreateWindowExW(
                 WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
-                0, 0, 600, 400, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListHistory)), hInst_, nullptr
+                0, 0, ScaleDpi(600, dpi_), ScaleDpi(400, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListHistory)), hInst_, nullptr
             );
             ListView_SetExtendedListViewStyle(hList_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
             SetWindowSubclass(hList_, &HistoryWindow::ListSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -567,33 +666,30 @@ private:
             col.fmt = LVCFMT_LEFT;
 
             col.pszText = const_cast<LPWSTR>(L"\u65E5\u671F\u65F6\u95F4"); // 日期时间
-            col.cx = 152;
+            col.cx = ScaleDpi(152, dpi_);
             ListView_InsertColumn(hList_, 0, &col);
 
             col.pszText = const_cast<LPWSTR>(L"\u65B9\u5411"); // 方向
-            col.cx = 56;
+            col.cx = ScaleDpi(56, dpi_);
             ListView_InsertColumn(hList_, 1, &col);
 
             col.pszText = const_cast<LPWSTR>(L"\u5BF9\u7AEF\u8BBE\u5907"); // 对端设备
-            col.cx = 180;
+            col.cx = ScaleDpi(180, dpi_);
             ListView_InsertColumn(hList_, 2, &col);
 
             col.pszText = const_cast<LPWSTR>(L"\u5185\u5BB9"); // 内容
-            col.cx = 360;
+            col.cx = ScaleDpi(320, dpi_);
             ListView_InsertColumn(hList_, 3, &col);
 
             // 已复制到剪贴板
             hToast_ = CreateWindowExW(
                 0, L"STATIC", L"\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F",
                 WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
-                0, 0, 164, 34, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdToastLabel)), hInst_, nullptr
+                0, 0, ScaleDpi(164, dpi_), ScaleDpi(34, dpi_),
+                hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdToastLabel)), hInst_, nullptr
             );
 
-            HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_ };
-            for (HWND c : ctrls) {
-                if (c && hFont_) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(hFont_), TRUE);
-            }
-
+            RebuildAndApplyFont();
             ApplyTheme();
             LayoutControls();
             ReloadRecords();
@@ -607,10 +703,35 @@ private:
             return 0;
         }
 
+        case WM_DPICHANGED: {
+            UINT newDpi = HIWORD(wParam);
+            if (newDpi > 0) {
+                dpi_ = newDpi;
+                RebuildAndApplyFont();
+                const auto* suggestedRect = reinterpret_cast<const RECT*>(lParam);
+                if (suggestedRect) {
+                    SetWindowPos(
+                        hwnd_, nullptr,
+                        suggestedRect->left, suggestedRect->top,
+                        suggestedRect->right - suggestedRect->left,
+                        suggestedRect->bottom - suggestedRect->top,
+                        SWP_NOZORDER | SWP_NOACTIVATE
+                    );
+                }
+                LayoutControls();
+                InvalidateRect(hwnd_, nullptr, TRUE);
+            }
+            return 0;
+        }
+
         case WM_GETMINMAXINFO: {
+            UINT curDpi = hwnd_ ? dpi_ : QueryDpiForWindow(nullptr);
+            DWORD style = hwnd_ ? static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE)) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN);
+            DWORD exStyle = hwnd_ ? static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)) : 0;
+            RECT minRc = CalcWindowRectForClientDpi(kMinClientW, kMinClientH, style, exStyle, curDpi);
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 560;
-            mmi->ptMinTrackSize.y = 380;
+            mmi->ptMinTrackSize.x = minRc.right - minRc.left;
+            mmi->ptMinTrackSize.y = minRc.bottom - minRc.top;
             return 0;
         }
 
