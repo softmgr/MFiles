@@ -180,9 +180,9 @@ private:
         }
         if (!dir.empty()) {
             CreateDirectoryW(dir.c_str(), nullptr);
-            return dir + L"\\MFiles.ini";
+            return dir + L"\\config.ini";
         }
-        return L".\\MFiles.ini";
+        return L".\\config.ini";
     }
 
     static int32_t LoadSavedCategory() {
