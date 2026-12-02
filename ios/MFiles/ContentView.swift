@@ -6,7 +6,7 @@ import CoreImage
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
-private enum TopVCNavigator {
+enum TopVCNavigator {
     static func topMostViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let keyWindow = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow })
