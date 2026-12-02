@@ -958,18 +958,34 @@ private struct HomeTabView: View {
     }
 }
 
-// MARK: - 第 2 页：文件（空白占位页面）
+// MARK: - 第 2 页：文件管理
 private struct FilesTabView: View {
+    @ObservedObject private var mgr = TransferManager.shared
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("文件")
-                .font(.title2.weight(.bold))
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        FileManagerTabView(
+            pairedDevicesProvider: {
+                mgr.savedPeers.map { p in
+                    FileSendTargetDevice(
+                        deviceId: p.deviceId,
+                        name: p.name,
+                        ip: p.ip,
+                        connected: p.connected
+                    )
+                }
+            },
+            onSendFilesToDevice: { urls, target in
+                if let peer = mgr.savedPeers.first(where: { $0.deviceId == target.deviceId }), !peer.connected {
+                    let port = peer.port > 0 ? peer.port : Constants.DEFAULT_PORT
+                    mgr.connectToPeer(ip: peer.ip, port: port, pairCode: peer.pairCode)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        mgr.sendFiles(urls: urls, targetIds: [target.deviceId])
+                    }
+                } else {
+                    mgr.sendFiles(urls: urls, targetIds: [target.deviceId])
+                }
+            }
+        )
     }
 }
 

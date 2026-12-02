@@ -1,0 +1,427 @@
+package com.mfiles.transfer
+
+import android.content.Context
+import android.os.Environment
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+data class ManagedFileItem(
+    val file: File,
+    val name: String,
+    val isDirectory: Boolean,
+    val lastModifiedMs: Long,
+    val byteSize: Long,
+    val childCount: Int = 0
+)
+
+data class TrashFileItem(
+    val trashId: String,
+    val name: String,
+    val originalRelativePath: String,
+    val isDirectory: Boolean,
+    val deletedAtMs: Long,
+    val byteSize: Long
+)
+
+object FileManagerRepository {
+    private const val TRASH_DIR_NAME = ".mfiles_trash"
+    private const val MANIFEST_NAME = "manifest.json"
+
+    const val SORT_COL_NONE = 0
+    const val SORT_COL_NAME = 1
+    const val SORT_COL_DATE = 2
+    const val SORT_COL_SIZE = 3
+
+    const val SORT_ORDER_NONE = 0
+    const val SORT_ORDER_ASC = 1
+    const val SORT_ORDER_DESC = 2
+
+    fun getRootDir(context: Context): File {
+        val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = if (dlDir != null) File(dlDir, "MFiles") else File(context.filesDir, "MFiles")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun getTrashDir(context: Context): File {
+        val trashDir = File(getRootDir(context), TRASH_DIR_NAME)
+        if (!trashDir.exists()) {
+            trashDir.mkdirs()
+        }
+        return trashDir
+    }
+
+    private fun getManifestFile(context: Context): File {
+        return File(getTrashDir(context), MANIFEST_NAME)
+    }
+
+    fun getRelativePath(rootDir: File, target: File): String {
+        val rootPath = rootDir.canonicalPath
+        val targetPath = target.canonicalPath
+        if (targetPath == rootPath) return ""
+        return if (targetPath.startsWith(rootPath + File.separator)) {
+            targetPath.substring(rootPath.length + 1).replace(File.separatorChar, '/')
+        } else {
+            target.name
+        }
+    }
+
+    fun listDirectory(
+        context: Context,
+        currentDir: File,
+        sortColumn: Int,
+        sortOrder: Int
+    ): List<ManagedFileItem> {
+        val rootDir = getRootDir(context)
+        val targetDir = if (currentDir.exists() && currentDir.isDirectory) currentDir else rootDir
+        val rawFiles = targetDir.listFiles() ?: return emptyList()
+
+        val dirs = mutableListOf<ManagedFileItem>()
+        val files = mutableListOf<ManagedFileItem>()
+
+        for (f in rawFiles) {
+            if (f.name == TRASH_DIR_NAME) continue
+            val isDir = f.isDirectory
+            val mod = f.lastModified()
+            if (isDir) {
+                val count = f.listFiles()?.count { it.name != TRASH_DIR_NAME } ?: 0
+                dirs.add(ManagedFileItem(f, f.name, true, mod, 0L, count))
+            } else {
+                files.add(ManagedFileItem(f, f.name, false, mod, f.length(), 0))
+            }
+        }
+
+        val comparator = buildComparator(sortColumn, sortOrder)
+        if (comparator != null) {
+            dirs.sortWith(comparator)
+            files.sortWith(comparator)
+        } else {
+            // 默认自然顺序（不排序时按系统/名称自然序保持稳定）
+            dirs.sortWith { a, b -> naturalCompare(a.name, b.name) }
+            files.sortWith { a, b -> naturalCompare(a.name, b.name) }
+        }
+
+        // 子目录永远排在文件上方
+        return dirs + files
+    }
+
+    private fun buildComparator(sortColumn: Int, sortOrder: Int): Comparator<ManagedFileItem>? {
+        if (sortColumn == SORT_COL_NONE || sortOrder == SORT_ORDER_NONE) return null
+        val asc = (sortOrder == SORT_ORDER_ASC)
+        return Comparator { a, b ->
+            val cmp = when (sortColumn) {
+                SORT_COL_NAME -> naturalCompare(a.name, b.name)
+                SORT_COL_DATE -> a.lastModifiedMs.compareTo(b.lastModifiedMs)
+                SORT_COL_SIZE -> {
+                    if (a.isDirectory && b.isDirectory) {
+                        a.childCount.compareTo(b.childCount)
+                    } else {
+                        a.byteSize.compareTo(b.byteSize)
+                    }
+                }
+                else -> 0
+            }
+            if (asc) cmp else -cmp
+        }
+    }
+
+    fun renameItem(item: ManagedFileItem, newNameRaw: String): Result<File> {
+        val newName = newNameRaw.trim()
+        if (newName.isEmpty()) return Result.failure(IllegalArgumentException("名称不能为空"))
+        if (newName == "." || newName == ".." || newName.contains('/') || newName.contains('\\')) {
+            return Result.failure(IllegalArgumentException("名称不能包含斜杠或非法字符"))
+        }
+        if (newName == item.name) {
+            return Result.success(item.file)
+        }
+        val parent = item.file.parentFile ?: return Result.failure(IllegalStateException("无法获取父目录"))
+        val dest = File(parent, newName)
+        if (dest.exists()) {
+            return Result.failure(IllegalStateException("当前目录已存在同名文件或文件夹"))
+        }
+        return if (item.file.renameTo(dest)) {
+            Result.success(dest)
+        } else {
+            Result.failure(IllegalStateException("重命名失败，请检查文件是否被占用"))
+        }
+    }
+
+    @Synchronized
+    fun moveToTrash(context: Context, items: List<ManagedFileItem>): Int {
+        if (items.isEmpty()) return 0
+        val rootDir = getRootDir(context)
+        val trashDir = getTrashDir(context)
+        val manifest = loadManifestLocked(context).toMutableList()
+        var movedCount = 0
+
+        for (item in items) {
+            if (!item.file.exists()) continue
+            val relPath = getRelativePath(rootDir, item.file)
+            val trashId = UUID.randomUUID().toString()
+            val slotDir = File(trashDir, trashId)
+            if (!slotDir.exists() && !slotDir.mkdirs()) continue
+
+            val dest = File(slotDir, item.name)
+            val sizeBytes = calculateTotalSize(item.file)
+            val isDir = item.file.isDirectory
+            val ok = moveFileOrDir(item.file, dest)
+            if (ok) {
+                manifest.add(
+                    0,
+                    TrashFileItem(
+                        trashId = trashId,
+                        name = item.name,
+                        originalRelativePath = relPath,
+                        isDirectory = isDir,
+                        deletedAtMs = System.currentTimeMillis(),
+                        byteSize = sizeBytes
+                    )
+                )
+                movedCount++
+            } else {
+                slotDir.deleteRecursively()
+            }
+        }
+        saveManifestLocked(context, manifest)
+        return movedCount
+    }
+
+    @Synchronized
+    fun listTrash(context: Context, sortColumn: Int, sortOrder: Int): List<TrashFileItem> {
+        val manifest = loadManifestLocked(context)
+        val trashDir = getTrashDir(context)
+        val valid = manifest.filter { File(File(trashDir, it.trashId), it.name).exists() }
+        if (valid.size != manifest.size) {
+            saveManifestLocked(context, valid)
+        }
+        if (sortColumn == SORT_COL_NONE || sortOrder == SORT_ORDER_NONE) {
+            return valid
+        }
+        val asc = (sortOrder == SORT_ORDER_ASC)
+        return valid.sortedWith { a, b ->
+            val cmp = when (sortColumn) {
+                SORT_COL_NAME -> naturalCompare(a.name, b.name)
+                SORT_COL_DATE -> a.deletedAtMs.compareTo(b.deletedAtMs)
+                SORT_COL_SIZE -> a.byteSize.compareTo(b.byteSize)
+                else -> 0
+            }
+            if (asc) cmp else -cmp
+        }
+    }
+
+    /**
+     * 还原回收站项目到原始相对路径：
+     * - 若子目录不存在，自动创建
+     * - 若路径中有同名普通文件占用目录位置，或目标已存在同名文件/目录，提示冲突并停止还原
+     */
+    @Synchronized
+    fun restoreFromTrash(context: Context, itemsToRestore: List<TrashFileItem>): Result<Int> {
+        if (itemsToRestore.isEmpty()) return Result.success(0)
+        val rootDir = getRootDir(context)
+        val trashDir = getTrashDir(context)
+        val manifest = loadManifestLocked(context).toMutableList()
+        var restored = 0
+
+        for (item in itemsToRestore) {
+            val slotDir = File(trashDir, item.trashId)
+            val srcFile = File(slotDir, item.name)
+            if (!srcFile.exists()) {
+                manifest.removeAll { it.trashId == item.trashId }
+                continue
+            }
+
+            val segments = item.originalRelativePath
+                .split('/')
+                .filter { it.isNotEmpty() && it != "." && it != ".." }
+            if (segments.isEmpty()) {
+                saveManifestLocked(context, manifest)
+                return Result.failure(IllegalStateException("无法还原「${item.name}」：原始路径无效"))
+            }
+
+            // 逐级检查并创建父目录，若发现同名普通文件占用目录名则报错中止
+            var cursor = rootDir
+            for (i in 0 until segments.size - 1) {
+                val nextDir = File(cursor, segments[i])
+                if (nextDir.exists()) {
+                    if (!nextDir.isDirectory) {
+                        saveManifestLocked(context, manifest)
+                        return Result.failure(
+                            IllegalStateException("路径冲突：同名文件「${segments[i]}」占用了目录路径，已停止还原「${item.name}」")
+                        )
+                    }
+                } else {
+                    if (!nextDir.mkdir()) {
+                        saveManifestLocked(context, manifest)
+                        return Result.failure(
+                            IllegalStateException("创建目录「${segments[i]}」失败，已停止还原「${item.name}」")
+                        )
+                    }
+                }
+                cursor = nextDir
+            }
+
+            val destTarget = File(cursor, segments.last())
+            if (destTarget.exists()) {
+                saveManifestLocked(context, manifest)
+                return Result.failure(
+                    IllegalStateException("还原冲突：目标位置已存在同名${if (destTarget.isDirectory) "文件夹" else "文件"}「${destTarget.name}」，已停止还原")
+                )
+            }
+
+            if (moveFileOrDir(srcFile, destTarget)) {
+                slotDir.deleteRecursively()
+                manifest.removeAll { it.trashId == item.trashId }
+                restored++
+            } else {
+                saveManifestLocked(context, manifest)
+                return Result.failure(IllegalStateException("还原「${item.name}」失败，请检查存储权限"))
+            }
+        }
+
+        saveManifestLocked(context, manifest)
+        return Result.success(restored)
+    }
+
+    @Synchronized
+    fun deletePermanently(context: Context, itemsToDelete: List<TrashFileItem>): Int {
+        if (itemsToDelete.isEmpty()) return 0
+        val trashDir = getTrashDir(context)
+        val manifest = loadManifestLocked(context).toMutableList()
+        var deleted = 0
+
+        for (item in itemsToDelete) {
+            val slotDir = File(trashDir, item.trashId)
+            if (slotDir.exists()) {
+                slotDir.deleteRecursively()
+            }
+            if (manifest.removeAll { it.trashId == item.trashId }) {
+                deleted++
+            }
+        }
+        saveManifestLocked(context, manifest)
+        return deleted
+    }
+
+    @Synchronized
+    fun emptyTrash(context: Context) {
+        val trashDir = getTrashDir(context)
+        trashDir.listFiles()?.forEach { it.deleteRecursively() }
+        saveManifestLocked(context, emptyList())
+    }
+
+    private fun loadManifestLocked(context: Context): List<TrashFileItem> {
+        val mf = getManifestFile(context)
+        if (!mf.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(mf.readText(Charsets.UTF_8))
+            val out = mutableListOf<TrashFileItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                out.add(
+                    TrashFileItem(
+                        trashId = obj.getString("trashId"),
+                        name = obj.getString("name"),
+                        originalRelativePath = obj.getString("originalRelativePath"),
+                        isDirectory = obj.optBoolean("isDirectory", false),
+                        deletedAtMs = obj.optLong("deletedAtMs", 0L),
+                        byteSize = obj.optLong("byteSize", 0L)
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveManifestLocked(context: Context, items: List<TrashFileItem>) {
+        val mf = getManifestFile(context)
+        val arr = JSONArray()
+        for (item in items) {
+            val obj = JSONObject().apply {
+                put("trashId", item.trashId)
+                put("name", item.name)
+                put("originalRelativePath", item.originalRelativePath)
+                put("isDirectory", item.isDirectory)
+                put("deletedAtMs", item.deletedAtMs)
+                put("byteSize", item.byteSize)
+            }
+            arr.put(obj)
+        }
+        mf.writeText(arr.toString(), Charsets.UTF_8)
+    }
+
+    private fun moveFileOrDir(src: File, dst: File): Boolean {
+        if (src.renameTo(dst)) return true
+        return try {
+            if (src.isDirectory) {
+                src.copyRecursively(dst, overwrite = false)
+                src.deleteRecursively()
+            } else {
+                src.copyTo(dst, overwrite = false)
+                src.delete()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun calculateTotalSize(file: File): Long {
+        if (!file.exists()) return 0L
+        if (!file.isDirectory) return file.length()
+        var sum = 0L
+        file.listFiles()?.forEach { sum += calculateTotalSize(it) }
+        return sum
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
+        val gb = mb / 1024.0
+        return String.format(Locale.US, "%.2f GB", gb)
+    }
+
+    fun formatDateTime(tsMs: Long): String {
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(tsMs))
+    }
+
+    // Filza 风格自然文件名排序（支持数字大小自然顺序与中文拼音/Unicode）
+    fun naturalCompare(s1: String, s2: String): Int {
+        val a = s1.lowercase(Locale.getDefault())
+        val b = s2.lowercase(Locale.getDefault())
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val c1 = a[i]
+            val c2 = b[j]
+            if (c1.isDigit() && c2.isDigit()) {
+                var end1 = i
+                while (end1 < a.length && a[end1].isDigit()) end1++
+                var end2 = j
+                while (end2 < b.length && b[end2].isDigit()) end2++
+                val num1 = a.substring(i, end1).trimStart('0')
+                val num2 = b.substring(j, end2).trimStart('0')
+                if (num1.length != num2.length) return num1.length.compareTo(num2.length)
+                val numCmp = num1.compareTo(num2)
+                if (numCmp != 0) return numCmp
+                i = end1
+                j = end2
+            } else {
+                if (c1 != c2) return c1.compareTo(c2)
+                i++
+                j++
+            }
+        }
+        return a.length.compareTo(b.length)
+    }
+}
