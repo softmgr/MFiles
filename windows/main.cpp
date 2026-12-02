@@ -1096,6 +1096,83 @@ namespace {
         }
     }
 
+    static std::wstring GetConnectIniPath() {
+        std::wstring dir = GetMFilesDataDir();
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+            dir.pop_back();
+        }
+        if (!dir.empty()) {
+            CreateDirectoryW(dir.c_str(), nullptr);
+            return dir + L"\\config.ini";
+        }
+        return L".\\config.ini";
+    }
+
+    static bool LoadConnectWindowRectLogical(int& outX, int& outY, int& outW, int& outH) {
+        std::wstring ini = GetConnectIniPath();
+        wchar_t bufX[32]{}, bufY[32]{}, bufW[32]{}, bufH[32]{};
+        GetPrivateProfileStringW(L"ConnectWindow", L"WinX", L"", bufX, 31, ini.c_str());
+        GetPrivateProfileStringW(L"ConnectWindow", L"WinY", L"", bufY, 31, ini.c_str());
+        GetPrivateProfileStringW(L"ConnectWindow", L"WinW", L"", bufW, 31, ini.c_str());
+        GetPrivateProfileStringW(L"ConnectWindow", L"WinH", L"", bufH, 31, ini.c_str());
+        if (bufX[0] == L'\0' || bufY[0] == L'\0' || bufW[0] == L'\0' || bufH[0] == L'\0') {
+            return false;
+        }
+        int x = static_cast<int>(wcstol(bufX, nullptr, 10));
+        int y = static_cast<int>(wcstol(bufY, nullptr, 10));
+        int w = static_cast<int>(wcstol(bufW, nullptr, 10));
+        int h = static_cast<int>(wcstol(bufH, nullptr, 10));
+        if (w <= 0 || h <= 0) {
+            return false;
+        }
+        outX = x;
+        outY = y;
+        outW = w;
+        outH = h;
+        return true;
+    }
+
+    static void SaveConnectWindowRectLogical(HWND hConnWnd) {
+        if (!hConnWnd || !IsWindow(hConnWnd)) return;
+        RECT rc{};
+        if (!IsIconic(hConnWnd) && !IsZoomed(hConnWnd)) {
+            if (!GetWindowRect(hConnWnd, &rc)) return;
+        } else {
+            WINDOWPLACEMENT wp{ sizeof(wp) };
+            if (!GetWindowPlacement(hConnWnd, &wp)) return;
+            rc = wp.rcNormalPosition;
+            HMONITOR hMon = MonitorFromWindow(hConnWnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(hMon, &mi)) {
+                int offX = mi.rcWork.left - mi.rcMonitor.left;
+                int offY = mi.rcWork.top - mi.rcMonitor.top;
+                OffsetRect(&rc, offX, offY);
+            }
+        }
+
+        int physW = rc.right - rc.left;
+        int physH = rc.bottom - rc.top;
+        if (physW <= 0 || physH <= 0) return;
+
+        UINT curDpi = GetWindowDpiSafe(hConnWnd);
+        if (curDpi == 0) curDpi = 96;
+        int logicalX = MulDiv(rc.left, 96, static_cast<int>(curDpi));
+        int logicalY = MulDiv(rc.top, 96, static_cast<int>(curDpi));
+        int logicalW = MulDiv(physW, 96, static_cast<int>(curDpi));
+        int logicalH = MulDiv(physH, 96, static_cast<int>(curDpi));
+
+        std::wstring ini = GetConnectIniPath();
+        wchar_t buf[32]{};
+        wsprintfW(buf, L"%d", logicalX);
+        WritePrivateProfileStringW(L"ConnectWindow", L"WinX", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalY);
+        WritePrivateProfileStringW(L"ConnectWindow", L"WinY", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalW);
+        WritePrivateProfileStringW(L"ConnectWindow", L"WinW", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalH);
+        WritePrivateProfileStringW(L"ConnectWindow", L"WinH", buf, ini.c_str());
+    }
+
     void ShowTrayContextMenu(HWND hwnd);
 
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1184,6 +1261,26 @@ namespace {
             RefreshConnectLogs(hwnd);
 
             EnableAdminDragDrop(hwnd);
+            return 0;
+        }
+        case 0x02E0: { // WM_DPICHANGED
+            UINT dpi = HIWORD(wParam);
+            if (dpi == 0) dpi = GetWindowDpiSafe(hwnd);
+            if (g_hConnFont) DeleteObject(g_hConnFont);
+            g_hConnFont = CreateDpiFont(dpi);
+            ApplyFontToChildren(hwnd, g_hConnFont);
+            if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr,
+                    suggested->left, suggested->top,
+                    suggested->right - suggested->left,
+                    suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (g_qrZoomed) {
+                UpdateZoomedQrLayout(hwnd);
+            } else {
+                LayoutConnectWindowControls(hwnd);
+            }
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -1383,6 +1480,7 @@ namespace {
                 if (g_qrZoomed) {
                     ToggleQrZoom(hwnd, false);
                 } else {
+                    SaveConnectWindowRectLogical(hwnd);
                     DestroyWindow(hwnd);
                 }
             }
@@ -1435,6 +1533,7 @@ namespace {
                 g_savedConnectRect = wp.rcNormalPosition;
                 g_hasSavedConnectRect = true;
             }
+            SaveConnectWindowRectLogical(hwnd);
             DestroyWindow(hwnd);
             return 0;
         }
@@ -1446,6 +1545,7 @@ namespace {
                     g_hasSavedConnectRect = true;
                 }
             }
+            SaveConnectWindowRectLogical(hwnd);
             if (g_hZoomedQrBmp) {
                 DeleteObject(g_hZoomedQrBmp);
                 g_hZoomedQrBmp = nullptr;
@@ -1871,16 +1971,23 @@ namespace {
                     int minH = wrc.bottom - wrc.top;
                     int x = 0, y = 0, w = minW, h = minH;
 
-                    if (g_hasSavedConnectRect) {
-                        w = std::max(minW, static_cast<int>(g_savedConnectRect.right - g_savedConnectRect.left));
-                        h = std::max(minH, static_cast<int>(g_savedConnectRect.bottom - g_savedConnectRect.top));
-                        x = g_savedConnectRect.left;
-                        y = g_savedConnectRect.top;
+                    int savedLogX = 0, savedLogY = 0, savedLogW = 0, savedLogH = 0;
+                    bool hasSavedIni = LoadConnectWindowRectLogical(savedLogX, savedLogY, savedLogW, savedLogH);
+                    if (hasSavedIni) {
+                        w = std::max(minW, MulDiv(savedLogW, static_cast<int>(dpi), 96));
+                        h = std::max(minH, MulDiv(savedLogH, static_cast<int>(dpi), 96));
+                        x = MulDiv(savedLogX, static_cast<int>(dpi), 96);
+                        y = MulDiv(savedLogY, static_cast<int>(dpi), 96);
 
-                        HMONITOR hMon = MonitorFromRect(&g_savedConnectRect, MONITOR_DEFAULTTONEAREST);
+                        POINT centerPt{ x + w / 2, y + h / 2 };
+                        HMONITOR hMon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONEAREST);
                         MONITORINFO mi{ sizeof(mi) };
                         if (GetMonitorInfoW(hMon, &mi)) {
                             const RECT& wa = mi.rcWork;
+                            int waW = wa.right - wa.left;
+                            int waH = wa.bottom - wa.top;
+                            if (w > waW) w = waW;
+                            if (h > waH) h = waH;
                             if (x + w > wa.right) x = wa.right - w;
                             if (y + h > wa.bottom) y = wa.bottom - h;
                             if (x < wa.left) x = wa.left;
@@ -1889,8 +1996,12 @@ namespace {
                     } else {
                         RECT wa{};
                         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                        x = (wa.left + wa.right - w) / 2;
-                        y = (wa.top + wa.bottom - h) / 2;
+                        int waW = wa.right - wa.left;
+                        int waH = wa.bottom - wa.top;
+                        if (w > waW) w = waW;
+                        if (h > waH) h = waH;
+                        x = wa.left + (waW - w) / 2;
+                        y = wa.top + (waH - h) / 2;
                     }
 
                     // hWndParent 传 nullptr，确保最小化到任务栏而非任务栏上方小标题栏条
