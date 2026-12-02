@@ -64,7 +64,8 @@ class MainActivity : ComponentActivity() {
 
     // 传输历史页面控件与状态
     private var historyCategory = HistoryDatabase.CATEGORY_FILE
-    private lateinit var spHistoryCategory: Spinner
+    private lateinit var btnTabFileHistory: TextView
+    private lateinit var btnTabClipHistory: TextView
     private lateinit var etHistorySearch: EditText
     private lateinit var btnClearHistorySearch: TextView
     private lateinit var historyListContainer: LinearLayout
@@ -1066,6 +1067,10 @@ class MainActivity : ComponentActivity() {
                 text = rec.content
                 textSize = 13f
                 setTextColor(primaryText)
+                if (rec.category == HistoryDatabase.CATEGORY_CLIPBOARD) {
+                    maxLines = 10
+                    ellipsize = TextUtils.TruncateAt.END
+                }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1494,42 +1499,72 @@ class MainActivity : ComponentActivity() {
         historyHeaderRow.addView(btnClearHistory)
         historyRootCol.addView(historyHeaderRow)
 
-        // 控制栏：类别下拉选择框（ComboBox） + 模糊搜索框（250ms 防抖）
-        val historyFilterRow = LinearLayout(this).apply {
+        // 并排分段选择器（文件历史 | 剪贴板历史，风格与 iOS 一致）
+        val segmentContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-
-        spHistoryCategory = Spinner(this).apply {
-            background = makeRoundedBg(cardBgColor, borderColor, 8)
-            setPadding(dp(6), 0, dp(6), 0)
-            layoutParams = LinearLayout.LayoutParams(dp(122), dp(38)).apply {
-                rightMargin = dp(8)
-            }
-            val options = listOf("文件历史", "剪贴板历史")
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options)
-            setSelection(if (historyCategory == HistoryDatabase.CATEGORY_CLIPBOARD) 1 else 0, false)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    val newCat = if (position == 1) HistoryDatabase.CATEGORY_CLIPBOARD else HistoryDatabase.CATEGORY_FILE
-                    if (newCat != historyCategory) {
-                        historyCategory = newCat
-                        getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
-                            .edit().putInt("history_selected_category", newCat).apply()
-                        reloadHistoryData()
-                    }
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            background = makeRoundedBg(cardBgColor, radiusDp = 9)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply {
+                bottomMargin = dp(8)
             }
         }
 
+        val activeSegColor = if (night) 0xFF2C2C2E.toInt() else Color.WHITE
+        fun updateHistorySegmentUI() {
+            val isFile = (historyCategory == HistoryDatabase.CATEGORY_FILE)
+            btnTabFileHistory.background = if (isFile) makeRoundedBg(activeSegColor, radiusDp = 7) else null
+            btnTabFileHistory.setTextColor(if (isFile) primaryTextColor else secondaryTextColor)
+            btnTabFileHistory.setTypeface(null, if (isFile) Typeface.BOLD else Typeface.NORMAL)
+
+            btnTabClipHistory.background = if (!isFile) makeRoundedBg(activeSegColor, radiusDp = 7) else null
+            btnTabClipHistory.setTextColor(if (!isFile) primaryTextColor else secondaryTextColor)
+            btnTabClipHistory.setTypeface(null, if (!isFile) Typeface.BOLD else Typeface.NORMAL)
+        }
+
+        fun switchHistoryCategory(newCat: Int) {
+            if (newCat != historyCategory) {
+                historyCategory = newCat
+                getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+                    .edit().putInt("history_selected_category", newCat).apply()
+                updateHistorySegmentUI()
+                reloadHistoryData()
+            }
+        }
+
+        btnTabFileHistory = TextView(this).apply {
+            text = "文件历史"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { switchHistoryCategory(HistoryDatabase.CATEGORY_FILE) }
+        }
+        btnTabClipHistory = TextView(this).apply {
+            text = "剪贴板历史"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { switchHistoryCategory(HistoryDatabase.CATEGORY_CLIPBOARD) }
+        }
+        updateHistorySegmentUI()
+        segmentContainer.addView(btnTabFileHistory)
+        segmentContainer.addView(btnTabClipHistory)
+        historyRootCol.addView(segmentContainer)
+
+        // 搜索框置于下方（250ms 延迟模糊搜索）
         val searchBoxWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = makeRoundedBg(cardBgColor, borderColor, 8)
             setPadding(dp(10), 0, dp(6), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38)
+            ).apply {
+                bottomMargin = dp(8)
+            }
         }
         etHistorySearch = EditText(this).apply {
             hint = "搜索历史记录..."
@@ -1570,10 +1605,7 @@ class MainActivity : ComponentActivity() {
         }
         searchBoxWrap.addView(etHistorySearch)
         searchBoxWrap.addView(btnClearHistorySearch)
-
-        historyFilterRow.addView(spHistoryCategory)
-        historyFilterRow.addView(searchBoxWrap)
-        historyRootCol.addView(historyFilterRow)
+        historyRootCol.addView(searchBoxWrap)
 
         historyScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)

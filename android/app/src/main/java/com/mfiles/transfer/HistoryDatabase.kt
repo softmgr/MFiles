@@ -1,11 +1,16 @@
 package com.mfiles.transfer
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -53,36 +58,139 @@ class HistoryDatabase private constructor(context: Context) :
             }
         }
 
-        fun resolveDisplayPath(context: Context, uri: Uri, fallbackName: String): String {
-            if (uri.scheme.equals("file", ignoreCase = true)) {
-                return uri.path ?: fallbackName
-            }
+        private fun queryMediaStorePathByUri(
+            context: Context,
+            queryUri: Uri,
+            selection: String?,
+            selectionArgs: Array<String>?,
+            fallbackName: String
+        ): String? {
             try {
-                context.contentResolver.query(
-                    uri,
-                    arrayOf(MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
+                val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    arrayOf(
+                        MediaStore.MediaColumns.DATA,
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        MediaStore.MediaColumns.DISPLAY_NAME
+                    )
+                } else {
+                    arrayOf(
+                        MediaStore.MediaColumns.DATA,
+                        MediaStore.MediaColumns.DISPLAY_NAME
+                    )
+                }
+                context.contentResolver.query(queryUri, projection, selection, selectionArgs, null)?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
                         if (dataIdx >= 0) {
                             val rawPath = cursor.getString(dataIdx)
                             if (!rawPath.isNullOrBlank()) return rawPath
                         }
-                        val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
-                        val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                        val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
-                        val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else fallbackName
-                        if (rel.isNotEmpty()) {
-                            return "/storage/emulated/0/${rel.trimEnd('/')}/$disp"
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                            val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                            val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
+                            val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().ifBlank { fallbackName } else fallbackName
+                            if (rel.isNotEmpty() && disp.isNotEmpty()) {
+                                return "/storage/emulated/0/${rel.trimEnd('/')}/$disp"
+                            }
                         }
                     }
                 }
             } catch (_: Exception) {
             }
-            return "$fallbackName ($uri)"
+            return null
+        }
+
+        fun resolveDisplayPath(context: Context, uri: Uri, fallbackName: String): String {
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                return uri.path ?: fallbackName
+            }
+
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                val docId = DocumentsContract.getDocumentId(uri)
+                val authority = uri.authority.orEmpty()
+
+                if (authority == "com.android.externalstorage.documents") {
+                    val split = docId.split(":", limit = 2)
+                    val type = split.getOrNull(0).orEmpty()
+                    val relPath = split.getOrNull(1).orEmpty()
+                    if (type.equals("primary", ignoreCase = true)) {
+                        return if (relPath.isNotEmpty()) "/storage/emulated/0/$relPath" else "/storage/emulated/0/$fallbackName"
+                    } else if (type.isNotEmpty() && relPath.isNotEmpty()) {
+                        return "/storage/$type/$relPath"
+                    }
+                } else if (authority == "com.android.providers.downloads.documents") {
+                    if (docId.startsWith("raw:")) {
+                        return docId.removePrefix("raw:")
+                    }
+                    val idStr = docId.substringAfter(":", docId)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        queryMediaStorePathByUri(
+                            context,
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            "${MediaStore.MediaColumns._ID} = ?",
+                            arrayOf(idStr),
+                            fallbackName
+                        )?.let { return it }
+                    }
+                    queryMediaStorePathByUri(
+                        context,
+                        MediaStore.Files.getContentUri("external"),
+                        "${MediaStore.MediaColumns._ID} = ?",
+                        arrayOf(idStr),
+                        fallbackName
+                    )?.let { return it }
+
+                    idStr.toLongOrNull()?.let { numId ->
+                        val prefixes = arrayOf(
+                            "content://downloads/public_downloads",
+                            "content://downloads/my_downloads",
+                            "content://downloads/all_downloads"
+                        )
+                        for (prefix in prefixes) {
+                            val contentUri = ContentUris.withAppendedId(Uri.parse(prefix), numId)
+                            queryMediaStorePathByUri(context, contentUri, null, null, fallbackName)?.let { return it }
+                        }
+                    }
+
+                    // 兜底检查 Download/MFiles 或 Download 下同名文件
+                    if (fallbackName.isNotEmpty()) {
+                        val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        val mfilesCandidate = File(File(dlDir, "MFiles"), fallbackName)
+                        if (mfilesCandidate.exists()) return mfilesCandidate.absolutePath
+                        val dlCandidate = File(dlDir, fallbackName)
+                        if (dlCandidate.exists()) return dlCandidate.absolutePath
+                    }
+                } else if (authority == "com.android.providers.media.documents") {
+                    val split = docId.split(":", limit = 2)
+                    val type = split.getOrNull(0).orEmpty()
+                    val idStr = split.getOrNull(1).orEmpty()
+                    val targetUri: Uri = when (type) {
+                        "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        else -> MediaStore.Files.getContentUri("external")
+                    }
+                    if (idStr.isNotEmpty()) {
+                        queryMediaStorePathByUri(
+                            context,
+                            targetUri,
+                            "${MediaStore.MediaColumns._ID} = ?",
+                            arrayOf(idStr),
+                            fallbackName
+                        )?.let { return it }
+                    }
+                }
+            }
+
+            queryMediaStorePathByUri(context, uri, null, null, fallbackName)?.let { return it }
+
+            val rawUriPath = uri.path.orEmpty()
+            val storageIdx = rawUriPath.indexOf("/storage/")
+            if (storageIdx >= 0) {
+                return rawUriPath.substring(storageIdx)
+            }
+            return fallbackName.ifBlank { uri.toString() }
         }
     }
 

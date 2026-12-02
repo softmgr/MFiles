@@ -971,6 +971,41 @@ private struct FilesTabView: View {
 }
 
 // MARK: - 第 3 页：传输历史
+private struct HistoryRowLongPressBridge: UIViewRepresentable {
+    var onLongPress: () -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.backgroundColor = .clear
+        let lp = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        lp.minimumPressDuration = 0.45
+        lp.allowableMovement = 10
+        lp.cancelsTouchesInView = false
+        v.addGestureRecognizer(lp)
+        return v
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onLongPress = onLongPress
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLongPress: onLongPress)
+    }
+
+    final class Coordinator: NSObject {
+        var onLongPress: () -> Void
+        init(onLongPress: @escaping () -> Void) {
+            self.onLongPress = onLongPress
+        }
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            if gr.state == .began {
+                onLongPress()
+            }
+        }
+    }
+}
+
 private struct HistoryTabView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var uiState = MainTabUIState.shared
@@ -1084,7 +1119,7 @@ private struct HistoryTabView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
 
-                // 选择框（文件历史 / 剪贴板历史）
+                // 并排选择框（文件历史 / 剪贴板历史）
                 Picker("", selection: $selectedCategory) {
                     Text("文件历史").tag(1)
                     Text("剪贴板历史").tag(2)
@@ -1120,9 +1155,9 @@ private struct HistoryTabView: View {
                 .cornerRadius(8)
                 .padding(.horizontal, 16)
 
-                // 历史列表（隔行黑白/浅深绿交替，长按仅复制 content）
-                ScrollView {
-                    LazyVStack(spacing: 6) {
+                // 历史列表（隔行黑白/浅深绿交替，支持流畅上下滚动与长按复制纯内容）
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 6) {
                         let list = filteredRecords
                         if list.isEmpty {
                             Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无传输历史记录" : "未找到匹配的传输历史记录")
@@ -1165,6 +1200,9 @@ private struct HistoryTabView: View {
                                     Text(rec.content)
                                         .font(.footnote)
                                         .foregroundColor(.primary)
+                                        .lineLimit(rec.category == 2 ? 10 : nil)
+                                        .truncationMode(.tail)
+                                        .fixedSize(horizontal: false, vertical: true)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .padding(10)
@@ -1174,18 +1212,19 @@ private struct HistoryTabView: View {
                                     RoundedRectangle(cornerRadius: 8)
                                         .stroke(Color.secondary.opacity(0.22), lineWidth: 0.8)
                                 )
-                                .contentShape(Rectangle())
-                                .onLongPressGesture(minimumDuration: 0.45) {
-                                    UIPasteboard.general.string = rec.content
-                                    let gen = UIImpactFeedbackGenerator(style: .medium)
-                                    gen.impactOccurred()
-                                    showToast("已复制到剪贴板")
-                                }
+                                .overlay(
+                                    HistoryRowLongPressBridge {
+                                        UIPasteboard.general.string = rec.content
+                                        let gen = UIImpactFeedbackGenerator(style: .medium)
+                                        gen.impactOccurred()
+                                        showToast("已复制到剪贴板")
+                                    }
+                                )
                             }
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 84)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1201,7 +1240,7 @@ private struct HistoryTabView: View {
                         .padding(.vertical, 9)
                         .background(Color.black.opacity(0.82))
                         .cornerRadius(18)
-                        .padding(.bottom, 24)
+                        .padding(.bottom, 74)
                 }
                 .allowsHitTesting(false)
                 .transition(.opacity)

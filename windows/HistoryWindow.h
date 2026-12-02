@@ -10,6 +10,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -18,6 +19,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "shell32.lib")
 
 class HistoryWindow {
 public:
@@ -36,6 +38,8 @@ public:
         }
 
         hInst_ = hInst;
+        ResolveMainIcons(hOwner);
+
         static bool classRegistered = false;
         if (!classRegistered) {
             WNDCLASSEXW wc{};
@@ -43,8 +47,8 @@ public:
             wc.style = CS_HREDRAW | CS_VREDRAW;
             wc.lpfnWndProc = &HistoryWindow::StaticWndProc;
             wc.hInstance = hInst_;
-            wc.hIcon = LoadIconW(hInst_, MAKEINTRESOURCEW(1));
-            if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+            wc.hIcon = hIconBig_ ? hIconBig_ : LoadIconW(nullptr, IDI_APPLICATION);
+            wc.hIconSm = hIconSmall_ ? hIconSmall_ : wc.hIcon;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
             wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
             wc.lpszClassName = L"MFilesHistoryWindowClass";
@@ -69,6 +73,8 @@ public:
             hOwner, nullptr, hInst_, this
         );
         if (hwnd_) {
+            if (hIconBig_) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig_));
+            if (hIconSmall_) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall_));
             ShowWindow(hwnd_, SW_SHOW);
             UpdateWindow(hwnd_);
             SetForegroundWindow(hwnd_);
@@ -101,16 +107,59 @@ private:
     HFONT hFont_ = nullptr;
     HBRUSH hBgBrush_ = nullptr;
     HBRUSH hToastBrush_ = nullptr;
+    HICON hIconBig_ = nullptr;
+    HICON hIconSmall_ = nullptr;
+    bool ownsExtractedIcons_ = false;
 
     bool isDark_ = false;
     int32_t currentCategory_ = HistoryDatabase::CATEGORY_FILE;
     std::vector<TransferHistoryRecord> categoryRecords_;
     std::vector<TransferHistoryRecord> filteredRecords_;
 
-    // ListView 长按状态
+    // ListView 左键长按与 400ms 右键双击状态
     int pressedRow_ = -1;
     POINT pressPt_{};
     bool longPressTriggered_ = false;
+
+    int lastRightClickRow_ = -1;
+    ULONGLONG lastRightClickTick_ = 0;
+    POINT lastRightClickPt_{};
+
+    void ResolveMainIcons(HWND hOwner) {
+        if (hIconBig_ || hIconSmall_) return;
+
+        HWND hMain = hOwner;
+        if (!hMain || !IsWindow(hMain)) {
+            hMain = FindWindowW(L"MFilesMainClass", nullptr);
+        }
+        if (hMain && IsWindow(hMain)) {
+            hIconBig_ = reinterpret_cast<HICON>(SendMessageW(hMain, WM_GETICON, ICON_BIG, 0));
+            if (!hIconBig_) {
+                hIconBig_ = reinterpret_cast<HICON>(GetClassLongPtrW(hMain, GCLP_HICON));
+            }
+            hIconSmall_ = reinterpret_cast<HICON>(SendMessageW(hMain, WM_GETICON, ICON_SMALL, 0));
+            if (!hIconSmall_) {
+                hIconSmall_ = reinterpret_cast<HICON>(GetClassLongPtrW(hMain, GCLP_HICONSM));
+            }
+        }
+
+        if (!hIconBig_ || !hIconSmall_) {
+            wchar_t exePath[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+                HICON big = nullptr;
+                HICON small = nullptr;
+                if (ExtractIconExW(exePath, 0, &big, &small, 1) > 0) {
+                    if (!hIconBig_) hIconBig_ = big;
+                    else if (big) DestroyIcon(big);
+
+                    if (!hIconSmall_) hIconSmall_ = small;
+                    else if (small) DestroyIcon(small);
+
+                    ownsExtractedIcons_ = true;
+                }
+            }
+        }
+    }
 
     static bool IsSystemDarkMode() {
         DWORD val = 1;
@@ -358,6 +407,10 @@ private:
 
         switch (msg) {
         case WM_LBUTTONDOWN: {
+            // 任何左键点击均清零右键双击计时，防止“先左键后右键”误判为右键双击
+            self->lastRightClickRow_ = -1;
+            self->lastRightClickTick_ = 0;
+
             LVHITTESTINFO ht{};
             ht.pt.x = static_cast<short>(LOWORD(lParam));
             ht.pt.y = static_cast<short>(HIWORD(lParam));
@@ -370,6 +423,31 @@ private:
             } else {
                 self->pressedRow_ = -1;
                 KillTimer(self->hwnd_, kTimerLongPress);
+            }
+            break;
+        }
+        case WM_RBUTTONDOWN: {
+            LVHITTESTINFO ht{};
+            ht.pt.x = static_cast<short>(LOWORD(lParam));
+            ht.pt.y = static_cast<short>(HIWORD(lParam));
+            int row = ListView_HitTest(hWnd, &ht);
+            ULONGLONG now = GetTickCount64();
+
+            if (row >= 0 &&
+                row < static_cast<int>(self->filteredRecords_.size()) &&
+                row == self->lastRightClickRow_ &&
+                self->lastRightClickTick_ != 0 &&
+                (now - self->lastRightClickTick_) <= 400 &&
+                abs(ht.pt.x - self->lastRightClickPt_.x) <= 8 &&
+                abs(ht.pt.y - self->lastRightClickPt_.y) <= 8) {
+                self->lastRightClickRow_ = -1;
+                self->lastRightClickTick_ = 0;
+                ListView_SetItemState(hWnd, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                self->CopyUtf8ToClipboard(self->filteredRecords_[static_cast<size_t>(row)].content);
+            } else {
+                self->lastRightClickRow_ = row;
+                self->lastRightClickTick_ = (row >= 0) ? now : 0;
+                self->lastRightClickPt_ = ht.pt;
             }
             break;
         }
@@ -591,29 +669,22 @@ private:
 
         case WM_NOTIFY: {
             auto* nm = reinterpret_cast<NMHDR*>(lParam);
-            if (nm && nm->hwndFrom == hList_) {
-                if (nm->code == NM_CUSTOMDRAW) {
-                    auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
-                    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
-                        return CDRF_NOTIFYITEMDRAW;
+            if (nm && nm->hwndFrom == hList_ && nm->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                    bool isEven = (row % 2 == 0);
+                    if (isDark_) {
+                        cd->clrTextBk = isEven ? RGB(0, 0, 0) : RGB(16, 42, 26);
+                        cd->clrText = RGB(242, 242, 247);
+                    } else {
+                        cd->clrTextBk = isEven ? RGB(255, 255, 255) : RGB(234, 247, 238);
+                        cd->clrText = RGB(24, 24, 27);
                     }
-                    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                        size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
-                        bool isEven = (row % 2 == 0);
-                        if (isDark_) {
-                            cd->clrTextBk = isEven ? RGB(0, 0, 0) : RGB(16, 42, 26);
-                            cd->clrText = RGB(242, 242, 247);
-                        } else {
-                            cd->clrTextBk = isEven ? RGB(255, 255, 255) : RGB(234, 247, 238);
-                            cd->clrText = RGB(24, 24, 27);
-                        }
-                        return CDRF_NEWFONT;
-                    }
-                } else if (nm->code == NM_RCLICK) {
-                    auto* nmItem = reinterpret_cast<NMITEMACTIVATE*>(lParam);
-                    if (nmItem && nmItem->iItem >= 0 && nmItem->iItem < static_cast<int>(filteredRecords_.size())) {
-                        CopyUtf8ToClipboard(filteredRecords_[static_cast<size_t>(nmItem->iItem)].content);
-                    }
+                    return CDRF_NEWFONT;
                 }
             }
             break;
@@ -648,6 +719,11 @@ private:
             if (hFont_) { DeleteObject(hFont_); hFont_ = nullptr; }
             if (hBgBrush_) { DeleteObject(hBgBrush_); hBgBrush_ = nullptr; }
             if (hToastBrush_) { DeleteObject(hToastBrush_); hToastBrush_ = nullptr; }
+            if (ownsExtractedIcons_) {
+                if (hIconBig_) { DestroyIcon(hIconBig_); hIconBig_ = nullptr; }
+                if (hIconSmall_) { DestroyIcon(hIconSmall_); hIconSmall_ = nullptr; }
+                ownsExtractedIcons_ = false;
+            }
             hwnd_ = nullptr;
             hCombo_ = nullptr;
             hEditSearch_ = nullptr;
