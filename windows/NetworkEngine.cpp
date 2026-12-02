@@ -1,4 +1,5 @@
 // NetworkEngine.cpp
+#include "HistoryDatabase.h"
 #include "NetworkEngine.h"
 #include "Constants.h"
 #include "Crypto.h"
@@ -164,6 +165,8 @@ bool NetworkEngine::Start(uint16_t port) {
         uaddr.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
         bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
     }
+
+    HistoryDatabase::Instance().InitializeAsync();
 
     AppendLog(std::wstring(MFilesConst::APP_NAME) + L" " + Utf8ToWide(MFILES_VERSION_STR) +
         L" 服务已启动，配对码：" + Utf8ToWide(identity_.pairCode));
@@ -569,7 +572,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
 
         std::string storedCode = expectedPairCode;
-        if (storedCode.empty() && pos < ack.size()) {
+        if (storedCode.isEmpty() && pos < ack.size()) {
             uint8_t ownLen = ack[pos++];
             if (pos + ownLen <= ack.size()) {
                 storedCode = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), ownLen));
@@ -734,6 +737,12 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 if (5 + textLen <= pkt.size()) {
                     std::string text(reinterpret_cast<char*>(&pkt[5]), textLen);
                     size_t charCount = CountUtf8Chars(text);
+                    HistoryDatabase::Instance().RecordClipboard(
+                        HistoryDatabase::DIRECTION_RECEIVE,
+                        session->info.name,
+                        session->info.ip,
+                        text
+                    );
                     AppendLog(L"已接收来自 " + Utf8ToWide(session->info.name) + L" 的剪贴板（" + std::to_wstring(charCount) + L" 字符）");
                     if (onClipboardReceived) onClipboardReceived(text);
                     if (onTrayNotify) {
@@ -797,6 +806,18 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                                 session->currentWritePath.clear();
                                 if (!prevSavedPath.empty()) {
                                     AppendLog(L"文件接收完成：" + prevSavedPath);
+                                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                                    uint64_t savedBytes = 0;
+                                    if (GetFileAttributesExW(prevSavedPath.c_str(), GetFileExInfoStandard, &fad)) {
+                                        savedBytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                                    }
+                                    HistoryDatabase::Instance().RecordFile(
+                                        HistoryDatabase::DIRECTION_RECEIVE,
+                                        session->info.name,
+                                        session->info.ip,
+                                        prevSavedPath,
+                                        savedBytes
+                                    );
                                 }
                             }
                             session->recvFileIndex = fileIndex;
@@ -858,6 +879,19 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
                 committed = true;
             }
             if (committed) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                uint64_t savedBytes = 0;
+                if (GetFileAttributesExW(savedPath.c_str(), GetFileExInfoStandard, &fad)) {
+                    savedBytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                }
+                HistoryDatabase::Instance().RecordFile(
+                    HistoryDatabase::DIRECTION_RECEIVE,
+                    session->info.name,
+                    session->info.ip,
+                    savedPath,
+                    savedBytes
+                );
+
                 uint64_t finalTotal = 0;
                 {
                     MutexGuard plk(progressMutex_);
@@ -1422,6 +1456,12 @@ void NetworkEngine::SendClipboardToTargets(const std::string& text, const std::v
             auto it = sessions_.find(id);
             if (it != sessions_.end() && it->second->alive) {
                 if (SendEncryptedFrame(*it->second, pkt)) {
+                    HistoryDatabase::Instance().RecordClipboard(
+                        HistoryDatabase::DIRECTION_SEND,
+                        it->second->info.name,
+                        it->second->info.ip,
+                        text
+                    );
                     AppendLog(L"已发送剪贴板至 " + Utf8ToWide(it->second->info.name));
                 }
             }

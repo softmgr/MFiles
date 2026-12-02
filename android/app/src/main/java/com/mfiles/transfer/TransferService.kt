@@ -317,6 +317,11 @@ class TransferService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         startEngine()
+        Thread({
+            try {
+                HistoryDatabase.getInstance(this@TransferService).initializeAndPrune()
+            } catch (_: Exception) {}
+        }, "MFilesHistoryDbInit").start()
         ioPool.execute { cleanupResidualTempFiles() }
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -990,6 +995,13 @@ class TransferService : Service() {
         }
     }
 
+    private fun resolveReceivedFilePath(fileName: String): String {
+        val dlDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+        val subFile = java.io.File(java.io.File(dlDir, "MFiles"), fileName)
+        if (subFile.exists()) return subFile.absolutePath
+        return java.io.File(dlDir, fileName).absolutePath
+    }
+
     private fun handleSocket(s: Socket, remoteIp: String, isOutbound: Boolean, expectedCode: String, isFreshPair: Boolean = false) {
         s.tcpNoDelay = true
         s.keepAlive = true
@@ -1156,6 +1168,8 @@ class TransferService : Service() {
 
         var peerGracefulDisconnect = false
         var peerUnpaired = false
+        var curRecvSavedName = ""
+        var curRecvFileSize = 0L
 
         while (running.get() && tempSess.alive) {
             val pkt = recvEncryptedFrame(inStream) ?: break
@@ -1188,6 +1202,12 @@ class TransferService : Service() {
                     val text = String(bytes, Charsets.UTF_8)
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("传送门", text))
+                    HistoryDatabase.getInstance(this).recordClipboard(
+                        direction = HistoryDatabase.DIRECTION_RECEIVE,
+                        peerName = tempSess.info.name,
+                        peerIp = remoteIp,
+                        text = text
+                    )
                     triggerHaptic()
                     wakeScreenOnce()
                     val charCount = text.codePointCount(0, text.length)
@@ -1197,6 +1217,8 @@ class TransferService : Service() {
                     synchronized(tempSess.recvLock) {
                         tempSess.abortedRecvTaskId = 0L
                         finalizeOrDeleteDownload(tempSess, commit = false)
+                        curRecvSavedName = ""
+                        curRecvFileSize = 0L
                         tempSess.recvTaskId = bb.long
                         val fileCount = bb.int
                         tempSess.recvTotalBytes = bb.long
@@ -1213,7 +1235,7 @@ class TransferService : Service() {
                     val nameLen = bb.short.toInt() and 0xFFFF
                     val nameBytes = ByteArray(nameLen).also { bb.get(it) }
                     val rawName = String(nameBytes, Charsets.UTF_8).substringAfterLast('/').substringAfterLast('\\')
-                    bb.long // fileSize
+                    val fileSize = bb.long
                     bb.long // offset
                     val chunk = ByteArray(bb.remaining()).also { bb.get(it) }
 
@@ -1227,10 +1249,21 @@ class TransferService : Service() {
                         if (fileIdx != tempSess.recvFileIndex || tempSess.currentOutStream == null) {
                             if (tempSess.currentOutStream != null) {
                                 finalizeOrDeleteDownload(tempSess, commit = true)
+                                if (curRecvSavedName.isNotEmpty()) {
+                                    HistoryDatabase.getInstance(this).recordFile(
+                                        direction = HistoryDatabase.DIRECTION_RECEIVE,
+                                        peerName = tempSess.info.name,
+                                        peerIp = remoteIp,
+                                        filePath = resolveReceivedFilePath(curRecvSavedName),
+                                        byteSize = curRecvFileSize
+                                    )
+                                }
                             }
                             tempSess.recvFileIndex = fileIdx
                             tempSess.currentSavedName = rawName.ifEmpty { "received_file.bin" }
                             tempSess.currentOutStream = openTempDownloadStream(tempSess, tempSess.currentSavedName)
+                            curRecvSavedName = tempSess.currentSavedName
+                            curRecvFileSize = fileSize
                         }
                         if (chunk.isNotEmpty()) {
                             tempSess.currentOutStream?.write(chunk)
@@ -1246,16 +1279,31 @@ class TransferService : Service() {
                 0x06 -> {
                     val pktTaskId = if (bb.remaining() >= 8) bb.long else 0L
                     var committed = false
+                    var finishedName = ""
+                    var finishedSize = 0L
                     synchronized(tempSess.recvLock) {
                         if ((pktTaskId != 0L && pktTaskId == tempSess.abortedRecvTaskId) || tempSess.recvTaskId == 0L) {
                             // 接收端已主动中止，忽略迟到的完成包
                         } else {
                             finalizeOrDeleteDownload(tempSess, commit = true)
+                            finishedName = curRecvSavedName
+                            finishedSize = curRecvFileSize
+                            curRecvSavedName = ""
+                            curRecvFileSize = 0L
                             tempSess.recvTaskId = 0L
                             committed = true
                         }
                     }
                     if (committed) {
+                        if (finishedName.isNotEmpty()) {
+                            HistoryDatabase.getInstance(this).recordFile(
+                                direction = HistoryDatabase.DIRECTION_RECEIVE,
+                                peerName = tempSess.info.name,
+                                peerIp = remoteIp,
+                                filePath = resolveReceivedFilePath(finishedName),
+                                byteSize = finishedSize
+                            )
+                        }
                         setTransferWakeLocks(false)
                         onProgressUpdated?.invoke(ProgressState(false, false, "接收完成", 100))
                         triggerHaptic()
@@ -1281,6 +1329,8 @@ class TransferService : Service() {
                                     tempSess.abortedRecvTaskId = pktTaskId
                                 }
                                 finalizeOrDeleteDownload(tempSess, commit = false)
+                                curRecvSavedName = ""
+                                curRecvFileSize = 0L
                                 tempSess.recvTaskId = 0L
                                 shouldNotify = true
                             }
@@ -1582,6 +1632,12 @@ class TransferService : Service() {
                 sessions[id]?.let {
                     if (sendEncryptedFrame(it, pkt)) {
                         anySent = true
+                        HistoryDatabase.getInstance(this).recordClipboard(
+                            direction = HistoryDatabase.DIRECTION_SEND,
+                            peerName = t.info.name,
+                            peerIp = t.info.ip,
+                            text = text
+                        )
                         log("已发送剪贴板至 ${it.info.name}")
                     }
                 }
@@ -1684,6 +1740,18 @@ class TransferService : Service() {
                         }
                         if (fileOk && !abortRequested.get() && !sendFailed) {
                             log("已发送文件：${entry.name}")
+                            val displayPath = HistoryDatabase.resolveDisplayPath(this@TransferService, entry.uri, entry.name)
+                            for (t in targets) {
+                                if (!abortedSendTargetIds.contains(t.info.deviceId)) {
+                                    HistoryDatabase.getInstance(this@TransferService).recordFile(
+                                        direction = HistoryDatabase.DIRECTION_SEND,
+                                        peerName = t.info.name,
+                                        peerIp = t.info.ip,
+                                        filePath = displayPath,
+                                        byteSize = entry.size
+                                    )
+                                }
+                            }
                         }
                     } ?: log("无法读取文件（已跳过）：${entry.name}")
                 }

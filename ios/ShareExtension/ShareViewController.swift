@@ -1018,6 +1018,15 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
                 return
             }
 
+            for item in filesToSend {
+                HistoryDatabase.shared.recordFile(
+                    direction: .send,
+                    peerName: peer.name,
+                    peerIp: targetIp,
+                    filePath: item.url.path,
+                    byteSize: item.size
+                )
+            }
             if let gUrl = self.groupUrl {
                 self.recordShareLog(
                     "已通过系统分享发送 \(filesToSend.count) 个文件至 \(peer.name) (\(targetIp))",

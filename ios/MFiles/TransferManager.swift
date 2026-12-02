@@ -277,6 +277,7 @@ final class TransferManager: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = self.keepScreenOn
         }
         running = true
+        HistoryDatabase.shared.initializeInBackground()
         lastKnownLocalIps = Set(getLocalIPAddresses())
         startTcpServer()
         startUdpDiscovery()
@@ -1446,6 +1447,15 @@ final class TransferManager: ObservableObject {
         return CryptoManager.decrypt(blob)
     }
 
+    private func resolveSavedFileFullPath(savedName: String, locationLabel: String) -> String {
+        let docsUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let docsFile = docsUrl.appendingPathComponent(savedName)
+        if FileManager.default.fileExists(atPath: docsFile.path) {
+            return docsFile.path
+        }
+        return "\(locationLabel)/\(savedName)"
+    }
+
     private func handleSocket(fd: Int32, nwConn: NWConnection? = nil, remoteIp: String, isOutbound: Bool, expectedCode: String, isFreshPair: Bool = false) {
         if fd >= 0 {
             var noSigPipe: Int32 = 1
@@ -1678,6 +1688,12 @@ final class TransferManager: ObservableObject {
                         self.lastClipboardText = text
                         UIPasteboard.general.string = text
                     }
+                    HistoryDatabase.shared.recordClipboard(
+                        direction: .receive,
+                        peerName: session.info.name,
+                        peerIp: session.info.ip,
+                        text: text
+                    )
                     triggerHaptic()
                     wakeScreenOnceOnReceive()
                     log("已接收来自 \(session.info.name) 的剪贴板（\(text.count) 字符）")
@@ -1722,11 +1738,20 @@ final class TransferManager: ObservableObject {
                         session.fileHandle = nil
                         if let tmpUrl = session.tempFileUrl {
                             let orig = session.savedFileName.isEmpty ? "received.bin" : session.savedFileName
+                            let savedSz = (try? FileManager.default.attributesOfItem(atPath: tmpUrl.path)[.size] as? UInt64) ?? 0
                             if let saved = StorageManager.shared.commitReceivedFile(
                                 fromTempUrl: tmpUrl,
                                 originalName: orig,
                                 onLog: { [weak self] msg in self?.log(msg) }
                             ) {
+                                let fullPath = self.resolveSavedFileFullPath(savedName: saved.savedName, locationLabel: saved.locationLabel)
+                                HistoryDatabase.shared.recordFile(
+                                    direction: .receive,
+                                    peerName: session.info.name,
+                                    peerIp: session.info.ip,
+                                    filePath: fullPath,
+                                    byteSize: savedSz
+                                )
                                 log("文件已保存至「文件」（\(saved.locationLabel)）：\(saved.savedName)")
                             }
                             session.tempFileUrl = nil
@@ -1771,8 +1796,10 @@ final class TransferManager: ObservableObject {
                 session.recvFileIdx = UInt32.max
                 session.recvTaskId = 0
                 var committedInfo: (savedName: String, locationLabel: String)?
+                var committedSize: UInt64 = 0
                 if let tmpUrl = session.tempFileUrl {
                     let orig = fallbackName.isEmpty ? "received.bin" : fallbackName
+                    committedSize = (try? FileManager.default.attributesOfItem(atPath: tmpUrl.path)[.size] as? UInt64) ?? 0
                     committedInfo = StorageManager.shared.commitReceivedFile(
                         fromTempUrl: tmpUrl,
                         originalName: orig,
@@ -1785,6 +1812,14 @@ final class TransferManager: ObservableObject {
                 triggerHaptic()
                 wakeScreenOnceOnReceive()
                 if let info = committedInfo {
+                    let fullPath = self.resolveSavedFileFullPath(savedName: info.savedName, locationLabel: info.locationLabel)
+                    HistoryDatabase.shared.recordFile(
+                        direction: .receive,
+                        peerName: session.info.name,
+                        peerIp: session.info.ip,
+                        filePath: fullPath,
+                        byteSize: committedSize
+                    )
                     log("文件已保存至「文件」（\(info.locationLabel)）：\(info.savedName)")
                 }
             } else if cmd == 0x07 {
@@ -1947,6 +1982,12 @@ final class TransferManager: ObservableObject {
             for t in targets {
                 if self.sendFrame(session: t, plain: pkt) {
                     anySent = true
+                    HistoryDatabase.shared.recordClipboard(
+                        direction: .send,
+                        peerName: t.info.name,
+                        peerIp: t.info.ip,
+                        text: text
+                    )
                     self.log("已发送剪贴板至 \(t.info.name)")
                 }
             }
@@ -2057,6 +2098,20 @@ final class TransferManager: ObservableObject {
                 }
                 try? fh.close()
                 if fileOk && !self.abortRequested && !sendFailed {
+                    for t in targets {
+                        self.sendAbortLock.lock()
+                        let skipped = self.abortedSendTargetIds.contains(t.info.deviceId)
+                        self.sendAbortLock.unlock()
+                        if !skipped {
+                            HistoryDatabase.shared.recordFile(
+                                direction: .send,
+                                peerName: t.info.name,
+                                peerIp: t.info.ip,
+                                filePath: u.path,
+                                byteSize: fileSize
+                            )
+                        }
+                    }
                     self.log("已发送文件：\(u.lastPathComponent)")
                 }
             }
