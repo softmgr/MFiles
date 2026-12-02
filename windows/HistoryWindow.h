@@ -146,14 +146,14 @@ private:
         if (!hIconBig_ || !hIconSmall_) {
             wchar_t exePath[MAX_PATH]{};
             if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-                HICON big = nullptr;
-                HICON small = nullptr;
-                if (ExtractIconExW(exePath, 0, &big, &small, 1) > 0) {
-                    if (!hIconBig_) hIconBig_ = big;
-                    else if (big) DestroyIcon(big);
+                HICON hBig = nullptr;
+                HICON hSmall = nullptr;
+                if (ExtractIconExW(exePath, 0, &hBig, &hSmall, 1) > 0) {
+                    if (!hIconBig_) hIconBig_ = hBig;
+                    else if (hBig) DestroyIcon(hBig);
 
-                    if (!hIconSmall_) hIconSmall_ = small;
-                    else if (small) DestroyIcon(small);
+                    if (!hIconSmall_) hIconSmall_ = hSmall;
+                    else if (hSmall) DestroyIcon(hSmall);
 
                     ownsExtractedIcons_ = true;
                 }
