@@ -142,6 +142,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val bgRefreshRunnable = Runnable {
+        refreshBgSwitchState?.invoke()
+    }
+
+    private fun scheduleBgSwitchRefresh() {
+        refreshBgSwitchState?.invoke()
+        historyHandler.removeCallbacks(bgRefreshRunnable)
+        historyHandler.postDelayed(bgRefreshRunnable, 150L)
+        historyHandler.postDelayed(bgRefreshRunnable, 400L)
+        historyHandler.postDelayed(bgRefreshRunnable, 800L)
+    }
+
+    private val batteryOptLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        scheduleBgSwitchRefresh()
+    }
+
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as TransferService.LocalBinder).getService()
@@ -217,17 +233,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        refreshBgSwitchState?.invoke()
+        scheduleBgSwitchRefresh()
         syncLogsFromService()
         refreshLocalIpAndQrIfNeeded()
         service?.reconnectLastPeerIfNeeded()
-        applySystemBarTheme(isNightMode())
+        val night = isNightMode()
+        applySystemBarTheme(night)
+        applyHistoryToastTheme(night)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            scheduleBgSwitchRefresh()
+        }
     }
 
     override fun onDestroy() {
         closeCameraResources()
         if (bound) unbindService(conn)
         HistoryDatabase.getInstance(this).onHistoryChanged = null
+        historyHandler.removeCallbacks(bgRefreshRunnable)
         historySearchRunnable?.let { historyHandler.removeCallbacks(it) }
         historyToastRunnable?.let { historyHandler.removeCallbacks(it) }
         super.onDestroy()
@@ -923,8 +949,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyHistoryToastTheme(night: Boolean) {
+        if (!::tvHistoryToast.isInitialized) return
+        if (night) {
+            tvHistoryToast.setTextColor(0xFF111214.toInt())
+            tvHistoryToast.background = makeRoundedBg(0xF2EAECEF.toInt(), 0x4DFFFFFF.toInt(), radiusDp = 18)
+        } else {
+            tvHistoryToast.setTextColor(Color.WHITE)
+            tvHistoryToast.background = makeRoundedBg(0xEB222428.toInt(), 0x33000000.toInt(), radiusDp = 18)
+        }
+    }
+
     private fun showHistoryToast(msg: String) {
         if (!::tvHistoryToast.isInitialized) return
+        applyHistoryToastTheme(isNightMode())
         historyToastRunnable?.let { historyHandler.removeCallbacks(it) }
         tvHistoryToast.text = msg
         tvHistoryToast.visibility = View.VISIBLE
@@ -1283,7 +1321,7 @@ class MainActivity : ComponentActivity() {
         }
         etCode = EditText(this).apply {
             hint = "6位配对码"
-            textSize = 13.5f
+            textSize = 14f
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER
             background = makeRoundedBg(cardBgColor, borderColor)
@@ -1635,8 +1673,6 @@ class MainActivity : ComponentActivity() {
         tvHistoryToast = TextView(this).apply {
             text = "已复制到剪贴板"
             textSize = 13f
-            setTextColor(Color.WHITE)
-            background = makeRoundedBg(0xD91C1C1E.toInt(), radiusDp = 18)
             setPadding(dp(18), dp(8), dp(18), dp(8))
             visibility = View.GONE
             elevation = dp(12).toFloat()
@@ -1648,6 +1684,7 @@ class MainActivity : ComponentActivity() {
                 bottomMargin = dp(86)
             }
         }
+        applyHistoryToastTheme(night)
         historyPage.addView(tvHistoryToast)
 
         // ==================== 第 4 页：设置（后台保活 + 屏幕常亮 + 监听端口号） ====================
@@ -1855,18 +1892,18 @@ class MainActivity : ComponentActivity() {
                             val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                                 data = Uri.parse("package:$packageName")
                             }
-                            startActivity(intent)
+                            batteryOptLauncher.launch(intent)
                         } catch (_: Exception) {
                             try {
-                                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                batteryOptLauncher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                             } catch (_: Exception) {}
                         }
                     } else {
                         try {
-                            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            batteryOptLauncher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         } catch (_: Exception) {}
                     }
-                    postDelayed({ refreshBgSwitchState?.invoke() }, 800L)
+                    scheduleBgSwitchRefresh()
                 }
             }
         }

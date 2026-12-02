@@ -1234,15 +1234,25 @@ private struct HistoryTabView: View {
             .background(Color(.systemBackground))
 
             if let toast = toastMessage {
+                let isDark = (colorScheme == .dark)
                 VStack {
                     Spacer()
                     Text(toast)
                         .font(.subheadline.weight(.medium))
-                        .foregroundColor(.white)
+                        .foregroundColor(isDark ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
-                        .background(Color.black.opacity(0.82))
+                        .background(
+                            isDark
+                                ? Color(red: 0.92, green: 0.93, blue: 0.95).opacity(0.95)
+                                : Color(red: 0.14, green: 0.15, blue: 0.17).opacity(0.92)
+                        )
                         .cornerRadius(18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18)
+                                .stroke(isDark ? Color.white.opacity(0.35) : Color.black.opacity(0.15), lineWidth: 0.8)
+                        )
+                        .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.2), radius: 8, x: 0, y: 3)
                         .padding(.bottom, 74)
                 }
                 .allowsHitTesting(false)
@@ -2335,7 +2345,8 @@ struct FocusableNumberField: UIViewRepresentable {
         tf.borderStyle = .roundedRect
         tf.keyboardType = .numberPad
         tf.placeholder = placeholder
-        tf.font = UIFont.systemFont(ofSize: 15)
+        tf.font = UIFont.preferredFont(forTextStyle: .body)
+        tf.adjustsFontForContentSizeCategory = true
         tf.adjustsFontSizeToFitWidth = true
         tf.minimumFontSize = 12
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
