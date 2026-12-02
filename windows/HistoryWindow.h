@@ -657,6 +657,6 @@ private:
             hToast_ = nullptr;
             return 0;
         }
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
+        return DefWindowProcW(hwnd_, msg, wParam, lParam);
     }
 };
