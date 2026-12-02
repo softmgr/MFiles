@@ -237,32 +237,37 @@ private:
     }
 
     bool PruneLocked() {
-        bool removed = false;
         size_t clipCount = 0;
         size_t fileCount = 0;
-        std::deque<TransferHistoryRecord> kept;
+        for (const auto& r : records_) {
+            if (r.category == CATEGORY_CLIPBOARD) {
+                ++clipCount;
+            } else {
+                ++fileCount;
+            }
+        }
+        if (clipCount <= LIMIT_CLIPBOARD && fileCount <= LIMIT_FILE) {
+            return false;
+        }
 
+        size_t keptClip = 0;
+        size_t keptFile = 0;
+        std::deque<TransferHistoryRecord> kept;
         for (auto& r : records_) {
             if (r.category == CATEGORY_CLIPBOARD) {
-                if (clipCount < LIMIT_CLIPBOARD) {
-                    ++clipCount;
+                if (keptClip < LIMIT_CLIPBOARD) {
+                    ++keptClip;
                     kept.push_back(std::move(r));
-                } else {
-                    removed = true;
                 }
             } else {
-                if (fileCount < LIMIT_FILE) {
-                    ++fileCount;
+                if (keptFile < LIMIT_FILE) {
+                    ++keptFile;
                     kept.push_back(std::move(r));
-                } else {
-                    removed = true;
                 }
             }
         }
-        if (removed) {
-            records_ = std::move(kept);
-        }
-        return removed;
+        records_ = std::move(kept);
+        return true;
     }
 
     static void AppendU32(std::vector<uint8_t>& buf, uint32_t v) {
