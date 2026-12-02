@@ -18,6 +18,8 @@
 #include <algorithm>
 #include "config.h"
 
+#pragma pack(push, 8)
+
 struct TransferHistoryRecord {
     uint64_t id = 0;
     std::string created_at;   // 完整日期时间: yyyy-MM-dd HH:mm:ss
@@ -75,20 +77,29 @@ public:
         EnsureInitializedLocked();
 
         int64_t nowMs = CurrentTimeMs();
-        std::string createdAt = FormatDateTime(nowMs);
+        std::string createdAt = FormatDateTime();
         std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
         std::string pathUtf8 = WideToUtf8(fullFilePathWide);
 
+        // UTF-8: "设备：" = \xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A, "路径：" = \xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A
+        std::string contentText;
+        contentText.append("\xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A");
+        contentText.append(safePeer);
+        contentText.append(" (");
+        contentText.append(peerIpUtf8);
+        contentText.append(")\n\xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A");
+        contentText.append(pathUtf8);
+
         TransferHistoryRecord rec;
         rec.id = ++nextId_;
-        rec.created_at = createdAt;
+        rec.created_at = std::move(createdAt);
         rec.timestamp_ms = nowMs;
         rec.category = CATEGORY_FILE;
         rec.direction = direction;
-        rec.content = "设备：" + safePeer + " (" + peerIpUtf8 + ")\n路径：" + pathUtf8;
-        rec.peer_name = safePeer;
+        rec.content = std::move(contentText);
+        rec.peer_name = std::move(safePeer);
         rec.peer_ip = peerIpUtf8;
-        rec.file_path = pathUtf8;
+        rec.file_path = std::move(pathUtf8);
         rec.byte_size = byteSize;
 
         records_.push_front(std::move(rec));
@@ -104,7 +115,7 @@ public:
         EnsureInitializedLocked();
 
         int64_t nowMs = CurrentTimeMs();
-        std::string createdAt = FormatDateTime(nowMs);
+        std::string createdAt = FormatDateTime();
         std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
         size_t byteLen = textUtf8.size();
 
@@ -115,19 +126,24 @@ public:
             size_t charCount = CountUtf8CodePoints(textUtf8);
             char mbBuf[64]{};
             std::snprintf(mbBuf, sizeof(mbBuf), "%.2f", static_cast<double>(byteLen) / (1024.0 * 1024.0));
-            contentText = "[剪贴板超过1MB未保存正文] 时间：" + createdAt +
-                          "，字节长度：" + std::to_string(byteLen) + " 字节（" + std::string(mbBuf) + " MB）" +
-                          "，字符数：" + std::to_string(charCount);
+            // UTF-8: "[剪贴板超过1MB未保存正文] 时间：" ... "，字节长度：" ... " 字节（" ... " MB），字符数："
+            contentText = "[\xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF\xE8\xB6\x85\xE8\xBF\x87" "1MB"
+                          "\xE6\x9C\xAA\xE4\xBF\x9D\xE5\xAD\x98\xE6\xAD\xA3\xE6\x96\x87] "
+                          "\xE6\x97\xB6\xE9\x97\xB4\xEF\xBC\x9A" + createdAt +
+                          "\xEF\xBC\x8C\xE5\xAD\x97\xE8\x8A\x82\xE9\x95\xBF\xE5\xBA\xA6\xEF\xBC\x9A" +
+                          std::to_string(byteLen) + " \xE5\xAD\x97\xE8\x8A\x82\xEF\xBC\x88" +
+                          std::string(mbBuf) + " MB\xEF\xBC\x89\xEF\xBC\x8C\xE5\xAD\x97\xE7\xAC\xA6\xE6\x95\xB0\xEF\xBC\x9A" +
+                          std::to_string(charCount);
         }
 
         TransferHistoryRecord rec;
         rec.id = ++nextId_;
-        rec.created_at = createdAt;
+        rec.created_at = std::move(createdAt);
         rec.timestamp_ms = nowMs;
         rec.category = CATEGORY_CLIPBOARD;
         rec.direction = direction;
         rec.content = std::move(contentText);
-        rec.peer_name = safePeer;
+        rec.peer_name = std::move(safePeer);
         rec.peer_ip = peerIpUtf8;
         rec.file_path.clear();
         rec.byte_size = static_cast<uint64_t>(byteLen);
@@ -189,13 +205,18 @@ private:
         return static_cast<int64_t>((uli.QuadPart - 116444736000000000ULL) / 10000ULL);
     }
 
-    static std::string FormatDateTime(int64_t /*tsMs*/) {
+    static std::string FormatDateTime() {
         SYSTEMTIME st{};
         GetLocalTime(&st);
         char buf[32]{};
-        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
-                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        return std::string(buf);
+        int n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
+                              static_cast<unsigned>(st.wYear),
+                              static_cast<unsigned>(st.wMonth),
+                              static_cast<unsigned>(st.wDay),
+                              static_cast<unsigned>(st.wHour),
+                              static_cast<unsigned>(st.wMinute),
+                              static_cast<unsigned>(st.wSecond));
+        return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("1970-01-01 00:00:00");
     }
 
     static std::string WideToUtf8(const std::wstring& w) {
@@ -245,31 +266,37 @@ private:
     }
 
     static void AppendU32(std::vector<uint8_t>& buf, uint32_t v) {
-        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+        size_t pos = buf.size();
+        buf.resize(pos + 4);
+        std::memcpy(buf.data() + pos, &v, 4);
     }
 
     static void AppendU64(std::vector<uint8_t>& buf, uint64_t v) {
-        for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+        size_t pos = buf.size();
+        buf.resize(pos + 8);
+        std::memcpy(buf.data() + pos, &v, 8);
     }
 
     static void AppendStr(std::vector<uint8_t>& buf, const std::string& s) {
         uint32_t len = static_cast<uint32_t>(s.size());
         AppendU32(buf, len);
-        buf.insert(buf.end(), s.begin(), s.end());
+        if (len > 0) {
+            size_t pos = buf.size();
+            buf.resize(pos + len);
+            std::memcpy(buf.data() + pos, s.data(), len);
+        }
     }
 
     static bool ReadU32(const uint8_t* data, size_t total, size_t& off, uint32_t& out) {
         if (off + 4 > total) return false;
-        out = 0;
-        for (int i = 0; i < 4; ++i) out |= (static_cast<uint32_t>(data[off + i]) << (i * 8));
+        std::memcpy(&out, data + off, 4);
         off += 4;
         return true;
     }
 
     static bool ReadU64(const uint8_t* data, size_t total, size_t& off, uint64_t& out) {
         if (off + 8 > total) return false;
-        out = 0;
-        for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(data[off + i]) << (i * 8));
+        std::memcpy(&out, data + off, 8);
         off += 8;
         return true;
     }
@@ -392,3 +419,5 @@ private:
         }
     }
 };
+
+#pragma pack(pop)
