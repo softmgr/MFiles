@@ -146,12 +146,20 @@ class MainActivity : ComponentActivity() {
         refreshBgSwitchState?.invoke()
     }
 
+    private val powerWhitelistReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshBgSwitchState?.invoke()
+        }
+    }
+    private var isPowerReceiverRegistered = false
+
     private fun scheduleBgSwitchRefresh() {
         refreshBgSwitchState?.invoke()
         historyHandler.removeCallbacks(bgRefreshRunnable)
-        historyHandler.postDelayed(bgRefreshRunnable, 150L)
-        historyHandler.postDelayed(bgRefreshRunnable, 400L)
-        historyHandler.postDelayed(bgRefreshRunnable, 800L)
+        val delays = longArrayOf(100L, 300L, 600L, 1000L, 1500L, 2200L)
+        for (d in delays) {
+            historyHandler.postDelayed(bgRefreshRunnable, d)
+        }
     }
 
     private val batteryOptLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -219,6 +227,16 @@ class MainActivity : ComponentActivity() {
             runOnUiThread { reloadHistoryData() }
         }
         reloadHistoryData()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                registerReceiver(
+                    powerWhitelistReceiver,
+                    IntentFilter(PowerManager.ACTION_POWER_SAVE_WHITELIST_CHANGED)
+                )
+                isPowerReceiverRegistered = true
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onStart() {
@@ -252,6 +270,12 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         closeCameraResources()
         if (bound) unbindService(conn)
+        if (isPowerReceiverRegistered) {
+            try {
+                unregisterReceiver(powerWhitelistReceiver)
+            } catch (_: Exception) {}
+            isPowerReceiverRegistered = false
+        }
         HistoryDatabase.getInstance(this).onHistoryChanged = null
         historyHandler.removeCallbacks(bgRefreshRunnable)
         historySearchRunnable?.let { historyHandler.removeCallbacks(it) }
@@ -1885,20 +1909,12 @@ class MainActivity : ComponentActivity() {
             addView(bgSwitchBox)
             setOnClickListener {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val curIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
-                    if (!curIgnored) {
-                        try {
-                            @SuppressLint("BatteryLife")
-                            val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = Uri.parse("package:$packageName")
-                            }
-                            batteryOptLauncher.launch(intent)
-                        } catch (_: Exception) {
-                            try {
-                                batteryOptLauncher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            } catch (_: Exception) {}
+                    try {
+                        val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", packageName, null)
                         }
-                    } else {
+                        batteryOptLauncher.launch(intent)
+                    } catch (_: Exception) {
                         try {
                             batteryOptLauncher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         } catch (_: Exception) {}
