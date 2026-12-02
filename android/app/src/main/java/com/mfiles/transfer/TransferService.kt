@@ -1634,8 +1634,8 @@ class TransferService : Service() {
                         anySent = true
                         HistoryDatabase.getInstance(this).recordClipboard(
                             direction = HistoryDatabase.DIRECTION_SEND,
-                            peerName = t.info.name,
-                            peerIp = t.info.ip,
+                            peerName = it.info.name,
+                            peerIp = it.info.ip,
                             text = text
                         )
                         log("已发送剪贴板至 ${it.info.name}")

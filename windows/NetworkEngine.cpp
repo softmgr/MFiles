@@ -572,7 +572,7 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         }
 
         std::string storedCode = expectedPairCode;
-        if (storedCode.isEmpty() && pos < ack.size()) {
+        if (storedCode.empty() && pos < ack.size()) {
             uint8_t ownLen = ack[pos++];
             if (pos + ownLen <= ack.size()) {
                 storedCode = TrimStr(std::string(reinterpret_cast<char*>(&ack[pos]), ownLen));
