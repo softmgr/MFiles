@@ -1997,7 +1997,7 @@ class MainActivity : ComponentActivity() {
             }
 
             var visualIndex = 0
-            // 子目录下首行永远显示 ".." 并在旁边直接显示当前目录路径（无“当前位置：”前缀）
+            // 子目录下首行永远显示 ".."，行高与普通文件/文件夹一致，超长目录自动折行显示
             if (isSubDir) {
                 val rel = FileManagerRepository.getRelativePath(root, fmCurrentDir)
                 val rowBg = if (visualIndex % 2 == 0) evenBg else oddBg
@@ -2006,7 +2006,8 @@ class MainActivity : ComponentActivity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = makeRoundedBg(rowBg, borderColor, 8)
-                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    minimumHeight = dp(55)
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2040,8 +2041,8 @@ class MainActivity : ComponentActivity() {
                     text = "根目录 / $rel"
                     textSize = 12f
                     setTextColor(secondaryText)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    maxLines = 3
+                    ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 fmListContainer.addView(upRow)

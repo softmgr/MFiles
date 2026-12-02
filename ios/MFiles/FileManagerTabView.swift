@@ -587,11 +587,18 @@ private struct OutsideToolbarDismissBridge: UIViewRepresentable {
 
 private struct SendToPairedDevicesModal: View {
     @Environment(\.colorScheme) private var colorScheme
+    @State private var didDismiss = false
 
     let filesToSend: [URL]
     let pairedDevices: [FileSendTargetDevice]
     let onSelectDevice: (FileSendTargetDevice) -> Void
     let onDismiss: () -> Void
+
+    private func triggerDismiss() {
+        guard !didDismiss else { return }
+        didDismiss = true
+        onDismiss()
+    }
 
     var body: some View {
         let isDark = (colorScheme == .dark)
@@ -602,7 +609,14 @@ private struct SendToPairedDevicesModal: View {
         ZStack {
             Color.black.opacity(isDark ? 0.55 : 0.38)
                 .edgesIgnoringSafeArea(.all)
-                .onTapGesture { onDismiss() }
+                .contentShape(Rectangle())
+                .onTapGesture { triggerDismiss() }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { _ in
+                            triggerDismiss()
+                        }
+                )
 
             VStack(spacing: 0) {
                 Spacer()
@@ -611,7 +625,7 @@ private struct SendToPairedDevicesModal: View {
                         Text("发送至已配对设备")
                             .font(.headline)
                         Spacer()
-                        Button(action: onDismiss) {
+                        Button(action: triggerDismiss) {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 20))
                                 .foregroundColor(.secondary)
@@ -1064,7 +1078,7 @@ struct FileManagerTabView: View {
 
                                 if showParentRow {
                                     let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                                    HStack(spacing: 8) {
+                                    HStack(alignment: .center, spacing: 8) {
                                         Image(systemName: "folder.fill")
                                             .font(.system(size: 15))
                                             .foregroundColor(.accentColor)
@@ -1077,13 +1091,13 @@ struct FileManagerTabView: View {
                                         Text("根目录 / \(rel)")
                                             .font(.caption)
                                             .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-
-                                        Spacer(minLength: 0)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 11)
+                                    .padding(.vertical, 9)
+                                    .frame(minHeight: 53)
                                     .background(rowBackgroundColor(for: 0))
                                     .cornerRadius(8)
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
