@@ -1,7 +1,11 @@
 package com.mfiles.transfer
 
+import android.content.ContentUris
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -16,7 +20,8 @@ data class ManagedFileItem(
     val isDirectory: Boolean,
     val lastModifiedMs: Long,
     val byteSize: Long,
-    val childCount: Int = 0
+    val childCount: Int = 0,
+    val contentUri: Uri? = null
 )
 
 data class TrashFileItem(
@@ -40,6 +45,14 @@ object FileManagerRepository {
     const val SORT_ORDER_NONE = 0
     const val SORT_ORDER_ASC = 1
     const val SORT_ORDER_DESC = 2
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
 
     fun getRootDir(context: Context): File {
         val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -81,22 +94,33 @@ object FileManagerRepository {
     ): List<ManagedFileItem> {
         val rootDir = getRootDir(context)
         val targetDir = if (currentDir.exists() && currentDir.isDirectory) currentDir else rootDir
-        val rawFiles = targetDir.listFiles() ?: return emptyList()
 
-        val dirs = mutableListOf<ManagedFileItem>()
-        val files = mutableListOf<ManagedFileItem>()
+        val dirMap = LinkedHashMap<String, ManagedFileItem>()
+        val fileMap = LinkedHashMap<String, ManagedFileItem>()
 
-        for (f in rawFiles) {
-            if (f.name == TRASH_DIR_NAME) continue
-            val isDir = f.isDirectory
-            val mod = f.lastModified()
-            if (isDir) {
-                val count = f.listFiles()?.count { it.name != TRASH_DIR_NAME } ?: 0
-                dirs.add(ManagedFileItem(f, f.name, true, mod, 0L, count))
-            } else {
-                files.add(ManagedFileItem(f, f.name, false, mod, f.length(), 0))
+        // 1. 直接读取文件系统目录项
+        val rawFiles = targetDir.listFiles()
+        if (rawFiles != null) {
+            for (f in rawFiles) {
+                if (f.name == TRASH_DIR_NAME) continue
+                val isDir = f.isDirectory
+                val mod = f.lastModified()
+                if (isDir) {
+                    val count = f.listFiles()?.count { it.name != TRASH_DIR_NAME } ?: 0
+                    dirMap[f.name] = ManagedFileItem(f, f.name, true, mod, 0L, count, null)
+                } else {
+                    fileMap[f.name] = ManagedFileItem(f, f.name, false, mod, f.length(), 0, null)
+                }
             }
         }
+
+        // 2. Android 10+ 分区存储下补充检索 MediaStore 中的同目录外部文件与子目录
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            mergeMediaStoreEntries(context, rootDir, targetDir, dirMap, fileMap)
+        }
+
+        val dirs = dirMap.values.toMutableList()
+        val files = fileMap.values.toMutableList()
 
         val comparator = buildComparator(sortColumn, sortOrder)
         if (comparator != null) {
@@ -110,6 +134,127 @@ object FileManagerRepository {
 
         // 子目录永远排在文件上方
         return dirs + files
+    }
+
+    private fun mergeMediaStoreEntries(
+        context: Context,
+        rootDir: File,
+        targetDir: File,
+        dirMap: LinkedHashMap<String, ManagedFileItem>,
+        fileMap: LinkedHashMap<String, ManagedFileItem>
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val relSub = getRelativePath(rootDir, targetDir).trim('/')
+        val expectedRelPrefix = if (relSub.isEmpty()) "Download/MFiles/" else "Download/MFiles/$relSub/"
+        val expectedAbsPrefix = targetDir.absolutePath.trimEnd('/') + "/"
+
+        val urisToQuery = listOf(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external")
+        )
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.SIZE
+        )
+
+        val subDirChildSets = HashMap<String, HashSet<String>>()
+
+        for (baseUri in urisToQuery) {
+            try {
+                context.contentResolver.query(baseUri, projection, null, null, null)?.use { c ->
+                    val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val relIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+
+                    while (c.moveToNext()) {
+                        val rowId = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                        val dispName = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else ""
+                        val relPath = if (relIdx >= 0) c.getString(relIdx).orEmpty() else ""
+                        val rawData = if (dataIdx >= 0) c.getString(dataIdx).orEmpty() else ""
+                        val modSec = if (modIdx >= 0) c.getLong(modIdx) else 0L
+                        val sizeVal = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
+
+                        if (dispName.isEmpty() || dispName == TRASH_DIR_NAME) continue
+                        if (relPath.contains(TRASH_DIR_NAME) || rawData.contains("/$TRASH_DIR_NAME/")) continue
+
+                        val normRel = if (relPath.isNotEmpty()) {
+                            if (relPath.endsWith("/")) relPath else "$relPath/"
+                        } else ""
+
+                        val restAfterCurrent: String? = when {
+                            normRel.startsWith(expectedRelPrefix, ignoreCase = true) -> {
+                                normRel.substring(expectedRelPrefix.length)
+                            }
+                            rawData.startsWith(expectedAbsPrefix) -> {
+                                val tail = rawData.substring(expectedAbsPrefix.length)
+                                val slash = tail.lastIndexOf('/')
+                                if (slash >= 0) tail.substring(0, slash + 1) else ""
+                            }
+                            else -> null
+                        }
+
+                        if (restAfterCurrent == null) continue
+
+                        if (restAfterCurrent.isEmpty()) {
+                            // 直接位于当前目录下
+                            val diskFile = File(targetDir, dispName)
+                            val itemUri = if (rowId >= 0) ContentUris.withAppendedId(baseUri, rowId) else null
+                            if (diskFile.exists() && diskFile.isDirectory) {
+                                if (!dirMap.containsKey(dispName)) {
+                                    dirMap[dispName] = ManagedFileItem(
+                                        diskFile, dispName, true, diskFile.lastModified(), 0L, 0, itemUri
+                                    )
+                                }
+                            } else if (!fileMap.containsKey(dispName)) {
+                                val modMs = if (diskFile.exists()) diskFile.lastModified() else modSec * 1000L
+                                val finalSize = if (diskFile.exists() && diskFile.length() > 0L) diskFile.length() else sizeVal
+                                fileMap[dispName] = ManagedFileItem(
+                                    diskFile, dispName, false, modMs, finalSize, 0, itemUri
+                                )
+                            } else if (fileMap[dispName]?.contentUri == null && itemUri != null) {
+                                val prev = fileMap[dispName]!!
+                                fileMap[dispName] = prev.copy(contentUri = itemUri)
+                            }
+                        } else {
+                            // 位于当前目录的某一级子目录中，推断出直接子目录名
+                            val firstSeg = restAfterCurrent.substringBefore('/')
+                            if (firstSeg.isNotEmpty() && firstSeg != TRASH_DIR_NAME) {
+                                val subDirFile = File(targetDir, firstSeg)
+                                val set = subDirChildSets.getOrPut(firstSeg) { HashSet() }
+                                set.add(restAfterCurrent.substringAfter('/') + "/" + dispName)
+                                if (!dirMap.containsKey(firstSeg)) {
+                                    dirMap[firstSeg] = ManagedFileItem(
+                                        subDirFile,
+                                        firstSeg,
+                                        true,
+                                        if (subDirFile.exists()) subDirFile.lastModified() else modSec * 1000L,
+                                        0L,
+                                        set.size,
+                                        null
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 更新由 MediaStore 推断出的子目录项目数
+        for ((dirName, children) in subDirChildSets) {
+            val existing = dirMap[dirName]
+            if (existing != null && existing.childCount == 0 && children.isNotEmpty()) {
+                dirMap[dirName] = existing.copy(childCount = children.size)
+            }
+        }
     }
 
     private fun buildComparator(sortColumn: Int, sortOrder: Int): Comparator<ManagedFileItem>? {
@@ -141,6 +286,9 @@ object FileManagerRepository {
         if (newName == item.name) {
             return Result.success(item.file)
         }
+        if (!hasAllFilesAccess() && !item.file.canWrite()) {
+            return Result.failure(IllegalStateException("无写入权限，请先在页面顶部开启「所有文件访问权限」"))
+        }
         val parent = item.file.parentFile ?: return Result.failure(IllegalStateException("无法获取父目录"))
         val dest = File(parent, newName)
         if (dest.exists()) {
@@ -149,7 +297,7 @@ object FileManagerRepository {
         return if (item.file.renameTo(dest)) {
             Result.success(dest)
         } else {
-            Result.failure(IllegalStateException("重命名失败，请检查文件是否被占用"))
+            Result.failure(IllegalStateException("重命名失败，请检查文件是否被占用或是否已授予所有文件访问权限"))
         }
     }
 

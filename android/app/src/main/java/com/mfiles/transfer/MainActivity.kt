@@ -90,6 +90,8 @@ class MainActivity : ComponentActivity() {
     private var fmAllFiles: List<ManagedFileItem> = emptyList()
     private var fmAllTrash: List<TrashFileItem> = emptyList()
 
+    private lateinit var filesPageRoot: FrameLayout
+    private lateinit var fmPermissionBanner: LinearLayout
     private lateinit var btnFmTabFiles: TextView
     private lateinit var btnFmTabTrash: TextView
     private lateinit var btnEmptyTrashTop: Button
@@ -99,6 +101,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvSortName: TextView
     private lateinit var tvSortDate: TextView
     private lateinit var tvSortSize: TextView
+    private lateinit var fmScroll: ScrollView
     private lateinit var fmListContainer: LinearLayout
     private lateinit var fmBottomBar: LinearLayout
     private lateinit var tvFmToast: TextView
@@ -1297,7 +1300,16 @@ class MainActivity : ComponentActivity() {
         val dir = fmCurrentDir
 
         if (::btnEmptyTrashTop.isInitialized) {
-            btnEmptyTrashTop.visibility = if (isTrash) View.VISIBLE else View.GONE
+            // 使用 INVISIBLE 保留按钮占位高度，确保“文件”与“回收站”及“传输历史”的 Y 轴完全对齐
+            btnEmptyTrashTop.visibility = if (isTrash) View.VISIBLE else View.INVISIBLE
+            btnEmptyTrashTop.isEnabled = isTrash
+        }
+        if (::fmPermissionBanner.isInitialized) {
+            fmPermissionBanner.visibility = if (!isTrash && !FileManagerRepository.hasAllFilesAccess()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
         if (::tvFmBreadcrumb.isInitialized) {
             val root = FileManagerRepository.getRootDir(this)
@@ -1366,9 +1378,20 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun showSendToPairedDevicesSheet(filesToSend: List<File>) {
-        val validFiles = filesToSend.filter { it.exists() && it.isFile }
-        if (validFiles.isEmpty()) {
+    private fun showSendToPairedDevicesSheet(itemsToSend: List<ManagedFileItem>) {
+        val validUris = mutableListOf<Uri>()
+        var firstDisplayName = ""
+        for (item in itemsToSend) {
+            if (item.isDirectory) continue
+            if (item.file.exists() && item.file.canRead()) {
+                validUris.add(Uri.fromFile(item.file))
+                if (firstDisplayName.isEmpty()) firstDisplayName = item.name
+            } else if (item.contentUri != null) {
+                validUris.add(item.contentUri)
+                if (firstDisplayName.isEmpty()) firstDisplayName = item.name
+            }
+        }
+        if (validUris.isEmpty()) {
             showFmToast("没有可发送的文件（请先进入文件夹选择具体文件）")
             return
         }
@@ -1394,7 +1417,7 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 0, 0, dp(4))
         })
         root.addView(TextView(this).apply {
-            val summary = if (validFiles.size == 1) validFiles[0].name else "共 ${validFiles.size} 个文件"
+            val summary = if (validUris.size == 1) firstDisplayName else "共 ${validUris.size} 个文件"
             text = "待发送：$summary"
             textSize = 12.5f
             setTextColor(textSecondary)
@@ -1436,14 +1459,13 @@ class MainActivity : ComponentActivity() {
                     ).apply { bottomMargin = dp(8) }
                     setOnClickListener {
                         dialog.dismiss()
-                        val uris = validFiles.map { Uri.fromFile(it) }
                         if (peer.connected) {
-                            service?.sendFilesToTargets(uris, listOf(peer.deviceId))
+                            service?.sendFilesToTargets(validUris, listOf(peer.deviceId))
                         } else {
                             val port = if (peer.port > 0) peer.port else Constants.DEFAULT_PORT
                             service?.connectToPeer(peer.ip, port, peer.pairCode)
                             historyHandler.postDelayed({
-                                service?.sendFilesToTargets(uris, listOf(peer.deviceId))
+                                service?.sendFilesToTargets(validUris, listOf(peer.deviceId))
                             }, 800L)
                         }
                         showFmToast("已开始发送到 ${peer.name.ifBlank { peer.ip }}")
@@ -1503,15 +1525,19 @@ class MainActivity : ComponentActivity() {
         dialog.show()
     }
 
-    private fun showFmActionBar(buttons: List<Pair<String, () -> Unit>>, destructiveLabels: Set<String> = emptySet()) {
+    private fun showFmActionBar(
+        buttons: List<Pair<String, () -> Unit>>,
+        destructiveLabels: Set<String> = emptySet(),
+        anchorRow: View? = null
+    ) {
         if (!::fmBottomBar.isInitialized) return
         val night = isNightMode()
-        val barBg = if (night) 0xF51E1E22.toInt() else 0xF5FFFFFF.toInt()
-        val border = if (night) 0xFF38383C.toInt() else 0xFFD1D1D6.toInt()
+        val barBg = if (night) 0xF71E1E22.toInt() else 0xF7FFFFFF.toInt()
+        val border = if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt()
 
         fmBottomBar.removeAllViews()
         fmBottomBar.background = makeRoundedBg(barBg, border, radiusDp = 12)
-        fmBottomBar.elevation = dp(10).toFloat()
+        fmBottomBar.elevation = dp(12).toFloat()
 
         for ((idx, pair) in buttons.withIndex()) {
             val (label, action) = pair
@@ -1542,10 +1568,50 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
+
+        if (anchorRow != null && ::filesPageRoot.isInitialized && filesPageRoot.height > 0) {
+            val pageLoc = IntArray(2)
+            val rowLoc = IntArray(2)
+            filesPageRoot.getLocationInWindow(pageLoc)
+            anchorRow.getLocationInWindow(rowLoc)
+            val rowBottomInPage = (rowLoc[1] - pageLoc[1]) + anchorRow.height
+
+            val widthSpec = View.MeasureSpec.makeMeasureSpec(
+                (filesPageRoot.width - dp(24)).coerceAtLeast(dp(200)),
+                View.MeasureSpec.EXACTLY
+            )
+            val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            fmBottomBar.measure(widthSpec, heightSpec)
+            val barH = fmBottomBar.measuredHeight.coerceAtLeast(dp(42))
+
+            val maxTop = (filesPageRoot.height - dp(82) - barH).coerceAtLeast(dp(12))
+            val targetTop = (rowBottomInPage + dp(4)).coerceIn(dp(12), maxTop)
+
+            fmBottomBar.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+                topMargin = targetTop
+            }
+        } else {
+            fmBottomBar.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+                bottomMargin = dp(78)
+            }
+        }
+
         fmBottomBar.visibility = View.VISIBLE
     }
 
-    private fun openSingleFileActionBar(item: ManagedFileItem) {
+    private fun openSingleFileActionBar(item: ManagedFileItem, anchorRow: View) {
         fmActionSingleFile = item
         showFmActionBar(
             buttons = listOf(
@@ -1558,32 +1624,42 @@ class MainActivity : ComponentActivity() {
                     val target = fmActionSingleFile
                     hideFmActionBar()
                     if (target != null) {
-                        Thread {
-                            val n = FileManagerRepository.moveToTrash(this@MainActivity, listOf(target))
-                            runOnUiThread {
-                                if (n > 0) showFmToast("已移至回收站")
-                                reloadFileManagerData()
-                            }
-                        }.start()
+                        if (!FileManagerRepository.hasAllFilesAccess() && !target.file.canWrite()) {
+                            showFmToast("请先开启「所有文件访问权限」再执行删除")
+                        } else {
+                            Thread {
+                                val n = FileManagerRepository.moveToTrash(this@MainActivity, listOf(target))
+                                runOnUiThread {
+                                    if (n > 0) showFmToast("已移至回收站")
+                                    reloadFileManagerData()
+                                }
+                            }.start()
+                        }
                     }
                 },
                 "传送" to {
                     val target = fmActionSingleFile
                     hideFmActionBar()
                     if (target != null) {
-                        val files = if (target.isDirectory) {
-                            target.file.listFiles()?.filter { it.isFile }.orEmpty()
+                        val sendItems = if (target.isDirectory) {
+                            FileManagerRepository.listDirectory(
+                                this@MainActivity,
+                                target.file,
+                                FileManagerRepository.SORT_COL_NONE,
+                                FileManagerRepository.SORT_ORDER_NONE
+                            ).filter { !it.isDirectory }
                         } else {
-                            listOf(target.file)
+                            listOf(target)
                         }
-                        showSendToPairedDevicesSheet(files)
+                        showSendToPairedDevicesSheet(sendItems)
                     }
                 },
                 "取消" to {
                     hideFmActionBar()
                 }
             ),
-            destructiveLabels = setOf("删除")
+            destructiveLabels = setOf("删除"),
+            anchorRow = anchorRow
         )
     }
 
@@ -1609,6 +1685,8 @@ class MainActivity : ComponentActivity() {
                     val chosen = filteredItems.filter { fmSelectedKeys.contains(it.file.absolutePath) }
                     if (chosen.isEmpty()) {
                         showFmToast("请先勾选要删除的项目")
+                    } else if (!FileManagerRepository.hasAllFilesAccess() && chosen.any { !it.file.canWrite() }) {
+                        showFmToast("请先开启「所有文件访问权限」再执行删除")
                     } else {
                         exitFmMultiSelect()
                         Thread {
@@ -1625,75 +1703,135 @@ class MainActivity : ComponentActivity() {
                     if (chosen.isEmpty()) {
                         showFmToast("请先勾选要传送的文件")
                     } else {
-                        val files = mutableListOf<File>()
+                        val sendItems = mutableListOf<ManagedFileItem>()
                         for (c in chosen) {
                             if (c.isDirectory) {
-                                c.file.listFiles()?.filter { it.isFile }?.let { files.addAll(it) }
+                                sendItems.addAll(
+                                    FileManagerRepository.listDirectory(
+                                        this@MainActivity,
+                                        c.file,
+                                        FileManagerRepository.SORT_COL_NONE,
+                                        FileManagerRepository.SORT_ORDER_NONE
+                                    ).filter { !it.isDirectory }
+                                )
                             } else {
-                                files.add(c.file)
+                                sendItems.add(c)
                             }
                         }
                         exitFmMultiSelect()
-                        showSendToPairedDevicesSheet(files)
+                        showSendToPairedDevicesSheet(sendItems)
                     }
                 },
                 "取消" to {
                     exitFmMultiSelect()
                 }
             ),
-            destructiveLabels = setOf("删除")
+            destructiveLabels = setOf("删除"),
+            anchorRow = null
         )
     }
 
-    private fun openTrashActionBar(targets: List<TrashFileItem>, exitMultiOnDone: Boolean) {
-        if (targets.isEmpty()) {
-            showFmToast("请先选择项目")
-            return
-        }
+    private fun openSingleTrashActionBar(target: TrashFileItem, anchorRow: View) {
+        fmActionSingleTrash = target
         showFmActionBar(
             buttons = listOf(
                 "还原" to {
-                    if (exitMultiOnDone) exitFmMultiSelect() else hideFmActionBar()
-                    Thread {
-                        val res = FileManagerRepository.restoreFromTrash(this@MainActivity, targets)
-                        runOnUiThread {
-                            res.onSuccess { count ->
-                                showFmToast("已成功还原 $count 项")
-                                reloadFileManagerData()
-                            }.onFailure { err ->
-                                AlertDialog.Builder(this@MainActivity)
-                                    .setTitle("还原冲突")
-                                    .setMessage(err.message ?: "还原失败")
-                                    .setPositiveButton("确定", null)
-                                    .show()
-                                reloadFileManagerData()
-                            }
-                        }
-                    }.start()
+                    val item = fmActionSingleTrash
+                    hideFmActionBar()
+                    if (item != null) performRestoreTrashItems(listOf(item))
                 },
                 "删除" to {
-                    AlertDialog.Builder(this)
-                        .setTitle("彻底删除")
-                        .setMessage("确定要从磁盘彻底删除选中的 ${targets.size} 项吗？此操作无法撤销。")
-                        .setPositiveButton("彻底删除") { _, _ ->
-                            if (exitMultiOnDone) exitFmMultiSelect() else hideFmActionBar()
-                            Thread {
-                                val n = FileManagerRepository.deletePermanently(this@MainActivity, targets)
-                                runOnUiThread {
-                                    if (n > 0) showFmToast("已彻底删除 $n 项")
-                                    reloadFileManagerData()
-                                }
-                            }.start()
-                        }
-                        .setNegativeButton("取消", null)
-                        .show()
+                    val item = fmActionSingleTrash
+                    hideFmActionBar()
+                    if (item != null) confirmPermanentDeleteTrashItems(listOf(item), exitMulti = false)
                 },
                 "取消" to {
-                    if (exitMultiOnDone) exitFmMultiSelect() else hideFmActionBar()
+                    hideFmActionBar()
                 }
             ),
-            destructiveLabels = setOf("删除")
+            destructiveLabels = setOf("删除"),
+            anchorRow = anchorRow
         )
+    }
+
+    private fun openMultiTrashActionBar(filteredTrash: List<TrashFileItem>) {
+        showFmActionBar(
+            buttons = listOf(
+                "全选" to {
+                    fmSelectedKeys.clear()
+                    filteredTrash.forEach { fmSelectedKeys.add(it.trashId) }
+                    renderFileManagerList()
+                },
+                "反选" to {
+                    val next = LinkedHashSet<String>()
+                    for (it in filteredTrash) {
+                        if (!fmSelectedKeys.contains(it.trashId)) next.add(it.trashId)
+                    }
+                    fmSelectedKeys.clear()
+                    fmSelectedKeys.addAll(next)
+                    renderFileManagerList()
+                },
+                "还原" to {
+                    val chosen = filteredTrash.filter { fmSelectedKeys.contains(it.trashId) }
+                    if (chosen.isEmpty()) {
+                        showFmToast("请先勾选要还原的项目")
+                    } else {
+                        exitFmMultiSelect()
+                        performRestoreTrashItems(chosen)
+                    }
+                },
+                "删除" to {
+                    val chosen = filteredTrash.filter { fmSelectedKeys.contains(it.trashId) }
+                    if (chosen.isEmpty()) {
+                        showFmToast("请先勾选要删除的项目")
+                    } else {
+                        confirmPermanentDeleteTrashItems(chosen, exitMulti = true)
+                    }
+                },
+                "取消" to {
+                    exitFmMultiSelect()
+                }
+            ),
+            destructiveLabels = setOf("删除"),
+            anchorRow = null
+        )
+    }
+
+    private fun performRestoreTrashItems(targets: List<TrashFileItem>) {
+        Thread {
+            val res = FileManagerRepository.restoreFromTrash(this@MainActivity, targets)
+            runOnUiThread {
+                res.onSuccess { count ->
+                    showFmToast("已成功还原 $count 项")
+                    reloadFileManagerData()
+                }.onFailure { err ->
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("还原冲突")
+                        .setMessage(err.message ?: "还原失败")
+                        .setPositiveButton("确定", null)
+                        .show()
+                    reloadFileManagerData()
+                }
+            }
+        }.start()
+    }
+
+    private fun confirmPermanentDeleteTrashItems(targets: List<TrashFileItem>, exitMulti: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle("彻底删除")
+            .setMessage("确定要从磁盘彻底删除选中的 ${targets.size} 项吗？此操作无法撤销。")
+            .setPositiveButton("彻底删除") { _, _ ->
+                if (exitMulti) exitFmMultiSelect() else hideFmActionBar()
+                Thread {
+                    val n = FileManagerRepository.deletePermanently(this@MainActivity, targets)
+                    runOnUiThread {
+                        if (n > 0) showFmToast("已彻底删除 $n 项")
+                        reloadFileManagerData()
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun renderFileManagerList() {
@@ -1764,7 +1902,8 @@ class MainActivity : ComponentActivity() {
                 val key = item.file.absolutePath
                 val checked = fmSelectedKeys.contains(key)
 
-                val row = LinearLayout(this).apply {
+                lateinit var rowView: LinearLayout
+                rowView = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = makeRoundedBg(rowBg, borderColor, 8)
@@ -1787,7 +1926,7 @@ class MainActivity : ComponentActivity() {
                                 fmCurrentDir = item.file
                                 reloadFileManagerData()
                             } else {
-                                showSendToPairedDevicesSheet(listOf(item.file))
+                                showSendToPairedDevicesSheet(listOf(item))
                             }
                         }
                     }
@@ -1815,7 +1954,7 @@ class MainActivity : ComponentActivity() {
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { rightMargin = dp(6) }
                     }
-                    row.addView(cb)
+                    rowView.addView(cb)
                 }
 
                 val infoCol = LinearLayout(this).apply {
@@ -1840,24 +1979,31 @@ class MainActivity : ComponentActivity() {
                     setTextColor(secondaryText)
                     setPadding(0, dp(2), 0, 0)
                 })
-                row.addView(infoCol)
+                rowView.addView(infoCol)
 
                 if (!fmMultiSelect) {
                     val btnMore = TextView(this).apply {
-                        text = "•••"
-                        textSize = 13f
+                        text = "..."
+                        textSize = 15f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(secondaryText)
+                        includeFontPadding = false
                         gravity = Gravity.CENTER
-                        layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+                        layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
                         setOnClickListener {
-                            openSingleFileActionBar(item)
+                            val isSameItemVisible = (fmActionSingleFile?.file?.absolutePath == item.file.absolutePath) &&
+                                ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
+                            if (isSameItemVisible) {
+                                hideFmActionBar()
+                            } else {
+                                openSingleFileActionBar(item, rowView)
+                            }
                         }
                     }
-                    row.addView(btnMore)
+                    rowView.addView(btnMore)
                 }
 
-                fmListContainer.addView(row)
+                fmListContainer.addView(rowView)
             }
         } else {
             // 回收站列表（不显示右侧 ... 按钮）
@@ -1881,7 +2027,8 @@ class MainActivity : ComponentActivity() {
                 val rowBg = if (idx % 2 == 0) evenBg else oddBg
                 val checked = fmSelectedKeys.contains(item.trashId)
 
-                val row = LinearLayout(this).apply {
+                lateinit var rowView: LinearLayout
+                rowView = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = makeRoundedBg(rowBg, borderColor, 8)
@@ -1897,11 +2044,15 @@ class MainActivity : ComponentActivity() {
                         if (fmMultiSelect) {
                             if (fmSelectedKeys.contains(item.trashId)) fmSelectedKeys.remove(item.trashId) else fmSelectedKeys.add(item.trashId)
                             renderFileManagerList()
-                            val selectedList = filteredTrash.filter { fmSelectedKeys.contains(it.trashId) }
-                            openTrashActionBar(selectedList, exitMultiOnDone = true)
+                            openMultiTrashActionBar(filteredTrash)
                         } else {
-                            fmActionSingleTrash = item
-                            openTrashActionBar(listOf(item), exitMultiOnDone = false)
+                            val isSameVisible = (fmActionSingleTrash?.trashId == item.trashId) &&
+                                ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
+                            if (isSameVisible) {
+                                hideFmActionBar()
+                            } else {
+                                openSingleTrashActionBar(item, rowView)
+                            }
                         }
                     }
                     setOnLongClickListener {
@@ -1913,8 +2064,7 @@ class MainActivity : ComponentActivity() {
                         }
                         fmSelectedKeys.add(item.trashId)
                         renderFileManagerList()
-                        val selectedList = filteredTrash.filter { fmSelectedKeys.contains(it.trashId) }
-                        openTrashActionBar(selectedList, exitMultiOnDone = true)
+                        openMultiTrashActionBar(filteredTrash)
                         true
                     }
                 }
@@ -1929,7 +2079,7 @@ class MainActivity : ComponentActivity() {
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { rightMargin = dp(6) }
                     }
-                    row.addView(cb)
+                    rowView.addView(cb)
                 }
 
                 val infoCol = LinearLayout(this).apply {
@@ -1954,9 +2104,9 @@ class MainActivity : ComponentActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, dp(2), 0, 0)
                 })
-                row.addView(infoCol)
+                rowView.addView(infoCol)
 
-                fmListContainer.addView(row)
+                fmListContainer.addView(rowView)
             }
         }
     }
@@ -2305,7 +2455,7 @@ class MainActivity : ComponentActivity() {
         homePage.addView(mainScroll)
 
         // ==================== 第 2 页：文件管理 ====================
-        val filesPage = FrameLayout(this).apply {
+        filesPageRoot = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -2321,7 +2471,7 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // 顶部标题栏：文件管理 + 清空回收站按钮（仅在回收站分类下显示）
+        // 顶部标题栏：文件管理 + 清空回收站按钮（文件模式下 INVISIBLE 占位以对齐 Y 轴）
         val fmHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2346,7 +2496,8 @@ class MainActivity : ComponentActivity() {
             minHeight = 0
             minimumHeight = 0
             setPadding(dp(12), 0, dp(12), 0)
-            visibility = if (fmIsTrashMode) View.VISIBLE else View.GONE
+            visibility = if (fmIsTrashMode) View.VISIBLE else View.INVISIBLE
+            isEnabled = fmIsTrashMode
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(32)
@@ -2420,6 +2571,48 @@ class MainActivity : ComponentActivity() {
         fmSegContainer.addView(btnFmTabFiles)
         fmSegContainer.addView(btnFmTabTrash)
         fmRootCol.addView(fmSegContainer)
+
+        // Android 11+ 未授予所有文件访问权限时的快捷授权提示条
+        fmPermissionBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeRoundedBg(0x22FF9500.toInt(), 0x55FF9500.toInt(), 8)
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            visibility = if (!fmIsTrashMode && !FileManagerRepository.hasAllFilesAccess()) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        fmPermissionBanner.addView(TextView(this).apply {
+            text = "授予「所有文件访问权限」以管理全目录文件"
+            textSize = 12f
+            setTextColor(if (night) 0xFFFFB340.toInt() else 0xFFC96A00.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        fmPermissionBanner.addView(TextView(this).apply {
+            text = "去授权"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentColor)
+            setPadding(dp(8), dp(4), dp(6), dp(4))
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val intent = Intent(
+                            android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        })
+        fmRootCol.addView(fmPermissionBanner)
 
         // 第 2 行：模糊搜索框（250ms 延迟触发）
         val fmSearchWrap = LinearLayout(this).apply {
@@ -2511,21 +2704,32 @@ class MainActivity : ComponentActivity() {
         sortHeaderRow.addView(tvSortSize)
         fmRootCol.addView(sortHeaderRow)
 
-        val fmScroll = ScrollView(this).apply {
+        fmScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
             clipToPadding = false
             setPadding(0, 0, 0, dp(128))
         }
+        var lastFmScrollY = 0
+        fmScroll.viewTreeObserver.addOnScrollChangedListener {
+            val curY = fmScroll.scrollY
+            if (curY != lastFmScrollY) {
+                lastFmScrollY = curY
+                if (!fmMultiSelect && (fmActionSingleFile != null || fmActionSingleTrash != null)) {
+                    hideFmActionBar()
+                }
+            }
+        }
+
         fmListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, dp(12))
         }
         fmScroll.addView(fmListContainer)
         fmRootCol.addView(fmScroll)
-        filesPage.addView(fmRootCol)
+        filesPageRoot.addView(fmRootCol)
 
-        // 底部浮动操作工具栏（多选操作 / 单行 ... 操作 / 回收站操作）
+        // 浮动操作工具栏（单行操作时放在当前文件下方；多选操作时放在底部悬浮栏上方）
         fmBottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2540,7 +2744,7 @@ class MainActivity : ComponentActivity() {
                 bottomMargin = dp(78)
             }
         }
-        filesPage.addView(fmBottomBar)
+        filesPageRoot.addView(fmBottomBar)
 
         tvFmToast = TextView(this).apply {
             textSize = 13f
@@ -2553,7 +2757,7 @@ class MainActivity : ComponentActivity() {
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply { bottomMargin = dp(132) }
         }
-        filesPage.addView(tvFmToast)
+        filesPageRoot.addView(tvFmToast)
 
         // ==================== 第 3 页：传输历史 ====================
         val historyPage = FrameLayout(this).apply {
@@ -3026,7 +3230,7 @@ class MainActivity : ComponentActivity() {
         settingsPage.addView(toggleCard)
 
         pagePager.addView(homePage)
-        pagePager.addView(filesPage)
+        pagePager.addView(filesPageRoot)
         pagePager.addView(historyPage)
         pagePager.addView(settingsPage)
         screenRoot.addView(pagePager)
