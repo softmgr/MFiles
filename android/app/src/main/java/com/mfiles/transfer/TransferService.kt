@@ -58,7 +58,7 @@ class TransferService : Service() {
     private val binder = LocalBinder()
     private val ioPool = Executors.newCachedThreadPool()
     private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -494,7 +494,7 @@ class TransferService : Service() {
                     bind(InetSocketAddress(port))
                 }
                 serverSocket = ss
-                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 已监听端口 $port，配对码：${identity.pairCode}")
+                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 服务已启动，配对码：${identity.pairCode}")
                 reconnectLastPeerIfNeeded()
                 while (running.get() && serverSocket === ss && !ss.isClosed) {
                     val cs = ss.accept() ?: break
@@ -635,23 +635,7 @@ class TransferService : Service() {
     private fun startEngine() {
         if (!running.compareAndSet(false, true)) return
 
-        ioPool.execute {
-            try {
-                serverSocket = ServerSocket().apply {
-                    reuseAddress = true
-                    InetSocketAddress(getListenPort())
-                }
-                log("${Constants.APP_NAME} ${BuildConfig.VERSION_NAME} 服务已启动，配对码：${identity.pairCode}")
-                reconnectLastPeerIfNeeded()
-                while (running.get()) {
-                    val cs = serverSocket?.accept() ?: break
-                    val remoteIp = (cs.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
-                    ioPool.execute { handleSocket(cs, remoteIp, false, "") }
-                }
-            } catch (e: Exception) {
-                if (running.get()) log("监听异常：${e.message}")
-            }
-        }
+        startTcpListenerLoop(getListenPort())
 
         ioPool.execute {
             try {
@@ -1661,12 +1645,21 @@ class TransferService : Service() {
                 val entries = uris.map { uri ->
                     var name = "file.bin"
                     var size = 0L
-                    contentResolver.query(uri, null, null, null, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            val si = c.getColumnIndex(OpenableColumns.SIZE)
-                            if (ni >= 0) name = c.getString(ni) ?: name
-                            if (si >= 0) size = c.getLong(si)
+                    if (uri.scheme.equals("file", ignoreCase = true)) {
+                        val path = uri.path
+                        if (!path.isNullOrEmpty()) {
+                            val f = File(path)
+                            name = f.name.ifEmpty { name }
+                            if (f.exists()) size = f.length()
+                        }
+                    } else {
+                        contentResolver.query(uri, null, null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                val si = c.getColumnIndex(OpenableColumns.SIZE)
+                                if (ni >= 0) name = c.getString(ni) ?: name
+                                if (si >= 0) size = c.getLong(si)
+                            }
                         }
                     }
                     FileEntry(uri, name, size)
