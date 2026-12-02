@@ -62,6 +62,19 @@ class MainActivity : ComponentActivity() {
     private var touchDownX = 0f
     private var touchDownY = 0f
 
+    // 传输历史页面控件与状态
+    private var historyCategory = HistoryDatabase.CATEGORY_FILE
+    private lateinit var spHistoryCategory: Spinner
+    private lateinit var etHistorySearch: EditText
+    private lateinit var btnClearHistorySearch: TextView
+    private lateinit var historyListContainer: LinearLayout
+    private lateinit var historyScroll: ScrollView
+    private lateinit var tvHistoryToast: TextView
+    private val historyHandler = Handler(Looper.getMainLooper())
+    private var historySearchRunnable: Runnable? = null
+    private var historyToastRunnable: Runnable? = null
+    private var allCategoryHistoryRecords: List<TransferHistoryRecord> = emptyList()
+
     private var refreshBgSwitchState: (() -> Unit)? = null
     private var isTempFillOverride = false
     private var savedLockedIp = ""
@@ -172,10 +185,22 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
 
+        val savedHistCat = prefs.getInt("history_selected_category", HistoryDatabase.CATEGORY_FILE)
+        historyCategory = if (savedHistCat == HistoryDatabase.CATEGORY_CLIPBOARD) {
+            HistoryDatabase.CATEGORY_CLIPBOARD
+        } else {
+            HistoryDatabase.CATEGORY_FILE
+        }
+
         buildUI()
         val intent = Intent(this, TransferService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
         bindService(intent, conn, Context.BIND_AUTO_CREATE)
+
+        HistoryDatabase.getInstance(this).onHistoryChanged = {
+            runOnUiThread { reloadHistoryData() }
+        }
+        reloadHistoryData()
     }
 
     override fun onStart() {
@@ -200,6 +225,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         closeCameraResources()
         if (bound) unbindService(conn)
+        HistoryDatabase.getInstance(this).onHistoryChanged = null
+        historySearchRunnable?.let { historyHandler.removeCallbacks(it) }
+        historyToastRunnable?.let { historyHandler.removeCallbacks(it) }
         super.onDestroy()
     }
 
@@ -893,6 +921,163 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun showHistoryToast(msg: String) {
+        if (!::tvHistoryToast.isInitialized) return
+        historyToastRunnable?.let { historyHandler.removeCallbacks(it) }
+        tvHistoryToast.text = msg
+        tvHistoryToast.visibility = View.VISIBLE
+        val r = Runnable {
+            tvHistoryToast.visibility = View.GONE
+        }
+        historyToastRunnable = r
+        historyHandler.postDelayed(r, 1600L)
+    }
+
+    private fun reloadHistoryData() {
+        if (!::historyListContainer.isInitialized) return
+        val cat = historyCategory
+        Thread {
+            val list = HistoryDatabase.getInstance(this@MainActivity).queryRecordsByCategory(cat)
+            runOnUiThread {
+                if (cat == historyCategory) {
+                    allCategoryHistoryRecords = list
+                    val q = if (::etHistorySearch.isInitialized) etHistorySearch.text.toString() else ""
+                    applyHistoryFilter(q)
+                }
+            }
+        }.start()
+    }
+
+    private fun applyHistoryFilter(rawQuery: String) {
+        if (!::historyListContainer.isInitialized) return
+        val kw = rawQuery.trim().lowercase(Locale.getDefault())
+        val filtered = if (kw.isEmpty()) {
+            allCategoryHistoryRecords
+        } else {
+            allCategoryHistoryRecords.filter { r ->
+                val dirLabel = if (r.direction == HistoryDatabase.DIRECTION_RECEIVE) "接收" else "发送"
+                r.createdAt.lowercase(Locale.getDefault()).contains(kw) ||
+                    r.content.lowercase(Locale.getDefault()).contains(kw) ||
+                    r.peerName.lowercase(Locale.getDefault()).contains(kw) ||
+                    r.peerIp.lowercase(Locale.getDefault()).contains(kw) ||
+                    r.filePath.lowercase(Locale.getDefault()).contains(kw) ||
+                    dirLabel.contains(kw)
+            }
+        }
+        renderHistoryList(filtered, kw.isNotEmpty())
+    }
+
+    private fun renderHistoryList(items: List<TransferHistoryRecord>, isSearching: Boolean) {
+        val night = isNightMode()
+        val evenBg = if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        val oddBg = if (night) 0xFF102A1A.toInt() else 0xFFEAF7EE.toInt()
+        val borderColor = if (night) 0xFF2C2C2E.toInt() else 0xFFD8E2DC.toInt()
+        val primaryText = if (night) Color.WHITE else Color.BLACK
+        val secondaryText = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
+        val recvColor = if (night) 0xFF30D158.toInt() else 0xFF248A3D.toInt()
+        val sendColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+
+        historyListContainer.removeAllViews()
+        if (items.isEmpty()) {
+            historyListContainer.addView(TextView(this).apply {
+                text = if (isSearching) "未找到匹配的传输历史记录" else "暂无传输历史记录"
+                textSize = 13f
+                setTextColor(secondaryText)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(28), dp(12), dp(28))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            })
+            return
+        }
+
+        for ((idx, rec) in items.withIndex()) {
+            val rowBg = if (idx % 2 == 0) evenBg else oddBg
+            val isReceive = (rec.direction == HistoryDatabase.DIRECTION_RECEIVE)
+
+            val itemCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = makeRoundedBg(rowBg, borderColor, 8)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                isClickable = true
+                isLongClickable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnLongClickListener {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("传送门", rec.content))
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    showHistoryToast("已复制到剪贴板")
+                    true
+                }
+            }
+
+            val topMetaRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(4))
+            }
+
+            val tvDir = TextView(this).apply {
+                text = if (isReceive) "接收" else "发送"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isReceive) recvColor else sendColor)
+                background = makeRoundedBg(
+                    if (isReceive) 0x2234C759.toInt() else 0x22007AFF.toInt(),
+                    radiusDp = 4
+                )
+                setPadding(dp(6), dp(1), dp(6), dp(1))
+            }
+
+            val tvPeerMeta = TextView(this).apply {
+                val peerDisplay = if (rec.peerName.isNotEmpty() && rec.peerName != rec.peerIp) {
+                    "${rec.peerName} (${rec.peerIp})"
+                } else {
+                    rec.peerIp
+                }
+                text = if (peerDisplay.isNotEmpty()) "  $peerDisplay" else ""
+                textSize = 12f
+                setTextColor(secondaryText)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(8)
+                }
+            }
+
+            val tvTime = TextView(this).apply {
+                text = rec.createdAt
+                textSize = 11.5f
+                setTextColor(secondaryText)
+            }
+
+            topMetaRow.addView(tvDir)
+            topMetaRow.addView(tvPeerMeta)
+            topMetaRow.addView(tvTime)
+
+            val tvContent = TextView(this).apply {
+                text = rec.content
+                textSize = 13f
+                setTextColor(primaryText)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            itemCard.addView(topMetaRow)
+            itemCard.addView(tvContent)
+            historyListContainer.addView(itemCard)
+        }
+    }
+
     private fun buildUI() {
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
@@ -1242,21 +1427,185 @@ class MainActivity : ComponentActivity() {
             })
         }
 
-        // ==================== 第 3 页：历史（空白占位页面） ====================
-        val historyPage = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(84))
+        // ==================== 第 3 页：传输历史 ====================
+        val historyPage = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            addView(TextView(this@MainActivity).apply {
-                text = "历史"
-                textSize = 22f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(primaryTextColor)
+        }
+
+        val historyRootCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // 顶部标题栏：传输历史 + 清空历史按钮
+        val historyHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(2), dp(10))
+        }
+        historyHeaderRow.addView(TextView(this).apply {
+            text = "传输历史"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(primaryTextColor)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val btnClearHistory = Button(this).apply {
+            text = "清空历史"
+            textSize = 12.5f
+            setTextColor(destructiveText)
+            background = makeRoundedBg(destructiveBg, radiusDp = 8)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(32)
+            )
+            setOnClickListener {
+                val catLabel = if (historyCategory == HistoryDatabase.CATEGORY_CLIPBOARD) "剪贴板历史" else "文件历史"
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("确认清空")
+                    .setMessage("确定要清空所有“$catLabel”记录吗？此操作不可恢复。")
+                    .setPositiveButton("清空") { _, _ ->
+                        val targetCat = historyCategory
+                        Thread {
+                            HistoryDatabase.getInstance(this@MainActivity).clearByCategory(targetCat)
+                            runOnUiThread {
+                                showHistoryToast("已清空$catLabel")
+                            }
+                        }.start()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        historyHeaderRow.addView(btnClearHistory)
+        historyRootCol.addView(historyHeaderRow)
+
+        // 控制栏：类别下拉选择框（ComboBox） + 模糊搜索框（250ms 防抖）
+        val historyFilterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        spHistoryCategory = Spinner(this).apply {
+            background = makeRoundedBg(cardBgColor, borderColor, 8)
+            setPadding(dp(6), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(122), dp(38)).apply {
+                rightMargin = dp(8)
+            }
+            val options = listOf("文件历史", "剪贴板历史")
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options)
+            setSelection(if (historyCategory == HistoryDatabase.CATEGORY_CLIPBOARD) 1 else 0, false)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val newCat = if (position == 1) HistoryDatabase.CATEGORY_CLIPBOARD else HistoryDatabase.CATEGORY_FILE
+                    if (newCat != historyCategory) {
+                        historyCategory = newCat
+                        getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
+                            .edit().putInt("history_selected_category", newCat).apply()
+                        reloadHistoryData()
+                    }
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+
+        val searchBoxWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeRoundedBg(cardBgColor, borderColor, 8)
+            setPadding(dp(10), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+        }
+        etHistorySearch = EditText(this).apply {
+            hint = "搜索历史记录..."
+            textSize = 13.5f
+            setTextColor(primaryTextColor)
+            setHintTextColor(secondaryTextColor)
+            background = null
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    val q = s?.toString().orEmpty()
+                    btnClearHistorySearch.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+                    historySearchRunnable?.let { historyHandler.removeCallbacks(it) }
+                    if (q.isEmpty()) {
+                        applyHistoryFilter("")
+                    } else {
+                        val task = Runnable { applyHistoryFilter(q) }
+                        historySearchRunnable = task
+                        historyHandler.postDelayed(task, 250L)
+                    }
+                }
             })
         }
+        btnClearHistorySearch = TextView(this).apply {
+            text = "✕"
+            textSize = 13f
+            setTextColor(secondaryTextColor)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            setOnClickListener {
+                etHistorySearch.setText("")
+            }
+        }
+        searchBoxWrap.addView(etHistorySearch)
+        searchBoxWrap.addView(btnClearHistorySearch)
+
+        historyFilterRow.addView(spHistoryCategory)
+        historyFilterRow.addView(searchBoxWrap)
+        historyRootCol.addView(historyFilterRow)
+
+        historyScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            isFillViewport = true
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(84))
+        }
+        historyListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+        historyScroll.addView(historyListContainer)
+        historyRootCol.addView(historyScroll)
+        historyPage.addView(historyRootCol)
+
+        tvHistoryToast = TextView(this).apply {
+            text = "已复制到剪贴板"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(0xD91C1C1E.toInt(), radiusDp = 18)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            visibility = View.GONE
+            elevation = dp(12).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(86)
+            }
+        }
+        historyPage.addView(tvHistoryToast)
 
         // ==================== 第 4 页：设置（后台保活 + 屏幕常亮 + 监听端口号） ====================
         fun makeIosStyleSwitch(initialOn: Boolean): Triple<FrameLayout, android.graphics.drawable.GradientDrawable, View> {

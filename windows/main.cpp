@@ -20,6 +20,7 @@
 #include "Constants.h"
 #include "Crypto.h"
 #include "Config.h"
+#include "HistoryWindow.h
 #include "NetworkEngine.h"
 #include "QrCodeGen.h"
 #include "resource.h"
@@ -54,9 +55,10 @@ namespace {
         IDM_SEND_FILES      = 1002,
         IDM_SEND_CLIP       = 1003,
         IDM_OPEN_RECV_DIR   = 1004,
-        IDM_SETTINGS        = 1005,
-        IDM_ABOUT           = 1006,
-        IDM_EXIT            = 1007,
+        IDM_HISTORY         = 1005,
+        IDM_SETTINGS        = 1006,
+        IDM_ABOUT           = 1007,
+        IDM_EXIT            = 1008,
         IDM_DISCONNECT_BASE = 2000
     };
 
@@ -1759,6 +1761,7 @@ namespace {
         AppendMenuW(hMenu, MF_STRING, IDM_SEND_CLIP, L"传送剪贴板(&V)");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_OPEN_RECV_DIR, L"打开接收目录(&O)");
+        AppendMenuW(hMenu, MF_STRING, IDM_HISTORY, L"传输历史(&H)...");
         AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"设置(&S)...");
         AppendMenuW(hMenu, MF_STRING, IDM_ABOUT, L"关于(&A)...");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1921,6 +1924,12 @@ namespace {
                 }
             } else if (id == IDM_OPEN_RECV_DIR) {
                 ShellExecuteW(nullptr, L"open", AppConfig::Instance().GetSaveDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (id == IDM_HISTORY) {
+                if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
+                    SetForegroundWindow(g_hAboutWnd);
+                    return 0;
+                }
+                HistoryWindow::Instance().ShowOrActivate(g_hInst, nullptr);
             } else if (id == IDM_SETTINGS) {
                 if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
                     SetForegroundWindow(g_hAboutWnd);

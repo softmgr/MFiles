@@ -17,6 +17,7 @@ struct TransferHistoryRecord: Identifiable, Hashable {
 
 final class HistoryDatabase {
     static let shared = HistoryDatabase()
+    static let didChangeNotification = Notification.Name("MFilesHistoryDatabaseDidChange")
 
     enum Category: Int32 {
         case file = 1
@@ -85,6 +86,9 @@ final class HistoryDatabase {
                 byteSize: clampedSize
             )
             self.pruneOldRecordsLocked()
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
         }
     }
 
@@ -122,19 +126,36 @@ final class HistoryDatabase {
                 byteSize: Int64(byteLen)
             )
             self.pruneOldRecordsLocked()
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
         }
     }
 
-    func fetchAllRecords(completion: @escaping ([TransferHistoryRecord]) -> Void) {
+    func fetchRecords(category: Category, completion: @escaping ([TransferHistoryRecord]) -> Void) {
         dbQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { completion([]) }
                 return
             }
             self.ensureOpenAndMigratedLocked()
-            let rows = self.queryAllRecordsLocked()
+            let rows = self.queryRecordsLocked(category: category.rawValue)
             DispatchQueue.main.async {
                 completion(rows)
+            }
+        }
+    }
+
+    func clearRecords(category: Category, completion: (() -> Void)? = nil) {
+        dbQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ensureOpenAndMigratedLocked()
+            self.execSqlLocked("DELETE FROM transfer_history WHERE category = \(category.rawValue);")
+            self.execSqlLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+            self.execSqlLocked("VACUUM;")
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+                completion?()
             }
         }
     }
@@ -245,23 +266,26 @@ final class HistoryDatabase {
         execSqlLocked(sql)
     }
 
-    private func queryAllRecordsLocked() -> [TransferHistoryRecord] {
+    private func queryRecordsLocked(category: Int32) -> [TransferHistoryRecord] {
         guard let handle = db else { return [] }
         let sql = """
         SELECT id, created_at, timestamp_ms, category, direction, content, peer_name, peer_ip, file_path, byte_size
         FROM transfer_history
+        WHERE category = ?
         ORDER BY timestamp_ms DESC, id DESC;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else { return [] }
         defer { sqlite3_finalize(s) }
 
+        sqlite3_bind_int(s, 1, category)
+
         var results: [TransferHistoryRecord] = []
         while sqlite3_step(s) == SQLITE_ROW {
             let id = sqlite3_column_int64(s, 0)
             let createdAt = columnText(s, 1)
             let tsMs = sqlite3_column_int64(s, 2)
-            let category = Int(sqlite3_column_int(s, 3))
+            let cat = Int(sqlite3_column_int(s, 3))
             let direction = Int(sqlite3_column_int(s, 4))
             let content = columnText(s, 5)
             let peerName = columnText(s, 6)
@@ -273,7 +297,7 @@ final class HistoryDatabase {
                     id: id,
                     createdAt: createdAt,
                     timestampMs: tsMs,
-                    category: category,
+                    category: category == Category.clipboard.rawValue ? 2 : cat,
                     direction: direction,
                     content: content,
                     peerName: peerName,

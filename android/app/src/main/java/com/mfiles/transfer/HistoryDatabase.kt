@@ -26,6 +26,9 @@ data class TransferHistoryRecord(
 class HistoryDatabase private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
+    @Volatile
+    var onHistoryChanged: (() -> Unit)? = null
+
     companion object {
         private const val DB_NAME = "mfiles_transfer_history.db"
         private const val DB_VERSION = 1
@@ -118,7 +121,6 @@ class HistoryDatabase private constructor(context: Context) :
         pruneOldRecordsLocked(db)
     }
 
-    @Synchronized
     fun recordFile(
         direction: Int,
         peerName: String,
@@ -126,72 +128,77 @@ class HistoryDatabase private constructor(context: Context) :
         filePath: String,
         byteSize: Long
     ) {
-        val nowMs = System.currentTimeMillis()
-        val createdAt = formatDateTime(nowMs)
-        val safePeer = peerName.ifBlank { peerIp }
-        val contentText = "设备：$safePeer ($peerIp)\n路径：$filePath"
+        synchronized(this) {
+            val nowMs = System.currentTimeMillis()
+            val createdAt = formatDateTime(nowMs)
+            val safePeer = peerName.ifBlank { peerIp }
+            val contentText = "设备：$safePeer ($peerIp)\n路径：$filePath"
 
-        val db = writableDatabase
-        val values = ContentValues().apply {
-            put("created_at", createdAt)
-            put("timestamp_ms", nowMs)
-            put("category", CATEGORY_FILE)
-            put("direction", direction)
-            put("content", contentText)
-            put("peer_name", safePeer)
-            put("peer_ip", peerIp)
-            put("file_path", filePath)
-            put("byte_size", byteSize)
+            val db = writableDatabase
+            val values = ContentValues().apply {
+                put("created_at", createdAt)
+                put("timestamp_ms", nowMs)
+                put("category", CATEGORY_FILE)
+                put("direction", direction)
+                put("content", contentText)
+                put("peer_name", safePeer)
+                put("peer_ip", peerIp)
+                put("file_path", filePath)
+                put("byte_size", byteSize)
+            }
+            db.insert(TABLE_NAME, null, values)
+            pruneOldRecordsLocked(db)
         }
-        db.insert(TABLE_NAME, null, values)
-        pruneOldRecordsLocked(db)
+        onHistoryChanged?.invoke()
     }
 
-    @Synchronized
     fun recordClipboard(
         direction: Int,
         peerName: String,
         peerIp: String,
         text: String
     ) {
-        val nowMs = System.currentTimeMillis()
-        val createdAt = formatDateTime(nowMs)
-        val safePeer = peerName.ifBlank { peerIp }
-        val utf8Bytes = text.toByteArray(Charsets.UTF_8)
-        val byteLen = utf8Bytes.size
+        synchronized(this) {
+            val nowMs = System.currentTimeMillis()
+            val createdAt = formatDateTime(nowMs)
+            val safePeer = peerName.ifBlank { peerIp }
+            val utf8Bytes = text.toByteArray(Charsets.UTF_8)
+            val byteLen = utf8Bytes.size
 
-        val contentText = if (byteLen < MAX_CLIPBOARD_BYTES) {
-            text
-        } else {
-            val mbStr = String.format(Locale.US, "%.2f", byteLen / (1024.0 * 1024.0))
-            "[剪贴板超过1MB未保存正文] 时间：$createdAt，字节长度：$byteLen 字节（${mbStr} MB），字符数：${text.length}"
-        }
+            val contentText = if (byteLen < MAX_CLIPBOARD_BYTES) {
+                text
+            } else {
+                val mbStr = String.format(Locale.US, "%.2f", byteLen / (1024.0 * 1024.0))
+                "[剪贴板超过1MB未保存正文] 时间：$createdAt，字节长度：$byteLen 字节（${mbStr} MB），字符数：${text.length}"
+            }
 
-        val db = writableDatabase
-        val values = ContentValues().apply {
-            put("created_at", createdAt)
-            put("timestamp_ms", nowMs)
-            put("category", CATEGORY_CLIPBOARD)
-            put("direction", direction)
-            put("content", contentText)
-            put("peer_name", safePeer)
-            put("peer_ip", peerIp)
-            put("file_path", "")
-            put("byte_size", byteLen.toLong())
+            val db = writableDatabase
+            val values = ContentValues().apply {
+                put("created_at", createdAt)
+                put("timestamp_ms", nowMs)
+                put("category", CATEGORY_CLIPBOARD)
+                put("direction", direction)
+                put("content", contentText)
+                put("peer_name", safePeer)
+                put("peer_ip", peerIp)
+                put("file_path", "")
+                put("byte_size", byteLen.toLong())
+            }
+            db.insert(TABLE_NAME, null, values)
+            pruneOldRecordsLocked(db)
         }
-        db.insert(TABLE_NAME, null, values)
-        pruneOldRecordsLocked(db)
+        onHistoryChanged?.invoke()
     }
 
     @Synchronized
-    fun queryAllRecords(): List<TransferHistoryRecord> {
+    fun queryRecordsByCategory(category: Int): List<TransferHistoryRecord> {
         val list = mutableListOf<TransferHistoryRecord>()
         val db = readableDatabase
         db.query(
             TABLE_NAME,
             arrayOf("id", "created_at", "timestamp_ms", "category", "direction", "content", "peer_name", "peer_ip", "file_path", "byte_size"),
-            null,
-            null,
+            "category = ?",
+            arrayOf(category.toString()),
             null,
             null,
             "timestamp_ms DESC, id DESC"
@@ -214,6 +221,19 @@ class HistoryDatabase private constructor(context: Context) :
             }
         }
         return list
+    }
+
+    fun clearByCategory(category: Int) {
+        synchronized(this) {
+            val db = writableDatabase
+            db.delete(TABLE_NAME, "category = ?", arrayOf(category.toString()))
+            try {
+                db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)")
+                db.execSQL("VACUUM")
+            } catch (_: Exception) {
+            }
+        }
+        onHistoryChanged?.invoke()
     }
 
     private fun pruneOldRecordsLocked(db: SQLiteDatabase) {

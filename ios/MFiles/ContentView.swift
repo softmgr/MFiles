@@ -970,18 +970,266 @@ private struct FilesTabView: View {
     }
 }
 
-// MARK: - 第 3 页：历史（空白占位页面）
+// MARK: - 第 3 页：传输历史
 private struct HistoryTabView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var uiState = MainTabUIState.shared
+
+    private static let lastCategoryKey = "mfiles_history_selected_category"
+
+    @State private var selectedCategory: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "mfiles_history_selected_category")
+        return (saved == 2) ? 2 : 1
+    }()
+    @State private var records: [TransferHistoryRecord] = []
+    @State private var searchText: String = ""
+    @State private var debouncedQuery: String = ""
+    @State private var searchWorkItem: DispatchWorkItem?
+    @State private var toastMessage: String?
+    @State private var toastWorkItem: DispatchWorkItem?
+
+    private var filteredRecords: [TransferHistoryRecord] {
+        let kw = debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !kw.isEmpty else { return records }
+        return records.filter { r in
+            let dirLabel = (r.direction == 1) ? "接收" : "发送"
+            return r.createdAt.lowercased().contains(kw) ||
+                r.content.lowercased().contains(kw) ||
+                r.peerName.lowercased().contains(kw) ||
+                r.peerIp.lowercased().contains(kw) ||
+                r.filePath.lowercased().contains(kw) ||
+                dirLabel.contains(kw)
+        }
+    }
+
+    private func rowBackgroundColor(for index: Int) -> Color {
+        if colorScheme == .dark {
+            return (index % 2 == 0)
+                ? Color.black
+                : Color(red: 0.063, green: 0.165, blue: 0.102)
+        } else {
+            return (index % 2 == 0)
+                ? Color.white
+                : Color(red: 0.918, green: 0.969, blue: 0.933)
+        }
+    }
+
+    private func reloadRecords() {
+        let targetCat = selectedCategory
+        let dbCat: HistoryDatabase.Category = (targetCat == 2) ? .clipboard : .file
+        HistoryDatabase.shared.fetchRecords(category: dbCat) { fetched in
+            if self.selectedCategory == targetCat {
+                self.records = fetched
+            }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastWorkItem?.cancel()
+        toastMessage = text
+        let item = DispatchWorkItem {
+            withAnimation(.easeOut(duration: 0.2)) {
+                self.toastMessage = nil
+            }
+        }
+        toastWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+    }
+
+    private func confirmClearHistoryNative() {
+        uiState.dismissKeyboardAndCancelTempOverride()
+        let catLabel = (selectedCategory == 2) ? "剪贴板历史" : "文件历史"
+        let dbCat: HistoryDatabase.Category = (selectedCategory == 2) ? .clipboard : .file
+        guard let presenter = TopVCNavigator.topMostViewController() else {
+            HistoryDatabase.shared.clearRecords(category: dbCat) {
+                self.showToast("已清空\(catLabel)")
+            }
+            return
+        }
+        let alert = UIAlertController(
+            title: "确认清空",
+            message: "确定要清空所有“\(catLabel)”记录吗？此操作不可恢复。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "清空", style: .destructive) { _ in
+            HistoryDatabase.shared.clearRecords(category: dbCat) {
+                self.showToast("已清空\(catLabel)")
+            }
+        })
+        presenter.present(alert, animated: true, completion: nil)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("历史")
-                .font(.title2.weight(.bold))
+        ZStack {
+            VStack(alignment: .leading, spacing: 10) {
+                // 标题栏：传输历史 + 清空历史
+                HStack {
+                    Text("传输历史")
+                        .font(.title2.weight(.bold))
+                    Spacer()
+                    Button {
+                        confirmClearHistoryNative()
+                    } label: {
+                        Text("清空历史")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.red)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.red.opacity(0.14))
+                            .cornerRadius(8)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
-            Spacer()
+
+                // 选择框（文件历史 / 剪贴板历史）
+                Picker("", selection: $selectedCategory) {
+                    Text("文件历史").tag(1)
+                    Text("剪贴板历史").tag(2)
+                }
+                .pickerStyle(SegmentedPickerStyle())
+                .padding(.horizontal, 16)
+
+                // 模糊搜索框（250ms 延迟触发）
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+
+                    TextField("搜索历史记录...", text: $searchText)
+                        .font(.subheadline)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color(.secondarySystemBackground))
+                .cornerRadius(8)
+                .padding(.horizontal, 16)
+
+                // 历史列表（隔行黑白/浅深绿交替，长按仅复制 content）
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        let list = filteredRecords
+                        if list.isEmpty {
+                            Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无传输历史记录" : "未找到匹配的传输历史记录")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 32)
+                        } else {
+                            ForEach(Array(list.enumerated()), id: \.element.id) { index, rec in
+                                let isReceive = (rec.direction == 1)
+                                let peerDisplay = (!rec.peerName.isEmpty && rec.peerName != rec.peerIp)
+                                    ? "\(rec.peerName) (\(rec.peerIp))"
+                                    : rec.peerIp
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Text(isReceive ? "接收" : "发送")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundColor(isReceive ? .green : .accentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background((isReceive ? Color.green : Color.accentColor).opacity(0.16))
+                                            .cornerRadius(4)
+
+                                        if !peerDisplay.isEmpty {
+                                            Text(peerDisplay)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer()
+
+                                        Text(rec.createdAt)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Text(rec.content)
+                                        .font(.footnote)
+                                        .foregroundColor(.primary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(10)
+                                .background(rowBackgroundColor(for: index))
+                                .cornerRadius(8)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.secondary.opacity(0.22), lineWidth: 0.8)
+                                )
+                                .contentShape(Rectangle())
+                                .onLongPressGesture(minimumDuration: 0.45) {
+                                    UIPasteboard.general.string = rec.content
+                                    let gen = UIImpactFeedbackGenerator(style: .medium)
+                                    gen.impactOccurred()
+                                    showToast("已复制到剪贴板")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemBackground))
+
+            if let toast = toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(Color.black.opacity(0.82))
+                        .cornerRadius(18)
+                        .padding(.bottom, 24)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .onAppear {
+            reloadRecords()
+        }
+        .onChange(of: selectedCategory) { newCat in
+            UserDefaults.standard.set(newCat, forKey: Self.lastCategoryKey)
+            reloadRecords()
+        }
+        .onChange(of: searchText) { newValue in
+            searchWorkItem?.cancel()
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                debouncedQuery = ""
+            } else {
+                let item = DispatchWorkItem {
+                    self.debouncedQuery = newValue
+                }
+                searchWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: HistoryDatabase.didChangeNotification)) { _ in
+            reloadRecords()
+        }
     }
 }
 

@@ -16,6 +16,7 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#include <functional>
 #include "config.h"
 
 #pragma pack(push, 8)
@@ -50,6 +51,11 @@ public:
         return inst;
     }
 
+    void SetOnHistoryChanged(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        onHistoryChanged_ = std::move(cb);
+    }
+
     // 在程序启动时由独立线程调用，创建本地数据库文件并清理过期记录
     void InitializeAsync() {
         std::thread([this]() {
@@ -73,90 +79,126 @@ public:
                     const std::string& peerIpUtf8,
                     const std::wstring& fullFilePathWide,
                     uint64_t byteSize) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        EnsureInitializedLocked();
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            EnsureInitializedLocked();
 
-        int64_t nowMs = CurrentTimeMs();
-        std::string createdAt = FormatDateTime();
-        std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
-        std::string pathUtf8 = WideToUtf8(fullFilePathWide);
+            int64_t nowMs = CurrentTimeMs();
+            std::string createdAt = FormatDateTime();
+            std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
+            std::string pathUtf8 = WideToUtf8(fullFilePathWide);
 
-        // UTF-8: "设备：" = \xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A, "路径：" = \xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A
-        std::string contentText;
-        contentText.append("\xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A");
-        contentText.append(safePeer);
-        contentText.append(" (");
-        contentText.append(peerIpUtf8);
-        contentText.append(")\n\xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A");
-        contentText.append(pathUtf8);
+            // UTF-8: "设备：" = \xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A, "路径：" = \xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A
+            std::string contentText;
+            contentText.append("\xE8\xAE\xBE\xE5\xA4\x87\xEF\xBC\x9A");
+            contentText.append(safePeer);
+            contentText.append(" (");
+            contentText.append(peerIpUtf8);
+            contentText.append(")\n\xE8\xB7\xAF\xE5\xBE\x84\xEF\xBC\x9A");
+            contentText.append(pathUtf8);
 
-        TransferHistoryRecord rec;
-        rec.id = ++nextId_;
-        rec.created_at = std::move(createdAt);
-        rec.timestamp_ms = nowMs;
-        rec.category = CATEGORY_FILE;
-        rec.direction = direction;
-        rec.content = std::move(contentText);
-        rec.peer_name = std::move(safePeer);
-        rec.peer_ip = peerIpUtf8;
-        rec.file_path = std::move(pathUtf8);
-        rec.byte_size = byteSize;
+            TransferHistoryRecord rec;
+            rec.id = ++nextId_;
+            rec.created_at = std::move(createdAt);
+            rec.timestamp_ms = nowMs;
+            rec.category = CATEGORY_FILE;
+            rec.direction = direction;
+            rec.content = std::move(contentText);
+            rec.peer_name = std::move(safePeer);
+            rec.peer_ip = peerIpUtf8;
+            rec.file_path = std::move(pathUtf8);
+            rec.byte_size = byteSize;
 
-        records_.push_front(std::move(rec));
-        PruneLocked();
-        SaveToDiskLocked();
+            records_.push_front(std::move(rec));
+            PruneLocked();
+            SaveToDiskLocked();
+            cb = onHistoryChanged_;
+        }
+        if (cb) cb();
     }
 
     void RecordClipboard(int32_t direction,
                          const std::string& peerNameUtf8,
                          const std::string& peerIpUtf8,
                          const std::string& textUtf8) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        EnsureInitializedLocked();
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            EnsureInitializedLocked();
 
-        int64_t nowMs = CurrentTimeMs();
-        std::string createdAt = FormatDateTime();
-        std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
-        size_t byteLen = textUtf8.size();
+            int64_t nowMs = CurrentTimeMs();
+            std::string createdAt = FormatDateTime();
+            std::string safePeer = peerNameUtf8.empty() ? peerIpUtf8 : peerNameUtf8;
+            size_t byteLen = textUtf8.size();
 
-        std::string contentText;
-        if (byteLen < MAX_CLIPBOARD_BYTES) {
-            contentText = textUtf8;
-        } else {
-            size_t charCount = CountUtf8CodePoints(textUtf8);
-            char mbBuf[64]{};
-            std::snprintf(mbBuf, sizeof(mbBuf), "%.2f", static_cast<double>(byteLen) / (1024.0 * 1024.0));
-            // UTF-8: "[剪贴板超过1MB未保存正文] 时间：" ... "，字节长度：" ... " 字节（" ... " MB），字符数："
-            contentText = "[\xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF\xE8\xB6\x85\xE8\xBF\x87" "1MB"
-                          "\xE6\x9C\xAA\xE4\xBF\x9D\xE5\xAD\x98\xE6\xAD\xA3\xE6\x96\x87] "
-                          "\xE6\x97\xB6\xE9\x97\xB4\xEF\xBC\x9A" + createdAt +
-                          "\xEF\xBC\x8C\xE5\xAD\x97\xE8\x8A\x82\xE9\x95\xBF\xE5\xBA\xA6\xEF\xBC\x9A" +
-                          std::to_string(byteLen) + " \xE5\xAD\x97\xE8\x8A\x82\xEF\xBC\x88" +
-                          std::string(mbBuf) + " MB\xEF\xBC\x89\xEF\xBC\x8C\xE5\xAD\x97\xE7\xAC\xA6\xE6\x95\xB0\xEF\xBC\x9A" +
-                          std::to_string(charCount);
+            std::string contentText;
+            if (byteLen < MAX_CLIPBOARD_BYTES) {
+                contentText = textUtf8;
+            } else {
+                size_t charCount = CountUtf8CodePoints(textUtf8);
+                char mbBuf[64]{};
+                std::snprintf(mbBuf, sizeof(mbBuf), "%.2f", static_cast<double>(byteLen) / (1024.0 * 1024.0));
+                // UTF-8: "[剪贴板超过1MB未保存正文] 时间：" ... "，字节长度：" ... " 字节（" ... " MB），字符数："
+                contentText = "[\xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF\xE8\xB6\x85\xE8\xBF\x87" "1MB"
+                              "\xE6\x9C\xAA\xE4\xBF\x9D\xE5\xAD\x98\xE6\xAD\xA3\xE6\x96\x87] "
+                              "\xE6\x97\xB6\xE9\x97\xB4\xEF\xBC\x9A" + createdAt +
+                              "\xEF\xBC\x8C\xE5\xAD\x97\xE8\x8A\x82\xE9\x95\xBF\xE5\xBA\xA6\xEF\xBC\x9A" +
+                              std::to_string(byteLen) + " \xE5\xAD\x97\xE8\x8A\x82\xEF\xBC\x88" +
+                              std::string(mbBuf) + " MB\xEF\xBC\x89\xEF\xBC\x8C\xE5\xAD\x97\xE7\xAC\xA6\xE6\x95\xB0\xEF\xBC\x9A" +
+                              std::to_string(charCount);
+            }
+
+            TransferHistoryRecord rec;
+            rec.id = ++nextId_;
+            rec.created_at = std::move(createdAt);
+            rec.timestamp_ms = nowMs;
+            rec.category = CATEGORY_CLIPBOARD;
+            rec.direction = direction;
+            rec.content = std::move(contentText);
+            rec.peer_name = std::move(safePeer);
+            rec.peer_ip = peerIpUtf8;
+            rec.file_path.clear();
+            rec.byte_size = static_cast<uint64_t>(byteLen);
+
+            records_.push_front(std::move(rec));
+            PruneLocked();
+            SaveToDiskLocked();
+            cb = onHistoryChanged_;
         }
-
-        TransferHistoryRecord rec;
-        rec.id = ++nextId_;
-        rec.created_at = std::move(createdAt);
-        rec.timestamp_ms = nowMs;
-        rec.category = CATEGORY_CLIPBOARD;
-        rec.direction = direction;
-        rec.content = std::move(contentText);
-        rec.peer_name = std::move(safePeer);
-        rec.peer_ip = peerIpUtf8;
-        rec.file_path.clear();
-        rec.byte_size = static_cast<uint64_t>(byteLen);
-
-        records_.push_front(std::move(rec));
-        PruneLocked();
-        SaveToDiskLocked();
+        if (cb) cb();
     }
 
-    std::vector<TransferHistoryRecord> GetAllRecords() {
+    std::vector<TransferHistoryRecord> GetRecordsByCategory(int32_t category) {
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureInitializedLocked();
-        return std::vector<TransferHistoryRecord>(records_.begin(), records_.end());
+        std::vector<TransferHistoryRecord> out;
+        for (const auto& r : records_) {
+            if (r.category == category) {
+                out.push_back(r);
+            }
+        }
+        return out;
+    }
+
+    void ClearByCategory(int32_t category) {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            EnsureInitializedLocked();
+            auto it = std::remove_if(records_.begin(), records_.end(),
+                [category](const TransferHistoryRecord& r) { return r.category == category; });
+            if (it != records_.end()) {
+                records_.erase(it, records_.end());
+                records_.shrink_to_fit();
+                if (records_.empty()) {
+                    nextId_ = 0;
+                }
+                SaveToDiskLocked();
+            }
+            cb = onHistoryChanged_;
+        }
+        if (cb) cb();
     }
 
 private:
@@ -170,6 +212,7 @@ private:
     std::wstring dbPath_;
     uint64_t nextId_ = 0;
     std::deque<TransferHistoryRecord> records_;
+    std::function<void()> onHistoryChanged_;
 
     void EnsureInitializedLocked() {
         if (!initialized_) {
