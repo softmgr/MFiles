@@ -20,7 +20,7 @@ static std::string TrimCfgStr(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-static const std::wstring& GetMFilesDataDir() {
+const std::wstring& GetMFilesDataDir() {
     static const std::wstring s_dataDir = []() -> std::wstring {
         wchar_t buf[MAX_PATH] = { 0 };
         GetModuleFileNameW(nullptr, buf, MAX_PATH);

@@ -5,6 +5,8 @@
 #include <vector>
 #include "Protocol.h"
 
+const std::wstring& GetMFilesDataDir();
+
 class AppConfig {
 public:
     static AppConfig& Instance();

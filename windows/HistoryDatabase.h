@@ -7,7 +7,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <shlobj.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +16,7 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#include "config.h"
 
 struct TransferHistoryRecord {
     uint64_t id = 0;
@@ -164,9 +164,11 @@ private:
     }
 
     static std::wstring ResolveDatabasePath() {
-        wchar_t appData[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData))) {
-            std::wstring dir = std::wstring(appData) + L"\\MFiles";
+        std::wstring dir = GetMFilesDataDir();
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+            dir.pop_back();
+        }
+        if (!dir.empty()) {
             CreateDirectoryW(dir.c_str(), nullptr);
             return dir + L"\\transfer_history.db";
         }
@@ -174,8 +176,8 @@ private:
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
         std::wstring p(exePath);
         size_t pos = p.find_last_of(L"\\/");
-        std::wstring dir = (pos != std::wstring::npos) ? p.substr(0, pos) : L".";
-        return dir + L"\\transfer_history.db";
+        std::wstring fallbackDir = (pos != std::wstring::npos) ? p.substr(0, pos) : L".";
+        return fallbackDir + L"\\transfer_history.db";
     }
 
     static int64_t CurrentTimeMs() {
@@ -286,7 +288,8 @@ private:
         nextId_ = 0;
         if (dbPath_.empty()) return;
 
-        HANDLE hFile = CreateFileW(dbPath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hFile = CreateFileW(dbPath_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile == INVALID_HANDLE_VALUE) return;
 
         LARGE_INTEGER fileSize{};
@@ -353,17 +356,39 @@ private:
 
         std::wstring tmpPath = dbPath_ + L".tmp";
         HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE) return;
+        if (hFile != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL ok = WriteFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+            if (ok && written == buf.size()) {
+                FlushFileBuffers(hFile);
+                CloseHandle(hFile);
 
-        DWORD written = 0;
-        BOOL ok = WriteFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
-        if (ok && written == buf.size()) {
-            FlushFileBuffers(hFile);
-            CloseHandle(hFile);
-            MoveFileExW(tmpPath.c_str(), dbPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        } else {
-            CloseHandle(hFile);
+                bool moved = false;
+                for (int attempt = 0; attempt < 15; ++attempt) {
+                    if (MoveFileExW(tmpPath.c_str(), dbPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        moved = true;
+                        break;
+                    }
+                    DWORD err = GetLastError();
+                    if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+                        break;
+                    }
+                    Sleep(5);
+                }
+                if (moved) return;
+            } else {
+                CloseHandle(hFile);
+            }
             DeleteFileW(tmpPath.c_str());
+        }
+
+        // 若目标文件正被安全软件只读扫描无法替换，直接覆盖写入目标文件
+        HANDLE hDirect = CreateFileW(dbPath_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hDirect != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hDirect, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+            FlushFileBuffers(hDirect);
+            CloseHandle(hDirect);
         }
     }
 };

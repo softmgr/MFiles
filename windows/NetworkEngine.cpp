@@ -132,6 +132,8 @@ std::wstring NetworkEngine::GetLogsText() const {
 }
 
 bool NetworkEngine::Start(uint16_t port) {
+    HistoryDatabase::Instance().InitializeAsync();
+
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     identity_ = GetLocalDeviceIdentity();
@@ -165,8 +167,6 @@ bool NetworkEngine::Start(uint16_t port) {
         uaddr.sin_port = htons(MFilesConst::DISCOVERY_UDP_PORT);
         bind(udpSock_, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr));
     }
-
-    HistoryDatabase::Instance().InitializeAsync();
 
     AppendLog(std::wstring(MFilesConst::APP_NAME) + L" " + Utf8ToWide(MFILES_VERSION_STR) +
         L" 服务已启动，配对码：" + Utf8ToWide(identity_.pairCode));
@@ -1548,6 +1548,7 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             uint64_t fileSize = static_cast<uint64_t>(fSize.QuadPart);
             uint64_t offset = 0;
             bool fileOk = true;
+            std::vector<std::shared_ptr<PeerSession>> lastChunkTargets;
 
             do {
                 if (abortRequested_) break;
@@ -1571,13 +1572,17 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
                 }
 
                 bool anySent = false;
+                lastChunkTargets.clear();
                 for (auto& t : targets) {
                     bool skipTarget = false;
                     {
                         MutexGuard salk(g_sendAbortMutex);
                         skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
                     }
-                    if (!skipTarget && SendEncryptedFrame(*t, chunkPkt)) anySent = true;
+                    if (!skipTarget && SendEncryptedFrame(*t, chunkPkt)) {
+                        anySent = true;
+                        lastChunkTargets.push_back(t);
+                    }
                 }
                 if (!anySent) {
                     fileOk = false;
@@ -1603,6 +1608,22 @@ void NetworkEngine::SendFilesToTargets(const std::vector<std::wstring>& filePath
             CloseHandle(hFile);
             if (fileOk && !abortRequested_ && !sendFailed) {
                 AppendLog(L"已发送文件：" + wBaseName);
+                for (auto& t : lastChunkTargets) {
+                    bool skipTarget = false;
+                    {
+                        MutexGuard salk(g_sendAbortMutex);
+                        skipTarget = (g_abortedSendTargets.count(t->info.deviceId) > 0);
+                    }
+                    if (!skipTarget) {
+                        HistoryDatabase::Instance().RecordFile(
+                            HistoryDatabase::DIRECTION_SEND,
+                            t->info.name,
+                            t->info.ip,
+                            fullPath,
+                            fileSize
+                        );
+                    }
+                }
             }
         }
 
