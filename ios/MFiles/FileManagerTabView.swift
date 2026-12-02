@@ -1,6 +1,7 @@
 // FileManagerTabView.swift
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 struct ManagedFileItem: Identifiable, Hashable {
     var id: String { url.path }
@@ -367,6 +368,28 @@ final class AppFileStorageService {
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return df.string(from: date)
     }
+
+    static func sfSymbolInfo(isDirectory: Bool, fileName: String) -> (symbol: String, color: Color) {
+        if isDirectory {
+            return ("folder.fill", .accentColor)
+        }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff", "svg", "ico":
+            return ("photo", .green)
+        case "mp4", "mov", "m4v", "avi", "mkv", "flv", "wmv", "webm", "3gp":
+            return ("film", .purple)
+        case "mp3", "wav", "m4a", "aac", "flac", "ogg", "wma", "aiff":
+            return ("music.note", .pink)
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "dmg", "ipa", "apk":
+            return ("archivebox", .orange)
+        case "txt", "md", "rtf", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
+             "json", "xml", "html", "css", "js", "ts", "swift", "kt", "java", "py", "cpp", "c", "h", "log", "ini":
+            return ("doc.text", .blue)
+        default:
+            return ("doc", .secondary)
+        }
+    }
 }
 
 private struct FileRowGestureBridge: UIViewRepresentable {
@@ -483,15 +506,101 @@ private struct ScrollOffsetObserver: UIViewRepresentable {
     }
 }
 
+// 点击浮动操作工具栏外部的空白/其他区域时自动收起工具栏
+private final class OutsideToolbarTouchRecognizer: UIGestureRecognizer {
+    var isActive: Bool = false
+    var excludedGlobalRect: CGRect = .zero
+    var onOutsideTouch: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard isActive, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        let globalPt = touch.location(in: nil)
+        if !excludedGlobalRect.isEmpty && excludedGlobalRect.contains(globalPt) {
+            state = .failed
+            return
+        }
+        onOutsideTouch?()
+        state = .failed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+}
+
+private struct OutsideToolbarDismissBridge: UIViewRepresentable {
+    var isActive: Bool
+    var toolbarGlobalRect: CGRect
+    var onDismiss: () -> Void
+
+    func makeUIView(context: Context) -> HostView {
+        let v = HostView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.updateState(isActive: isActive, rect: toolbarGlobalRect, onDismiss: onDismiss)
+        return v
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        uiView.updateState(isActive: isActive, rect: toolbarGlobalRect, onDismiss: onDismiss)
+    }
+
+    final class HostView: UIView {
+        private let recognizer = OutsideToolbarTouchRecognizer(target: nil, action: nil)
+        private weak var attachedWindow: UIWindow?
+
+        func updateState(isActive: Bool, rect: CGRect, onDismiss: @escaping () -> Void) {
+            recognizer.isActive = isActive
+            recognizer.excludedGlobalRect = rect
+            recognizer.onOutsideTouch = onDismiss
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let prev = attachedWindow, prev !== window {
+                prev.removeGestureRecognizer(recognizer)
+                attachedWindow = nil
+            }
+            if let win = window, attachedWindow !== win {
+                win.addGestureRecognizer(recognizer)
+                attachedWindow = win
+            }
+        }
+
+        deinit {
+            attachedWindow?.removeGestureRecognizer(recognizer)
+        }
+    }
+}
+
 private struct SendToPairedDevicesModal: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let filesToSend: [URL]
     let pairedDevices: [FileSendTargetDevice]
     let onSelectDevice: (FileSendTargetDevice) -> Void
     let onDismiss: () -> Void
 
     var body: some View {
+        let isDark = (colorScheme == .dark)
+        let modalBg = isDark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white
+        let rowBg = isDark ? Color(red: 0.21, green: 0.21, blue: 0.24) : Color(.secondarySystemBackground)
+        let strokeColor = isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.08)
+
         ZStack {
-            Color.black.opacity(0.38)
+            Color.black.opacity(isDark ? 0.55 : 0.38)
                 .edgesIgnoringSafeArea(.all)
                 .onTapGesture { onDismiss() }
 
@@ -543,7 +652,7 @@ private struct SendToPairedDevicesModal: View {
                                                 .foregroundColor(.accentColor)
                                         }
                                         .padding(12)
-                                        .background(Color(.secondarySystemBackground))
+                                        .background(rowBg)
                                         .cornerRadius(10)
                                     }
                                     .buttonStyle(PlainButtonStyle())
@@ -554,9 +663,13 @@ private struct SendToPairedDevicesModal: View {
                     }
                 }
                 .padding(16)
-                .background(Color(.systemBackground))
+                .background(modalBg)
                 .cornerRadius(16)
-                .shadow(color: Color.black.opacity(0.25), radius: 14, x: 0, y: 4)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(strokeColor, lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0.5 : 0.25), radius: 14, x: 0, y: 4)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 72)
             }
@@ -591,6 +704,7 @@ struct FileManagerTabView: View {
     @State private var singleActionFile: ManagedFileItem?
     @State private var singleActionTrash: TrashFileItem?
     @State private var singleActionAnchorRect: CGRect = .zero
+    @State private var activeToolbarGlobalRect: CGRect = .zero
 
     @State private var pendingSendFiles: [URL]?
     @State private var toastMessage: String?
@@ -688,6 +802,7 @@ struct FileManagerTabView: View {
         selectedPaths.removeAll()
         singleActionFile = nil
         singleActionTrash = nil
+        activeToolbarGlobalRect = .zero
     }
 
     private func promptRename(item: ManagedFileItem) {
@@ -790,8 +905,12 @@ struct FileManagerTabView: View {
         for item in items {
             if item.isDirectory {
                 if let sub = try? FileManager.default.contentsOfDirectory(at: item.url, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
-                    for u in sub where (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
-                        urls.append(u)
+                    for u in sub {
+                        let name = u.lastPathComponent
+                        if name == AppFileStorageService.trashDirName || name == ".DS_Store" { continue }
+                        if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+                            urls.append(u)
+                        }
                     }
                 }
             } else {
@@ -806,8 +925,21 @@ struct FileManagerTabView: View {
     }
 
     var body: some View {
+        let hasSingleActionBar = (!isMultiSelect && (singleActionFile != nil || singleActionTrash != nil))
+
         GeometryReader { containerGeo in
             ZStack(alignment: .top) {
+                OutsideToolbarDismissBridge(
+                    isActive: hasSingleActionBar,
+                    toolbarGlobalRect: activeToolbarGlobalRect,
+                    onDismiss: {
+                        singleActionFile = nil
+                        singleActionTrash = nil
+                        activeToolbarGlobalRect = .zero
+                    }
+                )
+                .frame(width: 0, height: 0)
+
                 VStack(alignment: .leading, spacing: 10) {
                     // 标题栏：文件管理 + 清空回收站（文件模式下不可见占位，确保与“回收站”和“传输历史”Y 轴对齐）
                     HStack {
@@ -877,16 +1009,6 @@ struct FileManagerTabView: View {
                     .cornerRadius(8)
                     .padding(.horizontal, 16)
 
-                    // 子目录面包屑路径
-                    if !isTrashMode && isSubDirectory {
-                        let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                        Text("当前位置：根目录 / \(rel)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 18)
-                    }
-
                     // 第 3 行：Filza 风格 3 列可点击排序表头（名称 | 日期 | 大小）
                     HStack(spacing: 0) {
                         Button { cycleSort(column: .name) } label: {
@@ -931,6 +1053,7 @@ struct FileManagerTabView: View {
                                 if singleActionFile != nil || singleActionTrash != nil {
                                     singleActionFile = nil
                                     singleActionTrash = nil
+                                    activeToolbarGlobalRect = .zero
                                 }
                             }
                             .frame(height: 0)
@@ -940,13 +1063,24 @@ struct FileManagerTabView: View {
                                 let showParentRow = isSubDirectory
 
                                 if showParentRow {
+                                    let rel = AppFileStorageService.shared.relativePath(of: currentDir)
                                     HStack(spacing: 8) {
                                         Image(systemName: "folder.fill")
+                                            .font(.system(size: 15))
                                             .foregroundColor(.accentColor)
+                                            .frame(width: 22, alignment: .center)
+
                                         Text("..")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundColor(.primary)
-                                        Spacer()
+
+                                        Text("根目录 / \(rel)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+
+                                        Spacer(minLength: 0)
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 11)
@@ -975,36 +1109,36 @@ struct FileManagerTabView: View {
                                     ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
                                         let rowIdx = idx + (showParentRow ? 1 : 0)
                                         let isChecked = selectedPaths.contains(item.id)
+                                        let iconInfo = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
                                         let triggerLongPress = {
                                             let gen = UIImpactFeedbackGenerator(style: .medium)
                                             gen.impactOccurred()
                                             if !isMultiSelect {
                                                 singleActionFile = nil
+                                                activeToolbarGlobalRect = .zero
                                                 isMultiSelect = true
                                                 selectedPaths.removeAll()
                                             }
                                             selectedPaths.insert(item.id)
                                         }
 
-                                        HStack(spacing: 10) {
+                                        HStack(spacing: 8) {
                                             if isMultiSelect {
                                                 Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
                                                     .font(.system(size: 19))
                                                     .foregroundColor(isChecked ? .accentColor : .secondary)
                                             }
 
+                                            Image(systemName: iconInfo.symbol)
+                                                .font(.system(size: 15))
+                                                .foregroundColor(iconInfo.color)
+                                                .frame(width: 22, alignment: .center)
+
                                             VStack(alignment: .leading, spacing: 4) {
-                                                HStack(spacing: 6) {
-                                                    if item.isDirectory {
-                                                        Image(systemName: "folder.fill")
-                                                            .font(.system(size: 13))
-                                                            .foregroundColor(.accentColor)
-                                                    }
-                                                    Text(item.name)
-                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                        .foregroundColor(.primary)
-                                                        .lineLimit(1)
-                                                }
+                                                Text(item.name)
+                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
 
                                                 let dateStr = AppFileStorageService.formatDate(item.modifiedDate)
                                                 let sizeStr = item.isDirectory ? "\(item.childCount) 项" : AppFileStorageService.formatSize(item.byteSize)
@@ -1030,8 +1164,10 @@ struct FileManagerTabView: View {
                                                         } else {
                                                             selectedPaths.insert(item.id)
                                                         }
-                                                    } else {
+                                                    } else if singleActionFile != nil {
                                                         singleActionFile = nil
+                                                        activeToolbarGlobalRect = .zero
+                                                    } else {
                                                         if item.isDirectory {
                                                             currentDir = item.url
                                                             reloadData()
@@ -1052,6 +1188,7 @@ struct FileManagerTabView: View {
                                                             let rect = rowGeo.frame(in: .named("FileManagerSpace"))
                                                             if singleActionFile?.id == item.id {
                                                                 singleActionFile = nil
+                                                                activeToolbarGlobalRect = .zero
                                                             } else {
                                                                 singleActionAnchorRect = rect
                                                                 singleActionFile = item
@@ -1079,7 +1216,7 @@ struct FileManagerTabView: View {
                                     }
                                 }
                             } else {
-                                // 回收站列表（不显示右侧 ... 按钮）
+                                // 回收站列表（同样显示文件类型图标，不显示右侧 ... 按钮）
                                 let trashList = filteredTrash
                                 if trashList.isEmpty {
                                     Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
@@ -1090,25 +1227,24 @@ struct FileManagerTabView: View {
                                 } else {
                                     ForEach(Array(trashList.enumerated()), id: \.element.id) { idx, item in
                                         let isChecked = selectedPaths.contains(item.trashId)
-                                        HStack(spacing: 10) {
+                                        let iconInfo = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
+                                        HStack(spacing: 8) {
                                             if isMultiSelect {
                                                 Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
                                                     .font(.system(size: 19))
                                                     .foregroundColor(isChecked ? .accentColor : .secondary)
                                             }
 
+                                            Image(systemName: iconInfo.symbol)
+                                                .font(.system(size: 15))
+                                                .foregroundColor(iconInfo.color)
+                                                .frame(width: 22, alignment: .center)
+
                                             VStack(alignment: .leading, spacing: 4) {
-                                                HStack(spacing: 6) {
-                                                    if item.isDirectory {
-                                                        Image(systemName: "folder.fill")
-                                                            .font(.system(size: 13))
-                                                            .foregroundColor(.accentColor)
-                                                    }
-                                                    Text(item.name)
-                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                        .foregroundColor(.primary)
-                                                        .lineLimit(1)
-                                                }
+                                                Text(item.name)
+                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
 
                                                 let dateStr = AppFileStorageService.formatDate(Date(timeIntervalSince1970: Double(item.deletedAtMs) / 1000.0))
                                                 let sizeStr = AppFileStorageService.formatSize(item.byteSize)
@@ -1138,6 +1274,7 @@ struct FileManagerTabView: View {
                                                             let rect = rowGeo.frame(in: .named("FileManagerSpace"))
                                                             if singleActionTrash?.trashId == item.trashId {
                                                                 singleActionTrash = nil
+                                                                activeToolbarGlobalRect = .zero
                                                             } else {
                                                                 singleActionAnchorRect = rect
                                                                 singleActionTrash = item
@@ -1149,6 +1286,7 @@ struct FileManagerTabView: View {
                                                         gen.impactOccurred()
                                                         if !isMultiSelect {
                                                             singleActionTrash = nil
+                                                            activeToolbarGlobalRect = .zero
                                                             isMultiSelect = true
                                                             selectedPaths.removeAll()
                                                         }
@@ -1218,10 +1356,12 @@ struct FileManagerTabView: View {
                     floatingActionToolbar(items: [
                         ("重命名", false, {
                             singleActionFile = nil
+                            activeToolbarGlobalRect = .zero
                             promptRename(item: target)
                         }),
                         ("删除", true, {
                             singleActionFile = nil
+                            activeToolbarGlobalRect = .zero
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let n = AppFileStorageService.shared.moveToTrash([target])
                                 DispatchQueue.main.async {
@@ -1232,12 +1372,14 @@ struct FileManagerTabView: View {
                         }),
                         ("传送", false, {
                             singleActionFile = nil
+                            activeToolbarGlobalRect = .zero
                             triggerSendItems([target])
                         }),
                         ("取消", false, {
                             singleActionFile = nil
+                            activeToolbarGlobalRect = .zero
                         })
-                    ])
+                    ], trackGlobalFrame: true)
                     .padding(.horizontal, 12)
                     .padding(.top, topOffset)
                 } else if isTrashMode && isMultiSelect {
@@ -1273,16 +1415,19 @@ struct FileManagerTabView: View {
                     floatingActionToolbar(items: [
                         ("还原", false, {
                             singleActionTrash = nil
+                            activeToolbarGlobalRect = .zero
                             performRestore([target])
                         }),
                         ("删除", true, {
                             singleActionTrash = nil
+                            activeToolbarGlobalRect = .zero
                             confirmPermanentDelete([target])
                         }),
                         ("取消", false, {
                             singleActionTrash = nil
+                            activeToolbarGlobalRect = .zero
                         })
-                    ])
+                    ], trackGlobalFrame: true)
                     .padding(.horizontal, 12)
                     .padding(.top, topOffset)
                 }
@@ -1338,6 +1483,7 @@ struct FileManagerTabView: View {
         .onDisappear {
             singleActionFile = nil
             singleActionTrash = nil
+            activeToolbarGlobalRect = .zero
         }
         .onChange(of: searchText) { newValue in
             searchWorkItem?.cancel()
@@ -1358,7 +1504,7 @@ struct FileManagerTabView: View {
     }
 
     @ViewBuilder
-    private func floatingActionToolbar(items: [(String, Bool, () -> Void)]) -> some View {
+    private func floatingActionToolbar(items: [(String, Bool, () -> Void)], trackGlobalFrame: Bool = false) -> some View {
         HStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { idx, entry in
                 Button(action: entry.2) {
@@ -1382,5 +1528,18 @@ struct FileManagerTabView: View {
                 .stroke(Color.secondary.opacity(0.28), lineWidth: 0.8)
         )
         .shadow(color: Color.black.opacity(0.2), radius: 10, x: 0, y: 3)
+        .background(
+            GeometryReader { geo -> Color in
+                if trackGlobalFrame {
+                    let rect = geo.frame(in: .global)
+                    DispatchQueue.main.async {
+                        if self.activeToolbarGlobalRect != rect {
+                            self.activeToolbarGlobalRect = rect
+                        }
+                    }
+                }
+                return Color.clear
+            }
+        )
     }
 }

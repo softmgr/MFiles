@@ -95,7 +95,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnFmTabFiles: TextView
     private lateinit var btnFmTabTrash: TextView
     private lateinit var btnEmptyTrashTop: Button
-    private lateinit var tvFmBreadcrumb: TextView
     private lateinit var etFmSearch: EditText
     private lateinit var btnClearFmSearch: TextView
     private lateinit var tvSortName: TextView
@@ -413,6 +412,14 @@ class MainActivity : ComponentActivity() {
                 opened.getGlobalVisibleRect(swipeRect)
                 if (!swipeRect.contains(rawX, rawY)) {
                     opened.closeSwipe()
+                }
+            }
+
+            if (currentTab == 1 && !fmMultiSelect && ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE) {
+                val barRect = Rect()
+                fmBottomBar.getGlobalVisibleRect(barRect)
+                if (!barRect.contains(rawX, rawY) && !isTouchOnFmMoreButton(fmListContainer, rawX, rawY)) {
+                    hideFmActionBar()
                 }
             }
         } else if (ev.action == MotionEvent.ACTION_MOVE) {
@@ -1292,6 +1299,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isTouchOnFmMoreButton(parent: ViewGroup, rawX: Int, rawY: Int): Boolean {
+        val rect = Rect()
+        for (i in 0 until parent.childCount) {
+            val child = parent.getChildAt(i)
+            if (child.visibility != View.VISIBLE) continue
+            if (child.tag == "fm_more_btn") {
+                child.getGlobalVisibleRect(rect)
+                if (rect.contains(rawX, rawY)) return true
+            } else if (child is ViewGroup) {
+                if (isTouchOnFmMoreButton(child, rawX, rawY)) return true
+            }
+        }
+        return false
+    }
+
+    private fun makeFileItemIconDrawable(isDirectory: Boolean, fileName: String, night: Boolean): android.graphics.drawable.Drawable {
+        val ext = if (!isDirectory) fileName.substringAfterLast('.', "").lowercase(Locale.US) else ""
+        return object : android.graphics.drawable.Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).coerceAtLeast(2) * 1.2f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+
+            override fun draw(canvas: Canvas) {
+                val w = bounds.width().toFloat()
+                val h = bounds.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+
+                if (isDirectory) {
+                    fillPaint.color = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+                    val path = Path().apply {
+                        moveTo(w * 0.10f, h * 0.24f)
+                        lineTo(w * 0.40f, h * 0.24f)
+                        lineTo(w * 0.49f, h * 0.34f)
+                        lineTo(w * 0.90f, h * 0.34f)
+                        lineTo(w * 0.90f, h * 0.80f)
+                        lineTo(w * 0.10f, h * 0.80f)
+                        close()
+                    }
+                    canvas.drawPath(path, fillPaint)
+                    return
+                }
+
+                // 统一绘制折角白纸轮廓，保证所有文件与目录文字左边缘严格对齐
+                val pageColor = when (ext) {
+                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "ico" ->
+                        if (night) 0xFF30D158.toInt() else 0xFF28A745.toInt()
+                    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp" ->
+                        if (night) 0xFFBF5AF2.toInt() else 0xFF8944AB.toInt()
+                    "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma" ->
+                        if (night) 0xFFFF375F.toInt() else 0xFFE0245E.toInt()
+                    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "ipa", "iso", "dmg" ->
+                        if (night) 0xFFFF9F0A.toInt() else 0xFFD97706.toInt()
+                    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
+                    "json", "xml", "html", "css", "js", "ts", "kt", "java", "py", "cpp", "c", "h", "swift", "log", "ini" ->
+                        if (night) 0xFF64D2FF.toInt() else 0xFF007AFF.toInt()
+                    else ->
+                        if (night) 0xFF98989D.toInt() else 0xFF8E8E93.toInt()
+                }
+
+                strokePaint.color = pageColor
+                val l = w * 0.18f
+                val r = w * 0.82f
+                val t = h * 0.12f
+                val b = h * 0.88f
+                val fold = w * 0.20f
+
+                val docPath = Path().apply {
+                    moveTo(l, t)
+                    lineTo(r - fold, t)
+                    lineTo(r, t + fold)
+                    lineTo(r, b)
+                    lineTo(l, b)
+                    close()
+                }
+                canvas.drawPath(docPath, strokePaint)
+                canvas.drawLine(r - fold, t, r - fold, t + fold, strokePaint)
+                canvas.drawLine(r - fold, t + fold, r, t + fold, strokePaint)
+
+                // 已知扩展名绘制类型标记；无匹配扩展名保持空白文件图标
+                when (ext) {
+                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "ico" -> {
+                        fillPaint.color = pageColor
+                        canvas.drawCircle(w * 0.36f, h * 0.45f, w * 0.06f, fillPaint)
+                        val mtn = Path().apply {
+                            moveTo(w * 0.26f, h * 0.74f)
+                            lineTo(w * 0.44f, h * 0.54f)
+                            lineTo(w * 0.56f, h * 0.66f)
+                            lineTo(w * 0.66f, h * 0.56f)
+                            lineTo(w * 0.74f, h * 0.74f)
+                            close()
+                        }
+                        canvas.drawPath(mtn, fillPaint)
+                    }
+                    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp" -> {
+                        fillPaint.color = pageColor
+                        val play = Path().apply {
+                            moveTo(w * 0.40f, h * 0.42f)
+                            lineTo(w * 0.68f, h * 0.57f)
+                            lineTo(w * 0.40f, h * 0.72f)
+                            close()
+                        }
+                        canvas.drawPath(play, fillPaint)
+                    }
+                    "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma" -> {
+                        fillPaint.color = pageColor
+                        canvas.drawCircle(w * 0.43f, h * 0.68f, w * 0.08f, fillPaint)
+                        canvas.drawLine(w * 0.50f, h * 0.68f, w * 0.50f, h * 0.40f, strokePaint)
+                        canvas.drawLine(w * 0.50f, h * 0.40f, w * 0.66f, h * 0.45f, strokePaint)
+                    }
+                    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "ipa", "iso", "dmg" -> {
+                        canvas.drawLine(w * 0.50f, h * 0.34f, w * 0.50f, h * 0.76f, strokePaint)
+                        canvas.drawLine(w * 0.41f, h * 0.44f, w * 0.59f, h * 0.44f, strokePaint)
+                        canvas.drawLine(w * 0.41f, h * 0.56f, w * 0.59f, h * 0.56f, strokePaint)
+                        canvas.drawLine(w * 0.41f, h * 0.68f, w * 0.59f, h * 0.68f, strokePaint)
+                    }
+                    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
+                    "json", "xml", "html", "css", "js", "ts", "kt", "java", "py", "cpp", "c", "h", "swift", "log", "ini" -> {
+                        canvas.drawLine(w * 0.30f, h * 0.46f, w * 0.70f, h * 0.46f, strokePaint)
+                        canvas.drawLine(w * 0.30f, h * 0.60f, w * 0.70f, h * 0.60f, strokePaint)
+                        canvas.drawLine(w * 0.30f, h * 0.74f, w * 0.56f, h * 0.74f, strokePaint)
+                    }
+                    else -> {
+                        // 空白文件图标：不绘制内部图案
+                    }
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+                strokePaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
     private fun reloadFileManagerData() {
         if (!::fmListContainer.isInitialized) return
         val isTrash = fmIsTrashMode
@@ -1309,16 +1462,6 @@ class MainActivity : ComponentActivity() {
                 View.VISIBLE
             } else {
                 View.GONE
-            }
-        }
-        if (::tvFmBreadcrumb.isInitialized) {
-            val root = FileManagerRepository.getRootDir(this)
-            val rel = FileManagerRepository.getRelativePath(root, dir)
-            if (!isTrash && rel.isNotEmpty()) {
-                tvFmBreadcrumb.text = "当前位置：根目录 / $rel"
-                tvFmBreadcrumb.visibility = View.VISIBLE
-            } else {
-                tvFmBreadcrumb.visibility = View.GONE
             }
         }
 
@@ -1854,15 +1997,16 @@ class MainActivity : ComponentActivity() {
             }
 
             var visualIndex = 0
-            // 子目录下首行永远显示 ".."（不受排序影响）
+            // 子目录下首行永远显示 ".." 并在旁边直接显示当前目录路径（无“当前位置：”前缀）
             if (isSubDir) {
+                val rel = FileManagerRepository.getRelativePath(root, fmCurrentDir)
                 val rowBg = if (visualIndex % 2 == 0) evenBg else oddBg
                 visualIndex++
                 val upRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = makeRoundedBg(rowBg, borderColor, 8)
-                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1876,11 +2020,29 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                upRow.addView(ImageView(this).apply {
+                    setImageDrawable(makeFileItemIconDrawable(isDirectory = true, fileName = "..", night = night))
+                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                        rightMargin = dp(8)
+                    }
+                })
                 upRow.addView(TextView(this).apply {
-                    text = "📁  .."
+                    text = ".."
                     textSize = 14.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(primaryText)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = dp(10) }
+                })
+                upRow.addView(TextView(this).apply {
+                    text = "根目录 / $rel"
+                    textSize = 12f
+                    setTextColor(secondaryText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 fmListContainer.addView(upRow)
             }
@@ -1957,6 +2119,13 @@ class MainActivity : ComponentActivity() {
                     rowView.addView(cb)
                 }
 
+                rowView.addView(ImageView(this).apply {
+                    setImageDrawable(makeFileItemIconDrawable(item.isDirectory, item.name, night))
+                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                        rightMargin = dp(8)
+                    }
+                })
+
                 val infoCol = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1964,7 +2133,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 infoCol.addView(TextView(this).apply {
-                    text = if (item.isDirectory) "📁 ${item.name}" else item.name
+                    text = item.name
                     textSize = 14f
                     setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
                     setTextColor(primaryText)
@@ -1983,6 +2152,7 @@ class MainActivity : ComponentActivity() {
 
                 if (!fmMultiSelect) {
                     val btnMore = TextView(this).apply {
+                        tag = "fm_more_btn"
                         text = "..."
                         textSize = 15f
                         setTypeface(null, Typeface.BOLD)
@@ -2006,7 +2176,7 @@ class MainActivity : ComponentActivity() {
                 fmListContainer.addView(rowView)
             }
         } else {
-            // 回收站列表（不显示右侧 ... 按钮）
+            // 回收站列表（同样为所有文件/文件夹显示左侧图标，文本严格左对齐）
             val filteredTrash = if (kw.isEmpty()) fmAllTrash else fmAllTrash.filter {
                 it.name.lowercase(Locale.getDefault()).contains(kw) ||
                     it.originalRelativePath.lowercase(Locale.getDefault()).contains(kw)
@@ -2082,12 +2252,19 @@ class MainActivity : ComponentActivity() {
                     rowView.addView(cb)
                 }
 
+                rowView.addView(ImageView(this).apply {
+                    setImageDrawable(makeFileItemIconDrawable(item.isDirectory, item.name, night))
+                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                        rightMargin = dp(8)
+                    }
+                })
+
                 val infoCol = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 infoCol.addView(TextView(this).apply {
-                    text = if (item.isDirectory) "📁 ${item.name}" else item.name
+                    text = item.name
                     textSize = 14f
                     setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
                     setTextColor(primaryText)
@@ -2663,15 +2840,6 @@ class MainActivity : ComponentActivity() {
         fmSearchWrap.addView(etFmSearch)
         fmSearchWrap.addView(btnClearFmSearch)
         fmRootCol.addView(fmSearchWrap)
-
-        // 子目录当前路径指示条
-        tvFmBreadcrumb = TextView(this).apply {
-            textSize = 11.5f
-            setTextColor(secondaryTextColor)
-            visibility = View.GONE
-            setPadding(dp(4), 0, dp(4), dp(6))
-        }
-        fmRootCol.addView(tvFmBreadcrumb)
 
         // 第 3 行：Filza 风格 3 列可点击排序表头（名称 | 日期 | 大小）
         val sortHeaderRow = LinearLayout(this).apply {
