@@ -20,7 +20,7 @@
 #include "Constants.h"
 #include "Crypto.h"
 #include "Config.h"
-#include "HistoryWindow.h
+#include "HistoryWindow.h"
 #include "NetworkEngine.h"
 #include "QrCodeGen.h"
 #include "resource.h"

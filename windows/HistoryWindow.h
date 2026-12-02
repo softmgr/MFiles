@@ -430,7 +430,7 @@ private:
             hCombo_ = CreateWindowExW(
                 0, WC_COMBOBOXW, L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                0, 0, 120, 200, hwnd_, reinterpret_cast<HMENU>(kIdComboCategory), hInst_, nullptr
+                0, 0, 120, 200, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdComboCategory)), hInst_, nullptr
             );
             // "文件历史", "剪贴板历史"
             SendMessageW(hCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u6587\u4EF6\u5386\u53F2"));
@@ -440,7 +440,7 @@ private:
             hEditSearch_ = CreateWindowExW(
                 WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                0, 0, 200, 28, hwnd_, reinterpret_cast<HMENU>(kIdEditSearch), hInst_, nullptr
+                0, 0, 200, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditSearch)), hInst_, nullptr
             );
             SendMessageW(hEditSearch_, EM_SETCUEBANNER, TRUE,
                          reinterpret_cast<LPARAM>(L"\u8F93\u5165\u5173\u952E\u5B57\u6A21\u7CCA\u641C\u7D22..."));
@@ -448,20 +448,20 @@ private:
             hBtnClearQuery_ = CreateWindowExW(
                 0, L"BUTTON", L"\u00D7",
                 WS_CHILD | BS_PUSHBUTTON,
-                0, 0, 28, 28, hwnd_, reinterpret_cast<HMENU>(kIdBtnClearQuery), hInst_, nullptr
+                0, 0, 28, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearQuery)), hInst_, nullptr
             );
 
             // "清空历史"
             hBtnClearHist_ = CreateWindowExW(
                 0, L"BUTTON", L"\u6E05\u7A7A\u5386\u53F2",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                0, 0, 92, 28, hwnd_, reinterpret_cast<HMENU>(kIdBtnClearHist), hInst_, nullptr
+                0, 0, 92, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClearHist)), hInst_, nullptr
             );
 
             hList_ = CreateWindowExW(
                 WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
-                0, 0, 600, 400, hwnd_, reinterpret_cast<HMENU>(kIdListHistory), hInst_, nullptr
+                0, 0, 600, 400, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListHistory)), hInst_, nullptr
             );
             ListView_SetExtendedListViewStyle(hList_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
             SetWindowSubclass(hList_, &HistoryWindow::ListSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -489,7 +489,7 @@ private:
             hToast_ = CreateWindowExW(
                 WS_EX_TOPMOST, L"STATIC", L"\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F",
                 WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
-                0, 0, 160, 32, hwnd_, reinterpret_cast<HMENU>(kIdToastLabel), hInst_, nullptr
+                0, 0, 160, 32, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdToastLabel)), hInst_, nullptr
             );
 
             HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_ };
