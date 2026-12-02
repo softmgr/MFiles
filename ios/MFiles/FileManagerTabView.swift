@@ -369,37 +369,116 @@ final class AppFileStorageService {
     }
 }
 
-private struct FileRowLongPressBridge: UIViewRepresentable {
+private struct FileRowGestureBridge: UIViewRepresentable {
+    var onTap: () -> Void
     var onLongPress: () -> Void
 
     func makeUIView(context: Context) -> UIView {
         let v = UIView()
         v.backgroundColor = .clear
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+
         let lp = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
         lp.minimumPressDuration = 0.45
         lp.allowableMovement = 10
         lp.cancelsTouchesInView = false
+
+        v.addGestureRecognizer(tap)
         v.addGestureRecognizer(lp)
         return v
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTap = onTap
         context.coordinator.onLongPress = onLongPress
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLongPress: onLongPress)
+        Coordinator(onTap: onTap, onLongPress: onLongPress)
     }
 
     final class Coordinator: NSObject {
+        var onTap: () -> Void
         var onLongPress: () -> Void
-        init(onLongPress: @escaping () -> Void) {
+        private var didTriggerLongPress = false
+
+        init(onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+            self.onTap = onTap
             self.onLongPress = onLongPress
         }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            if gr.state == .ended {
+                if didTriggerLongPress {
+                    didTriggerLongPress = false
+                    return
+                }
+                onTap()
+            }
+        }
+
         @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
             if gr.state == .began {
+                didTriggerLongPress = true
                 onLongPress()
+            } else if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
+                DispatchQueue.main.async {
+                    self.didTriggerLongPress = false
+                }
             }
+        }
+    }
+}
+
+private struct ScrollOffsetObserver: UIViewRepresentable {
+    var onScroll: () -> Void
+
+    func makeUIView(context: Context) -> ObserverView {
+        let v = ObserverView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.onScroll = onScroll
+        return v
+    }
+
+    func updateUIView(_ uiView: ObserverView, context: Context) {
+        uiView.onScroll = onScroll
+    }
+
+    final class ObserverView: UIView {
+        var onScroll: (() -> Void)?
+        private var obs: NSKeyValueObservation?
+        private var lastY: CGFloat = 0
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            obs?.invalidate()
+            obs = nil
+            guard window != nil else { return }
+            var cur = superview
+            while let v = cur {
+                if let sv = v as? UIScrollView {
+                    lastY = sv.contentOffset.y
+                    obs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+                        guard let self = self else { return }
+                        let newY = scrollView.contentOffset.y
+                        if abs(newY - self.lastY) > 1.5 {
+                            self.lastY = newY
+                            DispatchQueue.main.async {
+                                self.onScroll?()
+                            }
+                        }
+                    }
+                    break
+                }
+                cur = v.superview
+            }
+        }
+
+        deinit {
+            obs?.invalidate()
         }
     }
 }
@@ -511,6 +590,7 @@ struct FileManagerTabView: View {
     @State private var selectedPaths: Set<String> = []
     @State private var singleActionFile: ManagedFileItem?
     @State private var singleActionTrash: TrashFileItem?
+    @State private var singleActionAnchorRect: CGRect = .zero
 
     @State private var pendingSendFiles: [URL]?
     @State private var toastMessage: String?
@@ -726,14 +806,14 @@ struct FileManagerTabView: View {
     }
 
     var body: some View {
-        ZStack {
-            VStack(alignment: .leading, spacing: 10) {
-                // 标题栏：文件管理 + 清空回收站（仅在回收站分类下显示）
-                HStack {
-                    Text("文件管理")
-                        .font(.title2.weight(.bold))
-                    Spacer()
-                    if isTrashMode {
+        GeometryReader { containerGeo in
+            ZStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 10) {
+                    // 标题栏：文件管理 + 清空回收站（文件模式下不可见占位，确保与“回收站”和“传输历史”Y 轴对齐）
+                    HStack {
+                        Text("文件管理")
+                            .font(.title2.weight(.bold))
+                        Spacer()
                         Button(action: confirmEmptyTrash) {
                             Text("清空回收站")
                                 .font(.subheadline.weight(.medium))
@@ -744,212 +824,158 @@ struct FileManagerTabView: View {
                                 .cornerRadius(8)
                         }
                         .buttonStyle(PlainButtonStyle())
+                        .opacity(isTrashMode ? 1.0 : 0.0)
+                        .disabled(!isTrashMode)
                     }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
 
-                // 并排切换按钮：文件 | 回收站
-                Picker("", selection: Binding(
-                    get: { isTrashMode ? 1 : 0 },
-                    set: { newVal in
-                        let toTrash = (newVal == 1)
-                        if toTrash != isTrashMode {
-                            isTrashMode = toTrash
-                            UserDefaults.standard.set(toTrash, forKey: Self.kIsTrashKey)
-                            exitMultiSelect()
-                            reloadData()
+                    // 并排切换按钮：文件 | 回收站
+                    Picker("", selection: Binding(
+                        get: { isTrashMode ? 1 : 0 },
+                        set: { newVal in
+                            let toTrash = (newVal == 1)
+                            if toTrash != isTrashMode {
+                                isTrashMode = toTrash
+                                UserDefaults.standard.set(toTrash, forKey: Self.kIsTrashKey)
+                                exitMultiSelect()
+                                reloadData()
+                            }
+                        }
+                    )) {
+                        Text("文件").tag(0)
+                        Text("回收站").tag(1)
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+                    .padding(.horizontal, 16)
+
+                    // 第 2 行：搜索框（延迟 250ms 模糊搜索）
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+
+                        TextField(isTrashMode ? "搜索回收站..." : "搜索文件...", text: $searchText)
+                            .font(.subheadline)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(PlainButtonStyle())
                         }
                     }
-                )) {
-                    Text("文件").tag(0)
-                    Text("回收站").tag(1)
-                }
-                .pickerStyle(SegmentedPickerStyle())
-                .padding(.horizontal, 16)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+                    .padding(.horizontal, 16)
 
-                // 第 2 行：搜索框（延迟 250ms 模糊搜索）
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
+                    // 子目录面包屑路径
+                    if !isTrashMode && isSubDirectory {
+                        let rel = AppFileStorageService.shared.relativePath(of: currentDir)
+                        Text("当前位置：根目录 / \(rel)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 18)
+                    }
 
-                    TextField(isTrashMode ? "搜索回收站..." : "搜索文件...", text: $searchText)
-                        .font(.subheadline)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                    // 第 3 行：Filza 风格 3 列可点击排序表头（名称 | 日期 | 大小）
+                    HStack(spacing: 0) {
+                        Button { cycleSort(column: .name) } label: {
+                            Text(sortHeaderTitle("名称", col: .name))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(PlainButtonStyle())
 
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 15))
-                                .foregroundColor(.secondary)
+                        Divider().frame(height: 14)
+
+                        Button { cycleSort(column: .date) } label: {
+                            Text(sortHeaderTitle("日期", col: .date))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+
+                        Divider().frame(height: 14)
+
+                        Button { cycleSort(column: .size) } label: {
+                            Text(sortHeaderTitle("大小", col: .size))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                         }
                         .buttonStyle(PlainButtonStyle())
                     }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color(.secondarySystemBackground))
-                .cornerRadius(8)
-                .padding(.horizontal, 16)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+                    .padding(.horizontal, 16)
 
-                // 子目录面包屑路径
-                if !isTrashMode && isSubDirectory {
-                    let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                    Text("当前位置：根目录 / \(rel)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 18)
-                }
-
-                // 第 3 行：Filza 风格 3 列可点击排序表头（名称 | 日期 | 大小）
-                HStack(spacing: 0) {
-                    Button { cycleSort(column: .name) } label: {
-                        Text(sortHeaderTitle("名称", col: .name))
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-
-                    Divider().frame(height: 14)
-
-                    Button { cycleSort(column: .date) } label: {
-                        Text(sortHeaderTitle("日期", col: .date))
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-
-                    Divider().frame(height: 14)
-
-                    Button { cycleSort(column: .size) } label: {
-                        Text(sortHeaderTitle("大小", col: .size))
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-                .background(Color(.secondarySystemBackground))
-                .cornerRadius(8)
-                .padding(.horizontal, 16)
-
-                // 文件 / 回收站列表
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 6) {
-                        if !isTrashMode {
-                            let list = filteredFiles
-                            let showParentRow = isSubDirectory
-
-                            if showParentRow {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "folder.fill")
-                                        .foregroundColor(.accentColor)
-                                    Text("..")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(.primary)
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 11)
-                                .background(rowBackgroundColor(for: 0))
-                                .cornerRadius(8)
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    exitMultiSelect()
-                                    currentDir = currentDir.deletingLastPathComponent()
-                                    reloadData()
+                    // 文件 / 回收站列表
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 6) {
+                            ScrollOffsetObserver {
+                                if singleActionFile != nil || singleActionTrash != nil {
+                                    singleActionFile = nil
+                                    singleActionTrash = nil
                                 }
                             }
+                            .frame(height: 0)
 
-                            if list.isEmpty && !showParentRow {
-                                Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前目录为空" : "未找到匹配的文件")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 32)
-                            } else {
-                                ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
-                                    let rowIdx = idx + (showParentRow ? 1 : 0)
-                                    let isChecked = selectedPaths.contains(item.id)
+                            if !isTrashMode {
+                                let list = filteredFiles
+                                let showParentRow = isSubDirectory
 
-                                    HStack(spacing: 10) {
-                                        if isMultiSelect {
-                                            Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                                .font(.system(size: 19))
-                                                .foregroundColor(isChecked ? .accentColor : .secondary)
-                                        }
-
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            HStack(spacing: 6) {
-                                                if item.isDirectory {
-                                                    Image(systemName: "folder.fill")
-                                                        .font(.system(size: 13))
-                                                        .foregroundColor(.accentColor)
-                                                }
-                                                Text(item.name)
-                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                    .foregroundColor(.primary)
-                                                    .lineLimit(1)
-                                            }
-
-                                            let dateStr = AppFileStorageService.formatDate(item.modifiedDate)
-                                            let sizeStr = item.isDirectory ? "\(item.childCount) 项" : AppFileStorageService.formatSize(item.byteSize)
-                                            Text("\(dateStr)   ·   \(sizeStr)")
-                                                .font(.caption2)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                        if !isMultiSelect {
-                                            Button {
-                                                singleActionFile = item
-                                            } label: {
-                                                Image(systemName: "ellipsis")
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundColor(.secondary)
-                                                    .frame(width: 32, height: 32)
-                                                    .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                        }
+                                if showParentRow {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "folder.fill")
+                                            .foregroundColor(.accentColor)
+                                        Text("..")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Spacer()
                                     }
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(rowBackgroundColor(for: rowIdx))
+                                    .padding(.vertical, 11)
+                                    .background(rowBackgroundColor(for: 0))
                                     .cornerRadius(8)
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        if isMultiSelect {
-                                            if selectedPaths.contains(item.id) {
-                                                selectedPaths.remove(item.id)
-                                            } else {
-                                                selectedPaths.insert(item.id)
-                                            }
-                                        } else {
-                                            singleActionFile = nil
-                                            if item.isDirectory {
-                                                currentDir = item.url
-                                                reloadData()
-                                            } else {
-                                                triggerSendItems([item])
-                                            }
-                                        }
-                                    }
                                     .overlay(
-                                        FileRowLongPressBridge {
+                                        FileRowGestureBridge(
+                                            onTap: {
+                                                exitMultiSelect()
+                                                currentDir = currentDir.deletingLastPathComponent()
+                                                reloadData()
+                                            },
+                                            onLongPress: {}
+                                        )
+                                    )
+                                }
+
+                                if list.isEmpty && !showParentRow {
+                                    Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前目录为空" : "未找到匹配的文件")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 32)
+                                } else {
+                                    ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
+                                        let rowIdx = idx + (showParentRow ? 1 : 0)
+                                        let isChecked = selectedPaths.contains(item.id)
+                                        let triggerLongPress = {
                                             let gen = UIImpactFeedbackGenerator(style: .medium)
                                             gen.impactOccurred()
                                             if !isMultiSelect {
@@ -959,131 +985,236 @@ struct FileManagerTabView: View {
                                             }
                                             selectedPaths.insert(item.id)
                                         }
-                                    )
-                                }
-                            }
-                        } else {
-                            // 回收站列表（无右侧 ... 按钮）
-                            let trashList = filteredTrash
-                            if trashList.isEmpty {
-                                Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 32)
-                            } else {
-                                ForEach(Array(trashList.enumerated()), id: \.element.id) { idx, item in
-                                    let isChecked = selectedPaths.contains(item.trashId)
-                                    HStack(spacing: 10) {
-                                        if isMultiSelect {
-                                            Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                                .font(.system(size: 19))
-                                                .foregroundColor(isChecked ? .accentColor : .secondary)
-                                        }
 
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            HStack(spacing: 6) {
-                                                if item.isDirectory {
-                                                    Image(systemName: "folder.fill")
-                                                        .font(.system(size: 13))
-                                                        .foregroundColor(.accentColor)
+                                        HStack(spacing: 10) {
+                                            if isMultiSelect {
+                                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 19))
+                                                    .foregroundColor(isChecked ? .accentColor : .secondary)
+                                            }
+
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(spacing: 6) {
+                                                    if item.isDirectory {
+                                                        Image(systemName: "folder.fill")
+                                                            .font(.system(size: 13))
+                                                            .foregroundColor(.accentColor)
+                                                    }
+                                                    Text(item.name)
+                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                        .foregroundColor(.primary)
+                                                        .lineLimit(1)
                                                 }
-                                                Text(item.name)
-                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                    .foregroundColor(.primary)
+
+                                                let dateStr = AppFileStorageService.formatDate(item.modifiedDate)
+                                                let sizeStr = item.isDirectory ? "\(item.childCount) 项" : AppFileStorageService.formatSize(item.byteSize)
+                                                Text("\(dateStr)   ·   \(sizeStr)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
                                                     .lineLimit(1)
                                             }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.leading, 12)
+                                        .padding(.trailing, isMultiSelect ? 12 : 44)
+                                        .padding(.vertical, 9)
+                                        .background(rowBackgroundColor(for: rowIdx))
+                                        .cornerRadius(8)
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
+                                        .overlay(
+                                            FileRowGestureBridge(
+                                                onTap: {
+                                                    if isMultiSelect {
+                                                        if selectedPaths.contains(item.id) {
+                                                            selectedPaths.remove(item.id)
+                                                        } else {
+                                                            selectedPaths.insert(item.id)
+                                                        }
+                                                    } else {
+                                                        singleActionFile = nil
+                                                        if item.isDirectory {
+                                                            currentDir = item.url
+                                                            reloadData()
+                                                        } else {
+                                                            triggerSendItems([item])
+                                                        }
+                                                    }
+                                                },
+                                                onLongPress: triggerLongPress
+                                            )
+                                        )
+                                        .overlay(
+                                            GeometryReader { rowGeo in
+                                                HStack {
+                                                    Spacer()
+                                                    if !isMultiSelect {
+                                                        Button {
+                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                            if singleActionFile?.id == item.id {
+                                                                singleActionFile = nil
+                                                            } else {
+                                                                singleActionAnchorRect = rect
+                                                                singleActionFile = item
+                                                            }
+                                                        } label: {
+                                                            Text("...")
+                                                                .font(.system(size: 16, weight: .bold))
+                                                                .foregroundColor(.secondary)
+                                                                .frame(width: 40, height: 38)
+                                                                .contentShape(Rectangle())
+                                                        }
+                                                        .buttonStyle(PlainButtonStyle())
+                                                        .simultaneousGesture(
+                                                            LongPressGesture(minimumDuration: 0.45)
+                                                                .onEnded { _ in
+                                                                    triggerLongPress()
+                                                                }
+                                                        )
+                                                    }
+                                                }
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                                .padding(.trailing, 4)
+                                            }
+                                        )
+                                    }
+                                }
+                            } else {
+                                // 回收站列表（不显示右侧 ... 按钮）
+                                let trashList = filteredTrash
+                                if trashList.isEmpty {
+                                    Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 32)
+                                } else {
+                                    ForEach(Array(trashList.enumerated()), id: \.element.id) { idx, item in
+                                        let isChecked = selectedPaths.contains(item.trashId)
+                                        HStack(spacing: 10) {
+                                            if isMultiSelect {
+                                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 19))
+                                                    .foregroundColor(isChecked ? .accentColor : .secondary)
+                                            }
 
-                                            let dateStr = AppFileStorageService.formatDate(Date(timeIntervalSince1970: Double(item.deletedAtMs) / 1000.0))
-                                            let sizeStr = AppFileStorageService.formatSize(item.byteSize)
-                                            Text("\(dateStr)   ·   \(sizeStr)   ·   原路径: \(item.originalRelativePath)")
-                                                .font(.caption2)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(rowBackgroundColor(for: idx))
-                                    .cornerRadius(8)
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        if isMultiSelect {
-                                            if selectedPaths.contains(item.trashId) {
-                                                selectedPaths.remove(item.trashId)
-                                            } else {
-                                                selectedPaths.insert(item.trashId)
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(spacing: 6) {
+                                                    if item.isDirectory {
+                                                        Image(systemName: "folder.fill")
+                                                            .font(.system(size: 13))
+                                                            .foregroundColor(.accentColor)
+                                                    }
+                                                    Text(item.name)
+                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                        .foregroundColor(.primary)
+                                                        .lineLimit(1)
+                                                }
+
+                                                let dateStr = AppFileStorageService.formatDate(Date(timeIntervalSince1970: Double(item.deletedAtMs) / 1000.0))
+                                                let sizeStr = AppFileStorageService.formatSize(item.byteSize)
+                                                Text("\(dateStr)   ·   \(sizeStr)   ·   原路径: \(item.originalRelativePath)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                                    .lineLimit(1)
                                             }
-                                        } else {
-                                            singleActionTrash = item
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                    }
-                                    .overlay(
-                                        FileRowLongPressBridge {
-                                            let gen = UIImpactFeedbackGenerator(style: .medium)
-                                            gen.impactOccurred()
-                                            if !isMultiSelect {
-                                                singleActionTrash = nil
-                                                isMultiSelect = true
-                                                selectedPaths.removeAll()
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
+                                        .background(rowBackgroundColor(for: idx))
+                                        .cornerRadius(8)
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
+                                        .overlay(
+                                            GeometryReader { rowGeo in
+                                                FileRowGestureBridge(
+                                                    onTap: {
+                                                        if isMultiSelect {
+                                                            if selectedPaths.contains(item.trashId) {
+                                                                selectedPaths.remove(item.trashId)
+                                                            } else {
+                                                                selectedPaths.insert(item.trashId)
+                                                            }
+                                                        } else {
+                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                            if singleActionTrash?.trashId == item.trashId {
+                                                                singleActionTrash = nil
+                                                            } else {
+                                                                singleActionAnchorRect = rect
+                                                                singleActionTrash = item
+                                                            }
+                                                        }
+                                                    },
+                                                    onLongPress: {
+                                                        let gen = UIImpactFeedbackGenerator(style: .medium)
+                                                        gen.impactOccurred()
+                                                        if !isMultiSelect {
+                                                            singleActionTrash = nil
+                                                            isMultiSelect = true
+                                                            selectedPaths.removeAll()
+                                                        }
+                                                        selectedPaths.insert(item.trashId)
+                                                    }
+                                                )
                                             }
-                                            selectedPaths.insert(item.trashId)
-                                        }
-                                    )
+                                        )
+                                    }
                                 }
                             }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 128)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 128)
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemBackground))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
 
-            // 底部浮动操作工具栏
-            VStack {
-                Spacer()
+                // 浮动操作工具栏：单行操作时放在当前文件下方；多选状态放在底部导航栏上方
                 if !isTrashMode && isMultiSelect {
-                    floatingActionToolbar(items: [
-                        ("全选", false, {
-                            selectedPaths = Set(filteredFiles.map { $0.id })
-                        }),
-                        ("反选", false, {
-                            let allIds = Set(filteredFiles.map { $0.id })
-                            selectedPaths = allIds.subtracting(selectedPaths)
-                        }),
-                        ("删除", true, {
-                            let chosen = filteredFiles.filter { selectedPaths.contains($0.id) }
-                            guard !chosen.isEmpty else {
-                                showToast("请先勾选要删除的项目")
-                                return
-                            }
-                            exitMultiSelect()
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                let n = AppFileStorageService.shared.moveToTrash(chosen)
-                                DispatchQueue.main.async {
-                                    if n > 0 { self.showToast("已将 \(n) 项移至回收站") }
-                                    self.reloadData()
+                    VStack {
+                        Spacer()
+                        floatingActionToolbar(items: [
+                            ("全选", false, {
+                                selectedPaths = Set(filteredFiles.map { $0.id })
+                            }),
+                            ("反选", false, {
+                                let allIds = Set(filteredFiles.map { $0.id })
+                                selectedPaths = allIds.subtracting(selectedPaths)
+                            }),
+                            ("删除", true, {
+                                let chosen = filteredFiles.filter { selectedPaths.contains($0.id) }
+                                guard !chosen.isEmpty else {
+                                    showToast("请先勾选要删除的项目")
+                                    return
                                 }
-                            }
-                        }),
-                        ("传送", false, {
-                            let chosen = filteredFiles.filter { selectedPaths.contains($0.id) }
-                            guard !chosen.isEmpty else {
-                                showToast("请先勾选要传送的文件")
-                                return
-                            }
-                            exitMultiSelect()
-                            triggerSendItems(chosen)
-                        }),
-                        ("取消", false, {
-                            exitMultiSelect()
-                        })
-                    ])
+                                exitMultiSelect()
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    let n = AppFileStorageService.shared.moveToTrash(chosen)
+                                    DispatchQueue.main.async {
+                                        if n > 0 { self.showToast("已将 \(n) 项移至回收站") }
+                                        self.reloadData()
+                                    }
+                                }
+                            }),
+                            ("传送", false, {
+                                let chosen = filteredFiles.filter { selectedPaths.contains($0.id) }
+                                guard !chosen.isEmpty else {
+                                    showToast("请先勾选要传送的文件")
+                                    return
+                                }
+                                exitMultiSelect()
+                                triggerSendItems(chosen)
+                            }),
+                            ("取消", false, {
+                                exitMultiSelect()
+                            })
+                        ])
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 64)
+                    }
                 } else if !isTrashMode, let target = singleActionFile {
+                    let toolbarHeight: CGFloat = 44
+                    let bottomLimit = max(120, containerGeo.size.height - 64 - toolbarHeight)
+                    let topOffset = min(max(singleActionAnchorRect.maxY + 4, 80), bottomLimit)
                     floatingActionToolbar(items: [
                         ("重命名", false, {
                             singleActionFile = nil
@@ -1107,21 +1238,38 @@ struct FileManagerTabView: View {
                             singleActionFile = nil
                         })
                     ])
+                    .padding(.horizontal, 12)
+                    .padding(.top, topOffset)
                 } else if isTrashMode && isMultiSelect {
-                    floatingActionToolbar(items: [
-                        ("还原", false, {
-                            let chosen = filteredTrash.filter { selectedPaths.contains($0.trashId) }
-                            performRestore(chosen)
-                        }),
-                        ("删除", true, {
-                            let chosen = filteredTrash.filter { selectedPaths.contains($0.trashId) }
-                            confirmPermanentDelete(chosen)
-                        }),
-                        ("取消", false, {
-                            exitMultiSelect()
-                        })
-                    ])
+                    VStack {
+                        Spacer()
+                        floatingActionToolbar(items: [
+                            ("全选", false, {
+                                selectedPaths = Set(filteredTrash.map { $0.trashId })
+                            }),
+                            ("反选", false, {
+                                let allIds = Set(filteredTrash.map { $0.trashId })
+                                selectedPaths = allIds.subtracting(selectedPaths)
+                            }),
+                            ("还原", false, {
+                                let chosen = filteredTrash.filter { selectedPaths.contains($0.trashId) }
+                                performRestore(chosen)
+                            }),
+                            ("删除", true, {
+                                let chosen = filteredTrash.filter { selectedPaths.contains($0.trashId) }
+                                confirmPermanentDelete(chosen)
+                            }),
+                            ("取消", false, {
+                                exitMultiSelect()
+                            })
+                        ])
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 64)
+                    }
                 } else if isTrashMode, let target = singleActionTrash {
+                    let toolbarHeight: CGFloat = 44
+                    let bottomLimit = max(120, containerGeo.size.height - 64 - toolbarHeight)
+                    let topOffset = min(max(singleActionAnchorRect.maxY + 4, 80), bottomLimit)
                     floatingActionToolbar(items: [
                         ("还原", false, {
                             singleActionTrash = nil
@@ -1135,56 +1283,61 @@ struct FileManagerTabView: View {
                             singleActionTrash = nil
                         })
                     ])
+                    .padding(.horizontal, 12)
+                    .padding(.top, topOffset)
                 }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 64)
 
-            // 提示浮窗（自动适配浅色/深色模式）
-            if let toast = toastMessage {
-                let isDark = (colorScheme == .dark)
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(isDark ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .background(
-                            isDark
-                                ? Color(red: 0.92, green: 0.93, blue: 0.95).opacity(0.95)
-                                : Color(red: 0.14, green: 0.15, blue: 0.17).opacity(0.92)
-                        )
-                        .cornerRadius(18)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18)
-                                .stroke(isDark ? Color.white.opacity(0.35) : Color.black.opacity(0.15), lineWidth: 0.8)
-                        )
-                        .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.2), radius: 8, x: 0, y: 3)
-                        .padding(.bottom, 122)
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
-
-            // 浮动弹窗：发送至已配对设备（不显示“保存到传送门”）
-            if let urls = pendingSendFiles {
-                SendToPairedDevicesModal(
-                    filesToSend: urls,
-                    pairedDevices: pairedDevicesProvider(),
-                    onSelectDevice: { dev in
-                        pendingSendFiles = nil
-                        onSendFilesToDevice(urls, dev)
-                        showToast("已开始发送到 \(dev.name.isEmpty ? dev.ip : dev.name)")
-                    },
-                    onDismiss: {
-                        pendingSendFiles = nil
+                // 提示浮窗（自动适配浅色/深色模式）
+                if let toast = toastMessage {
+                    let isDark = (colorScheme == .dark)
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(isDark ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(
+                                isDark
+                                    ? Color(red: 0.92, green: 0.93, blue: 0.95).opacity(0.95)
+                                    : Color(red: 0.14, green: 0.15, blue: 0.17).opacity(0.92)
+                            )
+                            .cornerRadius(18)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18)
+                                    .stroke(isDark ? Color.white.opacity(0.35) : Color.black.opacity(0.15), lineWidth: 0.8)
+                            )
+                            .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.2), radius: 8, x: 0, y: 3)
+                            .padding(.bottom, 122)
                     }
-                )
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
+                // 浮动弹窗：发送至已配对设备（不显示“保存到传送门”）
+                if let urls = pendingSendFiles {
+                    SendToPairedDevicesModal(
+                        filesToSend: urls,
+                        pairedDevices: pairedDevicesProvider(),
+                        onSelectDevice: { dev in
+                            pendingSendFiles = nil
+                            onSendFilesToDevice(urls, dev)
+                            showToast("已开始发送到 \(dev.name.isEmpty ? dev.ip : dev.name)")
+                        },
+                        onDismiss: {
+                            pendingSendFiles = nil
+                        }
+                    )
+                }
             }
+            .coordinateSpace(name: "FileManagerSpace")
         }
         .onAppear {
             reloadData()
+        }
+        .onDisappear {
+            singleActionFile = nil
+            singleActionTrash = nil
         }
         .onChange(of: searchText) { newValue in
             searchWorkItem?.cancel()
