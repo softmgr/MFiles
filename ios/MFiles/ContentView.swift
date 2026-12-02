@@ -402,15 +402,18 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 isAnimatingTransition = false
                 return
             }
-            let rawProgress = panDirectionRight ? (-tx / width) : (tx / width)
+            // 统一按屏幕宽度百分率判定：滑动超过 25% 屏幕宽度，或滑动超过 12% 且速度 >= 1.6 倍屏宽/秒
+            let isDirectionMatched = panDirectionRight ? (tx < 0) : (tx > 0)
+            let distanceRatio = abs(tx) / width
             let directionalVelocity = panDirectionRight ? -vx : vx
-            let shouldFinish = (gr.state == .ended) && (rawProgress > 0.24 || directionalVelocity > 320)
+            let velocityRatio = directionalVelocity / width
+            let shouldFinish = (gr.state == .ended) && isDirectionMatched && (
+                distanceRatio >= 0.25 || (distanceRatio >= 0.12 && velocityRatio >= 1.6)
+            )
             let expectedIdx = shouldFinish ? selectedIndex : panStartIdx
 
             driver.completionSpeed = 1.0
             if shouldFinish {
-                let gen = UIImpactFeedbackGenerator(style: .light)
-                gen.impactOccurred()
                 driver.finish()
             } else {
                 driver.cancel()
@@ -445,8 +448,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             let pt = gr.location(in: tabBar)
             let idx = min(max(Int((pt.x / tabBar.bounds.width) * CGFloat(count)), 0), count - 1)
             if idx != selectedIndex {
-                let gen = UIImpactFeedbackGenerator(style: .light)
-                gen.impactOccurred()
                 selectedIndex = idx
                 MainTabUIState.shared.selectedTab = idx
             }
@@ -456,8 +457,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 if abs(dx) > 24 {
                     let next = dx < 0 ? min(selectedIndex + 1, count - 1) : max(selectedIndex - 1, 0)
                     if next != selectedIndex {
-                        let gen = UIImpactFeedbackGenerator(style: .light)
-                        gen.impactOccurred()
                         selectedIndex = next
                         MainTabUIState.shared.selectedTab = next
                     }

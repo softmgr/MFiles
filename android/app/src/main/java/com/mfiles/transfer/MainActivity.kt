@@ -456,13 +456,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // 支持在底部导航栏上按住并左右滑动切换页面
+    // 支持在底部导航栏上按住并左右滑动切换页面（无震动反馈）
     private inner class NavBarSwipeLayout(context: Context) : LinearLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
         private var isDraggingNav = false
         private var startTab = 0
+
+        init {
+            isHapticFeedbackEnabled = false
+        }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
@@ -530,10 +534,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // 支持左右滑动切换 4 个页面（自动避让已配对设备的左滑删除手势）
+    // 支持左右滑动切换 4 个页面（统一按屏幕宽度 25% 判定，无震动反馈）
     private inner class PageSwipeContainer(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
         private var velocityTracker: VelocityTracker? = null
         private var downX = 0f
         private var downY = 0f
@@ -541,6 +544,10 @@ class MainActivity : ComponentActivity() {
         private var ignoreGesture = false
         private var activeAnimator: ValueAnimator? = null
         private var dragOffsetPx = 0f
+
+        init {
+            isHapticFeedbackEnabled = false
+        }
 
         private fun isTouchInsidePeerRow(rawX: Float, rawY: Float): Boolean {
             if (currentTab != 0 || !::peersContainer.isInitialized) return false
@@ -676,10 +683,15 @@ class MainActivity : ComponentActivity() {
                     val wasPaging = isHorizontalPaging
                     isHorizontalPaging = false
                     if (wasPaging) {
+                        // 统一按屏幕宽度百分率判定：滑动超过 25% 屏幕宽度，或滑动超过 12% 且速度 >= 1.6 倍屏宽/秒
+                        val distanceRatio = kotlin.math.abs(dragOffsetPx) / w
+                        val velocityRatio = kotlin.math.abs(vx) / w
                         val nextTab = when {
                             ev.actionMasked == MotionEvent.ACTION_CANCEL -> currentTab
-                            vx < -minFlingVelocity * 2.0f || dragOffsetPx < -w * 0.22f -> (currentTab + 1).coerceAtMost(childCount - 1)
-                            vx > minFlingVelocity * 2.0f || dragOffsetPx > w * 0.22f -> (currentTab - 1).coerceAtLeast(0)
+                            dragOffsetPx < 0f && (distanceRatio >= 0.25f || (distanceRatio >= 0.12f && velocityRatio >= 1.6f)) ->
+                                (currentTab + 1).coerceAtMost(childCount - 1)
+                            dragOffsetPx > 0f && (distanceRatio >= 0.25f || (distanceRatio >= 0.12f && velocityRatio >= 1.6f)) ->
+                                (currentTab - 1).coerceAtLeast(0)
                             else -> currentTab
                         }
                         switchToPage(nextTab, true)
@@ -1630,6 +1642,7 @@ class MainActivity : ComponentActivity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 background = pillDrawable
+                isHapticFeedbackEnabled = false
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (i > 0) leftMargin = dp(4)
                 }
