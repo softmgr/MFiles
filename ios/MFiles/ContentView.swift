@@ -681,7 +681,7 @@ private struct HomeTabView: View {
             .background(Color(.secondarySystemBackground))
             .cornerRadius(8)
 
-            // 连接输入栏
+            // 连接输入栏（左半边 IP 输入框与“传送文件”等宽，右半边配对码左边缘与“传送剪贴板”左边缘对齐）
             HStack(spacing: 10) {
                 TextField("目标 IP 地址", text: $uiState.ipInput)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -689,43 +689,46 @@ private struct HomeTabView: View {
                     .disabled(isInputsLocked)
                     .frame(minWidth: 0, maxWidth: .infinity)
 
-                FocusableNumberField(
-                    placeholder: "6位配对码",
-                    text: $uiState.codeInput,
-                    isFocused: $uiState.focusCodeField,
-                    isEnabled: !isInputsLocked
-                )
-                .frame(width: 96, height: 34)
-                .clipped()
+                HStack(spacing: 8) {
+                    FocusableNumberField(
+                        placeholder: "6位配对码",
+                        text: $uiState.codeInput,
+                        isFocused: $uiState.focusCodeField,
+                        isEnabled: !isInputsLocked
+                    )
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                    .clipped()
 
-                Button("连接") {
-                    let targetIp = uiState.ipInput.trimmingCharacters(in: .whitespaces)
-                    let targetCode = uiState.codeInput.trimmingCharacters(in: .whitespaces)
-                    uiState.focusCodeField = false
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    mgr.connectToPeer(
-                        ip: targetIp,
-                        port: mgr.listenPort,
-                        pairCode: targetCode,
-                        isFreshPair: true
+                    Button("连接") {
+                        let targetIp = uiState.ipInput.trimmingCharacters(in: .whitespaces)
+                        let targetCode = uiState.codeInput.trimmingCharacters(in: .whitespaces)
+                        uiState.focusCodeField = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        mgr.connectToPeer(
+                            ip: targetIp,
+                            port: mgr.listenPort,
+                            pairCode: targetCode,
+                            isFreshPair: true
+                        )
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .frame(width: 62)
+                    .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
+                    .disabled(isInputsLocked)
+                    .background(
+                        GeometryReader { geo -> Color in
+                            let rect = geo.frame(in: .global)
+                            DispatchQueue.main.async {
+                                uiState.connectButtonGlobalFrame = rect
+                            }
+                            return Color.clear
+                        }
                     )
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(width: 68)
-                .background(isInputsLocked ? Color.gray.opacity(0.35) : Color.accentColor)
-                .foregroundColor(.white)
-                .cornerRadius(8)
-                .disabled(isInputsLocked)
-                .background(
-                    GeometryReader { geo -> Color in
-                        let rect = geo.frame(in: .global)
-                        DispatchQueue.main.async {
-                            uiState.connectButtonGlobalFrame = rect
-                        }
-                        return Color.clear
-                    }
-                )
+                .frame(minWidth: 0, maxWidth: .infinity)
             }
 
             // 操作按钮栏（左右各占屏幕一半宽度）
@@ -2361,7 +2364,7 @@ struct FocusableNumberField: UIViewRepresentable {
 
     @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextField, context: Context) -> CGSize? {
-        return CGSize(width: proposal.width ?? 96, height: proposal.height ?? 34)
+        return CGSize(width: proposal.width ?? 112, height: proposal.height ?? 34)
     }
 
     func makeCoordinator() -> Coordinator {

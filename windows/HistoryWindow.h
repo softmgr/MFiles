@@ -91,10 +91,11 @@ private:
     static constexpr int kIdListHistory   = 3105;
     static constexpr int kIdToastLabel    = 3106;
 
-    static constexpr UINT_PTR kTimerSearch    = 1;
-    static constexpr UINT_PTR kTimerToast     = 2;
-    static constexpr UINT_PTR kTimerLongPress = 3;
-    static constexpr UINT WM_APP_HISTORY_UPDATED = WM_APP + 71;
+    static constexpr UINT_PTR kTimerSearch         = 1;
+    static constexpr UINT_PTR kTimerToast          = 2;
+    static constexpr UINT_PTR kTimerLeftLongPress  = 3;
+    static constexpr UINT_PTR kTimerRightLongPress = 4;
+    static constexpr UINT WM_APP_HISTORY_UPDATED   = WM_APP + 71;
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -116,14 +117,14 @@ private:
     std::vector<TransferHistoryRecord> categoryRecords_;
     std::vector<TransferHistoryRecord> filteredRecords_;
 
-    // ListView 左键长按与 400ms 右键双击状态
-    int pressedRow_ = -1;
-    POINT pressPt_{};
-    bool longPressTriggered_ = false;
+    // 左键/右键按住 450ms 状态
+    int leftPressedRow_ = -1;
+    POINT leftPressPt_{};
+    bool leftLongPressTriggered_ = false;
 
-    int lastRightClickRow_ = -1;
-    ULONGLONG lastRightClickTick_ = 0;
-    POINT lastRightClickPt_{};
+    int rightPressedRow_ = -1;
+    POINT rightPressPt_{};
+    bool rightLongPressTriggered_ = false;
 
     void ResolveMainIcons(HWND hOwner) {
         if (hIconBig_ || hIconSmall_) return;
@@ -252,8 +253,9 @@ private:
         KillTimer(hwnd_, kTimerToast);
         SetWindowTextW(hToast_, text);
         LayoutControls();
-        ShowWindow(hToast_, SW_SHOW);
-        SetWindowPos(hToast_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hToast_, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        RedrawWindow(hToast_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         SetTimer(hwnd_, kTimerToast, 1600, nullptr);
     }
 
@@ -395,9 +397,10 @@ private:
         }
 
         if (hToast_) {
-            int toastW = 160;
-            int toastH = 32;
-            MoveWindow(hToast_, (w - toastW) / 2, h - pad - toastH - 14, toastW, toastH, TRUE);
+            int toastW = 164;
+            int toastH = 34;
+            MoveWindow(hToast_, (w - toastW) / 2, h - pad - toastH - 18, toastW, toastH, TRUE);
+            SetWindowPos(hToast_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -407,22 +410,18 @@ private:
 
         switch (msg) {
         case WM_LBUTTONDOWN: {
-            // 任何左键点击均清零右键双击计时，防止“先左键后右键”误判为右键双击
-            self->lastRightClickRow_ = -1;
-            self->lastRightClickTick_ = 0;
-
             LVHITTESTINFO ht{};
             ht.pt.x = static_cast<short>(LOWORD(lParam));
             ht.pt.y = static_cast<short>(HIWORD(lParam));
             int row = ListView_HitTest(hWnd, &ht);
-            self->longPressTriggered_ = false;
+            self->leftLongPressTriggered_ = false;
             if (row >= 0 && row < static_cast<int>(self->filteredRecords_.size())) {
-                self->pressedRow_ = row;
-                self->pressPt_ = ht.pt;
-                SetTimer(self->hwnd_, kTimerLongPress, 450, nullptr);
+                self->leftPressedRow_ = row;
+                self->leftPressPt_ = ht.pt;
+                SetTimer(self->hwnd_, kTimerLeftLongPress, 450, nullptr);
             } else {
-                self->pressedRow_ = -1;
-                KillTimer(self->hwnd_, kTimerLongPress);
+                self->leftPressedRow_ = -1;
+                KillTimer(self->hwnd_, kTimerLeftLongPress);
             }
             break;
         }
@@ -431,45 +430,64 @@ private:
             ht.pt.x = static_cast<short>(LOWORD(lParam));
             ht.pt.y = static_cast<short>(HIWORD(lParam));
             int row = ListView_HitTest(hWnd, &ht);
-            ULONGLONG now = GetTickCount64();
+            self->rightLongPressTriggered_ = false;
+            KillTimer(self->hwnd_, kTimerRightLongPress);
 
-            if (row >= 0 &&
-                row < static_cast<int>(self->filteredRecords_.size()) &&
-                row == self->lastRightClickRow_ &&
-                self->lastRightClickTick_ != 0 &&
-                (now - self->lastRightClickTick_) <= 400 &&
-                abs(ht.pt.x - self->lastRightClickPt_.x) <= 8 &&
-                abs(ht.pt.y - self->lastRightClickPt_.y) <= 8) {
-                self->lastRightClickRow_ = -1;
-                self->lastRightClickTick_ = 0;
+            if (row >= 0 && row < static_cast<int>(self->filteredRecords_.size())) {
+                SetFocus(hWnd);
+                int prevSel = ListView_GetNextItem(hWnd, -1, LVNI_SELECTED);
+                if (prevSel >= 0 && prevSel != row) {
+                    ListView_SetItemState(hWnd, prevSel, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                }
                 ListView_SetItemState(hWnd, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                self->CopyUtf8ToClipboard(self->filteredRecords_[static_cast<size_t>(row)].content);
+
+                self->rightPressedRow_ = row;
+                self->rightPressPt_ = ht.pt;
+                SetTimer(self->hwnd_, kTimerRightLongPress, 450, nullptr);
             } else {
-                self->lastRightClickRow_ = row;
-                self->lastRightClickTick_ = (row >= 0) ? now : 0;
-                self->lastRightClickPt_ = ht.pt;
+                self->rightPressedRow_ = -1;
             }
-            break;
+            // 阻止 ListView 进入内部右键拖拽追踪循环，确保 450ms 定时器准时触发
+            return 0;
         }
         case WM_MOUSEMOVE: {
-            if (self->pressedRow_ >= 0) {
-                int x = static_cast<short>(LOWORD(lParam));
-                int y = static_cast<short>(HIWORD(lParam));
-                if (abs(x - self->pressPt_.x) > 6 || abs(y - self->pressPt_.y) > 6) {
-                    self->pressedRow_ = -1;
-                    KillTimer(self->hwnd_, kTimerLongPress);
+            int x = static_cast<short>(LOWORD(lParam));
+            int y = static_cast<short>(HIWORD(lParam));
+            if (self->leftPressedRow_ >= 0) {
+                if (abs(x - self->leftPressPt_.x) > 6 || abs(y - self->leftPressPt_.y) > 6) {
+                    self->leftPressedRow_ = -1;
+                    KillTimer(self->hwnd_, kTimerLeftLongPress);
+                }
+            }
+            if (self->rightPressedRow_ >= 0) {
+                if (abs(x - self->rightPressPt_.x) > 6 || abs(y - self->rightPressPt_.y) > 6) {
+                    self->rightPressedRow_ = -1;
+                    KillTimer(self->hwnd_, kTimerRightLongPress);
                 }
             }
             break;
         }
-        case WM_LBUTTONUP:
-        case WM_CAPTURECHANGED: {
-            KillTimer(self->hwnd_, kTimerLongPress);
-            self->pressedRow_ = -1;
-            if (self->longPressTriggered_) {
-                self->longPressTriggered_ = false;
+        case WM_LBUTTONUP: {
+            KillTimer(self->hwnd_, kTimerLeftLongPress);
+            self->leftPressedRow_ = -1;
+            if (self->leftLongPressTriggered_) {
+                self->leftLongPressTriggered_ = false;
                 return 0;
             }
+            break;
+        }
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU: {
+            KillTimer(self->hwnd_, kTimerRightLongPress);
+            self->rightPressedRow_ = -1;
+            self->rightLongPressTriggered_ = false;
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            KillTimer(self->hwnd_, kTimerLeftLongPress);
+            KillTimer(self->hwnd_, kTimerRightLongPress);
+            self->leftPressedRow_ = -1;
+            self->rightPressedRow_ = -1;
             break;
         }
         case WM_NCDESTROY:
@@ -538,7 +556,7 @@ private:
 
             hList_ = CreateWindowExW(
                 WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
                 0, 0, 600, 400, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListHistory)), hInst_, nullptr
             );
             ListView_SetExtendedListViewStyle(hList_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -564,10 +582,11 @@ private:
             col.cx = 360;
             ListView_InsertColumn(hList_, 3, &col);
 
+            // 已复制到剪贴板
             hToast_ = CreateWindowExW(
-                WS_EX_TOPMOST, L"STATIC", L"\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F",
-                WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
-                0, 0, 160, 32, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdToastLabel)), hInst_, nullptr
+                0, L"STATIC", L"\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F",
+                WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
+                0, 0, 164, 34, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdToastLabel)), hInst_, nullptr
             );
 
             HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_ };
@@ -616,11 +635,18 @@ private:
                 KillTimer(hwnd_, kTimerToast);
                 if (hToast_) ShowWindow(hToast_, SW_HIDE);
                 return 0;
-            } else if (wParam == kTimerLongPress) {
-                KillTimer(hwnd_, kTimerLongPress);
-                if (pressedRow_ >= 0 && pressedRow_ < static_cast<int>(filteredRecords_.size())) {
-                    longPressTriggered_ = true;
-                    CopyUtf8ToClipboard(filteredRecords_[static_cast<size_t>(pressedRow_)].content);
+            } else if (wParam == kTimerLeftLongPress) {
+                KillTimer(hwnd_, kTimerLeftLongPress);
+                if (leftPressedRow_ >= 0 && leftPressedRow_ < static_cast<int>(filteredRecords_.size())) {
+                    leftLongPressTriggered_ = true;
+                    CopyUtf8ToClipboard(filteredRecords_[static_cast<size_t>(leftPressedRow_)].content);
+                }
+                return 0;
+            } else if (wParam == kTimerRightLongPress) {
+                KillTimer(hwnd_, kTimerRightLongPress);
+                if (rightPressedRow_ >= 0 && rightPressedRow_ < static_cast<int>(filteredRecords_.size())) {
+                    rightLongPressTriggered_ = true;
+                    CopyUtf8ToClipboard(filteredRecords_[static_cast<size_t>(rightPressedRow_)].content);
                 }
                 return 0;
             }
@@ -715,7 +741,8 @@ private:
             HistoryDatabase::Instance().SetOnHistoryChanged(nullptr);
             KillTimer(hwnd_, kTimerSearch);
             KillTimer(hwnd_, kTimerToast);
-            KillTimer(hwnd_, kTimerLongPress);
+            KillTimer(hwnd_, kTimerLeftLongPress);
+            KillTimer(hwnd_, kTimerRightLongPress);
             if (hFont_) { DeleteObject(hFont_); hFont_ = nullptr; }
             if (hBgBrush_) { DeleteObject(hBgBrush_); hBgBrush_ = nullptr; }
             if (hToastBrush_) { DeleteObject(hToastBrush_); hToastBrush_ = nullptr; }

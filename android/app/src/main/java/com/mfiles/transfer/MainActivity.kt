@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -1257,7 +1258,7 @@ class MainActivity : ComponentActivity() {
         topCard.addView(rightCol)
         homePage.addView(topCard)
 
-        // 手动连接区（0dp 水平内边距，左右边缘与上下卡片齐平）
+        // 手动连接区（左半边 IP 与“传送文件”等宽，右半边配对码左边缘与“传送剪贴板”左边缘对齐）
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1269,19 +1270,26 @@ class MainActivity : ComponentActivity() {
             isSingleLine = true
             background = makeRoundedBg(cardBgColor, borderColor)
             setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 2.2f).apply {
-                rightMargin = dp(8)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                rightMargin = dp(5)
+            }
+        }
+        val rightInputGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                leftMargin = dp(5)
             }
         }
         etCode = EditText(this).apply {
             hint = "6位配对码"
-            textSize = 14f
+            textSize = 13.5f
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER
             background = makeRoundedBg(cardBgColor, borderColor)
-            setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.35f).apply {
-                rightMargin = dp(8)
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                rightMargin = dp(6)
             }
         }
         btnConnect = Button(this).apply {
@@ -1294,7 +1302,7 @@ class MainActivity : ComponentActivity() {
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(dp(68), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(40))
             setOnClickListener {
                 val ip = etIp.text.toString().trim()
                 val code = etCode.text.toString().trim()
@@ -1306,7 +1314,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        inputRow.addView(etIp); inputRow.addView(etCode); inputRow.addView(btnConnect)
+        rightInputGroup.addView(etCode)
+        rightInputGroup.addView(btnConnect)
+        inputRow.addView(etIp)
+        inputRow.addView(rightInputGroup)
         homePage.addView(inputRow)
 
         // 操作按钮栏（左右各占一半，0dp 水平外边距，边缘与上下卡片齐平）
