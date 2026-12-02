@@ -1078,26 +1078,39 @@ struct FileManagerTabView: View {
 
                                 if showParentRow {
                                     let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                                    HStack(alignment: .center, spacing: 8) {
-                                        Image(systemName: "folder.fill")
-                                            .font(.system(size: 15))
-                                            .foregroundColor(.accentColor)
-                                            .frame(width: 22, alignment: .center)
+                                    ZStack(alignment: .leading) {
+                                        // 隐藏的等高参照骨架，保证“..”行高与普通文件/文件夹行逐像素一致
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("..")
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Text("0000-00-00 00:00:00")
+                                                .font(.caption2)
+                                                .lineLimit(1)
+                                        }
+                                        .opacity(0)
+                                        .accessibility(hidden: true)
 
-                                        Text("..")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundColor(.primary)
+                                        HStack(alignment: .center, spacing: 8) {
+                                            Image(systemName: "folder.fill")
+                                                .font(.system(size: 15))
+                                                .foregroundColor(.accentColor)
+                                                .frame(width: 22, alignment: .center)
 
-                                        Text("根目录 / \(rel)")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(3)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            Text("..")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundColor(.primary)
+
+                                            Text("根目录 / \(rel)")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(2)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 9)
-                                    .frame(minHeight: 53)
                                     .background(rowBackgroundColor(for: 0))
                                     .cornerRadius(8)
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))

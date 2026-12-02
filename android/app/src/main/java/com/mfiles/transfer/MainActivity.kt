@@ -1997,17 +1997,14 @@ class MainActivity : ComponentActivity() {
             }
 
             var visualIndex = 0
-            // 子目录下首行永远显示 ".."，行高与普通文件/文件夹一致，超长目录自动折行显示
+            // 子目录下首行永远显示 ".."，通过隐藏两行高度参照确保与普通文件/文件夹行严格等高，超长目录自动折行显示两行
             if (isSubDir) {
                 val rel = FileManagerRepository.getRelativePath(root, fmCurrentDir)
                 val rowBg = if (visualIndex % 2 == 0) evenBg else oddBg
                 visualIndex++
-                val upRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+                val upRow = FrameLayout(this).apply {
                     background = makeRoundedBg(rowBg, borderColor, 8)
                     setPadding(dp(12), dp(9), dp(12), dp(9))
-                    minimumHeight = dp(55)
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2021,15 +2018,48 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                upRow.addView(ImageView(this).apply {
+
+                // 隐藏的两行文本高度参照骨架（与普通行的 infoCol 字体与间距完全一致）
+                val heightRefCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    visibility = View.INVISIBLE
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                heightRefCol.addView(TextView(this).apply {
+                    text = ".."
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    maxLines = 1
+                })
+                heightRefCol.addView(TextView(this).apply {
+                    text = "0000-00-00 00:00:00"
+                    textSize = 11.5f
+                    maxLines = 1
+                    setPadding(0, dp(2), 0, 0)
+                })
+                upRow.addView(heightRefCol)
+
+                val visibleContent = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER_VERTICAL
+                    )
+                }
+                visibleContent.addView(ImageView(this).apply {
                     setImageDrawable(makeFileItemIconDrawable(isDirectory = true, fileName = "..", night = night))
                     layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
                         rightMargin = dp(8)
                     }
                 })
-                upRow.addView(TextView(this).apply {
+                visibleContent.addView(TextView(this).apply {
                     text = ".."
-                    textSize = 14.5f
+                    textSize = 14f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(primaryText)
                     layoutParams = LinearLayout.LayoutParams(
@@ -2037,14 +2067,15 @@ class MainActivity : ComponentActivity() {
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { rightMargin = dp(10) }
                 })
-                upRow.addView(TextView(this).apply {
+                visibleContent.addView(TextView(this).apply {
                     text = "根目录 / $rel"
-                    textSize = 12f
+                    textSize = 11.5f
                     setTextColor(secondaryText)
-                    maxLines = 3
+                    maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                upRow.addView(visibleContent)
                 fmListContainer.addView(upRow)
             }
 
