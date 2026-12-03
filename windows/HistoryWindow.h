@@ -204,6 +204,7 @@ private:
     HICON hIconSmall_ = nullptr;
     bool ownsExtractedIcons_ = false;
     bool placementSaved_ = false;
+    bool detailPlacementSaved_ = false;
     UINT dpi_ = 96;
 
     bool isDark_ = false;
@@ -421,6 +422,72 @@ private:
         WritePrivateProfileStringW(L"History", L"WinW", buf, ini.c_str());
         wsprintfW(buf, L"%d", logicalH);
         WritePrivateProfileStringW(L"History", L"WinH", buf, ini.c_str());
+    }
+
+    static bool LoadSavedDetailWindowRectLogical(int& outX, int& outY, int& outW, int& outH) {
+        std::wstring ini = GetIniPath();
+        wchar_t bufX[32]{}, bufY[32]{}, bufW[32]{}, bufH[32]{};
+        GetPrivateProfileStringW(L"HistoryDetail", L"WinX", L"", bufX, 31, ini.c_str());
+        GetPrivateProfileStringW(L"HistoryDetail", L"WinY", L"", bufY, 31, ini.c_str());
+        GetPrivateProfileStringW(L"HistoryDetail", L"WinW", L"", bufW, 31, ini.c_str());
+        GetPrivateProfileStringW(L"HistoryDetail", L"WinH", L"", bufH, 31, ini.c_str());
+        if (bufX[0] == L'\0' || bufY[0] == L'\0' || bufW[0] == L'\0' || bufH[0] == L'\0') {
+            return false;
+        }
+        int x = static_cast<int>(wcstol(bufX, nullptr, 10));
+        int y = static_cast<int>(wcstol(bufY, nullptr, 10));
+        int w = static_cast<int>(wcstol(bufW, nullptr, 10));
+        int h = static_cast<int>(wcstol(bufH, nullptr, 10));
+        if (w <= 0 || h <= 0) {
+            return false;
+        }
+        outX = x;
+        outY = y;
+        outW = w;
+        outH = h;
+        return true;
+    }
+
+    void SaveDetailWindowRectLogical() {
+        if (detailPlacementSaved_ || !hDetailWnd_ || !IsWindow(hDetailWnd_)) return;
+        detailPlacementSaved_ = true;
+
+        RECT rc{};
+        if (!IsIconic(hDetailWnd_) && !IsZoomed(hDetailWnd_)) {
+            if (!GetWindowRect(hDetailWnd_, &rc)) return;
+        } else {
+            WINDOWPLACEMENT wp{ sizeof(wp) };
+            if (!GetWindowPlacement(hDetailWnd_, &wp)) return;
+            rc = wp.rcNormalPosition;
+            HMONITOR hMon = MonitorFromWindow(hDetailWnd_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(hMon, &mi)) {
+                int offX = mi.rcWork.left - mi.rcMonitor.left;
+                int offY = mi.rcWork.top - mi.rcMonitor.top;
+                OffsetRect(&rc, offX, offY);
+            }
+        }
+
+        int physW = rc.right - rc.left;
+        int physH = rc.bottom - rc.top;
+        if (physW <= 0 || physH <= 0) return;
+
+        UINT curDpi = GetDpiForHwnd(hDetailWnd_);
+        int logicalX = UnscaleDpi(rc.left, curDpi);
+        int logicalY = UnscaleDpi(rc.top, curDpi);
+        int logicalW = UnscaleDpi(physW, curDpi);
+        int logicalH = UnscaleDpi(physH, curDpi);
+
+        std::wstring ini = GetIniPath();
+        wchar_t buf[32]{};
+        wsprintfW(buf, L"%d", logicalX);
+        WritePrivateProfileStringW(L"HistoryDetail", L"WinX", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalY);
+        WritePrivateProfileStringW(L"HistoryDetail", L"WinY", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalW);
+        WritePrivateProfileStringW(L"HistoryDetail", L"WinW", buf, ini.c_str());
+        wsprintfW(buf, L"%d", logicalH);
+        WritePrivateProfileStringW(L"HistoryDetail", L"WinH", buf, ini.c_str());
     }
 
     static std::wstring Utf8ToWide(const std::string& s) {
@@ -674,6 +741,7 @@ private:
     }
 
     void CloseDetailDialog() {
+        SaveDetailWindowRectLogical();
         if (hwnd_ && IsWindow(hwnd_)) {
             EnableWindow(hwnd_, TRUE);
         }
@@ -739,11 +807,14 @@ private:
             return;
         }
 
-        UINT curDpi = GetDpiForHwnd(hwnd_);
+        UINT initDpi = GetDpiForHwnd(hwnd_);
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
-        RECT wrc = CalcWindowRectForClientDpi(kDetailClientW, kDetailClientH, style, 0, curDpi);
-        int winW = wrc.right - wrc.left;
-        int winH = wrc.bottom - wrc.top;
+        RECT defRc = CalcWindowRectForClientDpi(kDetailClientW, kDetailClientH, style, 0, initDpi);
+        RECT minRc = CalcWindowRectForClientDpi(kDetailMinClientW, kDetailMinClientH, style, 0, initDpi);
+        int minW = minRc.right - minRc.left;
+        int minH = minRc.bottom - minRc.top;
+        int winW = defRc.right - defRc.left;
+        int winH = defRc.bottom - defRc.top;
 
         RECT ownerRc{};
         GetWindowRect(hwnd_, &ownerRc);
@@ -764,6 +835,30 @@ private:
             if (posY < mwa.top) posY = mwa.top;
         }
 
+        int savedLogicalX = 0, savedLogicalY = 0, savedLogicalW = 0, savedLogicalH = 0;
+        bool hasSavedRect = LoadSavedDetailWindowRectLogical(savedLogicalX, savedLogicalY, savedLogicalW, savedLogicalH);
+        if (hasSavedRect) {
+            winW = (std::max)(minW, ScaleDpi(savedLogicalW, initDpi));
+            winH = (std::max)(minH, ScaleDpi(savedLogicalH, initDpi));
+            posX = ScaleDpi(savedLogicalX, initDpi);
+            posY = ScaleDpi(savedLogicalY, initDpi);
+
+            POINT centerPt{ posX + winW / 2, posY + winH / 2 };
+            HMONITOR hTargetMon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO targetMi{ sizeof(targetMi) };
+            if (GetMonitorInfoW(hTargetMon, &targetMi)) {
+                const RECT& mwa = targetMi.rcWork;
+                int mwaW = mwa.right - mwa.left;
+                int mwaH = mwa.bottom - mwa.top;
+                if (winW > mwaW) winW = mwaW;
+                if (winH > mwaH) winH = mwaH;
+                if (posX + winW > mwa.right) posX = mwa.right - winW;
+                if (posY + winH > mwa.bottom) posY = mwa.bottom - winH;
+                if (posX < mwa.left) posX = mwa.left;
+                if (posY < mwa.top) posY = mwa.top;
+            }
+        }
+
         EnableWindow(hwnd_, FALSE);
 
         // 标题: "传输历史 - 详细信息"
@@ -779,6 +874,45 @@ private:
         if (!hDetailWnd_) {
             EnableWindow(hwnd_, TRUE);
             return;
+        }
+
+        UINT actualDpi = GetDpiForHwnd(hDetailWnd_);
+        if (actualDpi != initDpi) {
+            if (actualDpi != dpi_) {
+                dpi_ = actualDpi;
+                RebuildScaledFont();
+            }
+            RECT actMin = CalcWindowRectForClientDpi(kDetailMinClientW, kDetailMinClientH, style, 0, actualDpi);
+            int actMinW = actMin.right - actMin.left;
+            int actMinH = actMin.bottom - actMin.top;
+            int adjW = 0, adjH = 0, adjX = 0, adjY = 0;
+
+            HMONITOR hActualMon = MonitorFromWindow(hDetailWnd_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO actualMi{ sizeof(actualMi) };
+            GetMonitorInfoW(hActualMon, &actualMi);
+            const RECT& mwa = actualMi.rcWork;
+            int mwaW = mwa.right - mwa.left;
+            int mwaH = mwa.bottom - mwa.top;
+
+            if (hasSavedRect) {
+                adjW = (std::min)(mwaW, (std::max)(actMinW, ScaleDpi(savedLogicalW, actualDpi)));
+                adjH = (std::min)(mwaH, (std::max)(actMinH, ScaleDpi(savedLogicalH, actualDpi)));
+                adjX = ScaleDpi(savedLogicalX, actualDpi);
+                adjY = ScaleDpi(savedLogicalY, actualDpi);
+                if (adjX + adjW > mwa.right) adjX = mwa.right - adjW;
+                if (adjY + adjH > mwa.bottom) adjY = mwa.bottom - adjH;
+                if (adjX < mwa.left) adjX = mwa.left;
+                if (adjY < mwa.top) adjY = mwa.top;
+            } else {
+                RECT adj = CalcWindowRectForClientDpi(kDetailClientW, kDetailClientH, style, 0, actualDpi);
+                adjW = (std::min)(mwaW, static_cast<int>(adj.right - adj.left));
+                adjH = (std::min)(mwaH, static_cast<int>(adj.bottom - adj.top));
+                adjX = mwa.left + (mwaW - adjW) / 2;
+                adjY = mwa.top + (mwaH - adjH) / 2;
+            }
+
+            SetWindowPos(hDetailWnd_, nullptr, adjX, adjY, adjW, adjH, SWP_NOZORDER | SWP_NOACTIVATE);
+            LayoutDetailControls();
         }
 
         if (hDetailEdit_) {
@@ -830,6 +964,7 @@ private:
     LRESULT HandleDetailMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
+            detailPlacementSaved_ = false;
             BOOL darkAttr = isDark_ ? TRUE : FALSE;
             DwmSetWindowAttribute(hDetailWnd_, 20, &darkAttr, sizeof(darkAttr));
 
@@ -923,6 +1058,7 @@ private:
             return 0;
 
         case WM_DESTROY:
+            SaveDetailWindowRectLogical();
             if (hwnd_ && IsWindow(hwnd_)) {
                 EnableWindow(hwnd_, TRUE);
             }
@@ -1296,6 +1432,7 @@ private:
 
         case WM_CLOSE:
             if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+                SaveDetailWindowRectLogical();
                 DestroyWindow(hDetailWnd_);
             }
             SaveWindowRectLogical();
@@ -1304,6 +1441,7 @@ private:
 
         case WM_DESTROY:
             if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+                SaveDetailWindowRectLogical();
                 DestroyWindow(hDetailWnd_);
             }
             SaveWindowRectLogical();
