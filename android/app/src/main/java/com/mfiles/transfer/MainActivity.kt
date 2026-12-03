@@ -106,6 +106,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvFmToast: TextView
     private var fmSearchRunnable: Runnable? = null
     private var fmToastRunnable: Runnable? = null
+    private var fmRenderRunnable: Runnable? = null
+    private var fmLoadGeneration = 0
+    private val fmIconCache = HashMap<String, android.graphics.drawable.Drawable>()
+    private val fmDirCache = object : LinkedHashMap<String, List<ManagedFileItem>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<ManagedFileItem>>?): Boolean {
+            return size > 16
+        }
+    }
 
     private var refreshBgSwitchState: (() -> Unit)? = null
     private var isTempFillOverride = false
@@ -269,8 +277,7 @@ class MainActivity : ComponentActivity() {
                         val root = FileManagerRepository.getRootDir(this@MainActivity)
                         if (fmCurrentDir.canonicalPath != root.canonicalPath) {
                             fmCurrentDir.parentFile?.let {
-                                fmCurrentDir = it
-                                reloadFileManagerData()
+                                navigateToFmDirectory(it)
                                 return
                             }
                         }
@@ -289,6 +296,7 @@ class MainActivity : ComponentActivity() {
 
         HistoryDatabase.getInstance(this).onHistoryChanged = {
             runOnUiThread {
+                fmDirCache.clear()
                 reloadHistoryData()
                 reloadFileManagerData()
             }
@@ -325,6 +333,7 @@ class MainActivity : ComponentActivity() {
         syncLogsFromService()
         refreshLocalIpAndQrIfNeeded()
         service?.reconnectLastPeerIfNeeded()
+        fmDirCache.clear()
         reloadFileManagerData()
         val night = isNightMode()
         applySystemBarTheme(night)
@@ -353,6 +362,7 @@ class MainActivity : ComponentActivity() {
         historyToastRunnable?.let { historyHandler.removeCallbacks(it) }
         fmSearchRunnable?.let { historyHandler.removeCallbacks(it) }
         fmToastRunnable?.let { historyHandler.removeCallbacks(it) }
+        fmRenderRunnable?.let { historyHandler.removeCallbacks(it) }
         super.onDestroy()
     }
 
@@ -1280,6 +1290,13 @@ class MainActivity : ComponentActivity() {
         }
         saveFmPrefs()
         updateSortHeadersUI()
+        if (!fmIsTrashMode) {
+            val cacheKey = "${fmCurrentDir.canonicalPath}|$fmSortCol|$fmSortOrder"
+            fmDirCache[cacheKey]?.let { cached ->
+                fmAllFiles = cached
+                renderFileManagerList()
+            }
+        }
         reloadFileManagerData()
     }
 
@@ -1314,9 +1331,24 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
-    private fun makeFileItemIconDrawable(isDirectory: Boolean, fileName: String, night: Boolean): android.graphics.drawable.Drawable {
-        val ext = if (!isDirectory) fileName.substringAfterLast('.', "").lowercase(Locale.US) else ""
-        return object : android.graphics.drawable.Drawable() {
+    private fun getCachedFileItemIconDrawable(isDirectory: Boolean, extLower: String, night: Boolean): android.graphics.drawable.Drawable {
+        val categoryKey = if (isDirectory) {
+            "DIR"
+        } else {
+            when (extLower) {
+                "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "ico" -> "IMG"
+                "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp" -> "VID"
+                "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma" -> "AUD"
+                "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "ipa", "iso", "dmg" -> "ARC"
+                "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
+                "json", "xml", "html", "css", "js", "ts", "kt", "java", "py", "cpp", "c", "h", "swift", "log", "ini" -> "DOC"
+                else -> "BIN"
+            }
+        }
+        val cacheKey = "${if (night) 1 else 0}_$categoryKey"
+        fmIconCache[cacheKey]?.let { return it }
+
+        val drawable = object : android.graphics.drawable.Drawable() {
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
             private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -1330,7 +1362,7 @@ class MainActivity : ComponentActivity() {
                 val h = bounds.height().toFloat()
                 if (w <= 0f || h <= 0f) return
 
-                if (isDirectory) {
+                if (categoryKey == "DIR") {
                     fillPaint.color = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
                     val path = Path().apply {
                         moveTo(w * 0.10f, h * 0.24f)
@@ -1345,21 +1377,13 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
-                // 统一绘制折角白纸轮廓，保证所有文件与目录文字左边缘严格对齐
-                val pageColor = when (ext) {
-                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "ico" ->
-                        if (night) 0xFF30D158.toInt() else 0xFF28A745.toInt()
-                    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp" ->
-                        if (night) 0xFFBF5AF2.toInt() else 0xFF8944AB.toInt()
-                    "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma" ->
-                        if (night) 0xFFFF375F.toInt() else 0xFFE0245E.toInt()
-                    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "ipa", "iso", "dmg" ->
-                        if (night) 0xFFFF9F0A.toInt() else 0xFFD97706.toInt()
-                    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
-                    "json", "xml", "html", "css", "js", "ts", "kt", "java", "py", "cpp", "c", "h", "swift", "log", "ini" ->
-                        if (night) 0xFF64D2FF.toInt() else 0xFF007AFF.toInt()
-                    else ->
-                        if (night) 0xFF98989D.toInt() else 0xFF8E8E93.toInt()
+                val pageColor = when (categoryKey) {
+                    "IMG" -> if (night) 0xFF30D158.toInt() else 0xFF28A745.toInt()
+                    "VID" -> if (night) 0xFFBF5AF2.toInt() else 0xFF8944AB.toInt()
+                    "AUD" -> if (night) 0xFFFF375F.toInt() else 0xFFE0245E.toInt()
+                    "ARC" -> if (night) 0xFFFF9F0A.toInt() else 0xFFD97706.toInt()
+                    "DOC" -> if (night) 0xFF64D2FF.toInt() else 0xFF007AFF.toInt()
+                    else -> if (night) 0xFF98989D.toInt() else 0xFF8E8E93.toInt()
                 }
 
                 strokePaint.color = pageColor
@@ -1381,9 +1405,8 @@ class MainActivity : ComponentActivity() {
                 canvas.drawLine(r - fold, t, r - fold, t + fold, strokePaint)
                 canvas.drawLine(r - fold, t + fold, r, t + fold, strokePaint)
 
-                // 已知扩展名绘制类型标记；无匹配扩展名保持空白文件图标
-                when (ext) {
-                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "ico" -> {
+                when (categoryKey) {
+                    "IMG" -> {
                         fillPaint.color = pageColor
                         canvas.drawCircle(w * 0.36f, h * 0.45f, w * 0.06f, fillPaint)
                         val mtn = Path().apply {
@@ -1396,7 +1419,7 @@ class MainActivity : ComponentActivity() {
                         }
                         canvas.drawPath(mtn, fillPaint)
                     }
-                    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp" -> {
+                    "VID" -> {
                         fillPaint.color = pageColor
                         val play = Path().apply {
                             moveTo(w * 0.40f, h * 0.42f)
@@ -1406,27 +1429,24 @@ class MainActivity : ComponentActivity() {
                         }
                         canvas.drawPath(play, fillPaint)
                     }
-                    "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma" -> {
+                    "AUD" -> {
                         fillPaint.color = pageColor
                         canvas.drawCircle(w * 0.43f, h * 0.68f, w * 0.08f, fillPaint)
                         canvas.drawLine(w * 0.50f, h * 0.68f, w * 0.50f, h * 0.40f, strokePaint)
                         canvas.drawLine(w * 0.50f, h * 0.40f, w * 0.66f, h * 0.45f, strokePaint)
                     }
-                    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "ipa", "iso", "dmg" -> {
+                    "ARC" -> {
                         canvas.drawLine(w * 0.50f, h * 0.34f, w * 0.50f, h * 0.76f, strokePaint)
                         canvas.drawLine(w * 0.41f, h * 0.44f, w * 0.59f, h * 0.44f, strokePaint)
                         canvas.drawLine(w * 0.41f, h * 0.56f, w * 0.59f, h * 0.56f, strokePaint)
                         canvas.drawLine(w * 0.41f, h * 0.68f, w * 0.59f, h * 0.68f, strokePaint)
                     }
-                    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
-                    "json", "xml", "html", "css", "js", "ts", "kt", "java", "py", "cpp", "c", "h", "swift", "log", "ini" -> {
+                    "DOC" -> {
                         canvas.drawLine(w * 0.30f, h * 0.46f, w * 0.70f, h * 0.46f, strokePaint)
                         canvas.drawLine(w * 0.30f, h * 0.60f, w * 0.70f, h * 0.60f, strokePaint)
                         canvas.drawLine(w * 0.30f, h * 0.74f, w * 0.56f, h * 0.74f, strokePaint)
                     }
-                    else -> {
-                        // 空白文件图标：不绘制内部图案
-                    }
+                    else -> {}
                 }
             }
 
@@ -1443,6 +1463,30 @@ class MainActivity : ComponentActivity() {
             @Deprecated("Deprecated in Java")
             override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
+        fmIconCache[cacheKey] = drawable
+        return drawable
+    }
+
+    private fun navigateToFmDirectory(targetDir: File) {
+        fmLoadGeneration++
+        fmRenderRunnable?.let { historyHandler.removeCallbacks(it) }
+        fmRenderRunnable = null
+        if (fmMultiSelect) {
+            fmMultiSelect = false
+            fmSelectedKeys.clear()
+        }
+        hideFmActionBar()
+        fmCurrentDir = targetDir
+        if (::fmScroll.isInitialized) {
+            fmScroll.scrollTo(0, 0)
+        }
+
+        // 切换瞬间立即清空上一目录的残留视图（若有缓存则同步秒开，无缓存则先渲染干净的 ".." 首行）
+        val cacheKey = "${targetDir.canonicalPath}|$fmSortCol|$fmSortOrder"
+        val cached = fmDirCache[cacheKey]
+        fmAllFiles = cached ?: emptyList()
+        renderFileManagerList(showLoadingPlaceholder = (cached == null))
+        reloadFileManagerData()
     }
 
     private fun reloadFileManagerData() {
@@ -1451,6 +1495,7 @@ class MainActivity : ComponentActivity() {
         val col = fmSortCol
         val order = fmSortOrder
         val dir = fmCurrentDir
+        val gen = ++fmLoadGeneration
 
         if (::btnEmptyTrashTop.isInitialized) {
             // 使用 INVISIBLE 保留按钮占位高度，确保“文件”与“回收站”及“传输历史”的 Y 轴完全对齐
@@ -1469,17 +1514,22 @@ class MainActivity : ComponentActivity() {
             if (isTrash) {
                 val trashList = FileManagerRepository.listTrash(this@MainActivity, col, order)
                 runOnUiThread {
-                    if (fmIsTrashMode) {
+                    if (fmIsTrashMode && gen == fmLoadGeneration) {
                         fmAllTrash = trashList
                         renderFileManagerList()
                     }
                 }
             } else {
                 val fileList = FileManagerRepository.listDirectory(this@MainActivity, dir, col, order)
+                val cacheKey = "${dir.canonicalPath}|$col|$order"
                 runOnUiThread {
-                    if (!fmIsTrashMode) {
-                        fmAllFiles = fileList
-                        renderFileManagerList()
+                    if (!fmIsTrashMode && gen == fmLoadGeneration) {
+                        val previous = fmDirCache[cacheKey]
+                        fmDirCache[cacheKey] = fileList
+                        if (previous == null || previous != fileList || fmAllFiles.isEmpty()) {
+                            fmAllFiles = fileList
+                            renderFileManagerList()
+                        }
                     }
                 }
             }
@@ -1507,6 +1557,7 @@ class MainActivity : ComponentActivity() {
             .setPositiveButton("确定") { _, _ ->
                 val res = FileManagerRepository.renameItem(item, input.text.toString())
                 res.onSuccess {
+                    fmDirCache.clear()
                     showFmToast("重命名成功")
                     reloadFileManagerData()
                 }.onFailure { err ->
@@ -1773,6 +1824,7 @@ class MainActivity : ComponentActivity() {
                             Thread {
                                 val n = FileManagerRepository.moveToTrash(this@MainActivity, listOf(target))
                                 runOnUiThread {
+                                    fmDirCache.clear()
                                     if (n > 0) showFmToast("已移至回收站")
                                     reloadFileManagerData()
                                 }
@@ -1835,6 +1887,7 @@ class MainActivity : ComponentActivity() {
                         Thread {
                             val n = FileManagerRepository.moveToTrash(this@MainActivity, chosen)
                             runOnUiThread {
+                                fmDirCache.clear()
                                 if (n > 0) showFmToast("已将 $n 项移至回收站")
                                 reloadFileManagerData()
                             }
@@ -1944,6 +1997,7 @@ class MainActivity : ComponentActivity() {
         Thread {
             val res = FileManagerRepository.restoreFromTrash(this@MainActivity, targets)
             runOnUiThread {
+                fmDirCache.clear()
                 res.onSuccess { count ->
                     showFmToast("已成功还原 $count 项")
                     reloadFileManagerData()
@@ -1977,8 +2031,12 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun renderFileManagerList() {
+    private fun renderFileManagerList(showLoadingPlaceholder: Boolean = false) {
         if (!::fmListContainer.isInitialized) return
+        fmRenderRunnable?.let { historyHandler.removeCallbacks(it) }
+        fmRenderRunnable = null
+        val renderGen = fmLoadGeneration
+
         val night = isNightMode()
         val evenBg = if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
         val oddBg = if (night) 0xFF102A1A.toInt() else 0xFFEAF7EE.toInt()
@@ -2010,11 +2068,8 @@ class MainActivity : ComponentActivity() {
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(6) }
                     setOnClickListener {
-                        if (fmMultiSelect) exitFmMultiSelect()
-                        hideFmActionBar()
-                        fmCurrentDir.parentFile?.let {
-                            fmCurrentDir = it
-                            reloadFileManagerData()
+                        fmCurrentDir.parentFile?.let { parentDir ->
+                            navigateToFmDirectory(parentDir)
                         }
                     }
                 }
@@ -2052,7 +2107,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 visibleContent.addView(ImageView(this).apply {
-                    setImageDrawable(makeFileItemIconDrawable(isDirectory = true, fileName = "..", night = night))
+                    setImageDrawable(getCachedFileItemIconDrawable(isDirectory = true, extLower = "", night = night))
                     layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
                         rightMargin = dp(8)
                     }
@@ -2079,134 +2134,152 @@ class MainActivity : ComponentActivity() {
                 fmListContainer.addView(upRow)
             }
 
-            if (filtered.isEmpty() && !isSubDir) {
-                fmListContainer.addView(TextView(this).apply {
-                    text = if (kw.isNotEmpty()) "未找到匹配的文件" else "当前目录为空"
-                    textSize = 13f
-                    setTextColor(secondaryText)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(12), dp(28), dp(12), dp(28))
-                })
+            if (filtered.isEmpty()) {
+                if (!isSubDir && !showLoadingPlaceholder) {
+                    fmListContainer.addView(TextView(this).apply {
+                        text = if (kw.isNotEmpty()) "未找到匹配的文件" else "当前目录为空"
+                        textSize = 13f
+                        setTextColor(secondaryText)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(12), dp(28), dp(12), dp(28))
+                    })
+                }
                 return
             }
 
-            for (item in filtered) {
-                val rowBg = if (visualIndex % 2 == 0) evenBg else oddBg
-                visualIndex++
-                val key = item.file.absolutePath
-                val checked = fmSelectedKeys.contains(key)
+            fun appendFileBatch(startIdx: Int, batchSize: Int) {
+                if (renderGen != fmLoadGeneration || fmIsTrashMode) return
+                val endIdx = minOf(startIdx + batchSize, filtered.size)
+                for (i in startIdx until endIdx) {
+                    val item = filtered[i]
+                    val rowBg = if ((visualIndex + i) % 2 == 0) evenBg else oddBg
+                    val key = item.file.absolutePath
+                    val checked = fmSelectedKeys.contains(key)
 
-                lateinit var rowView: LinearLayout
-                rowView = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = makeRoundedBg(rowBg, borderColor, 8)
-                    setPadding(dp(12), dp(9), dp(8), dp(9))
-                    isClickable = true
-                    isLongClickable = true
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(6) }
+                    lateinit var rowView: LinearLayout
+                    rowView = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = makeRoundedBg(rowBg, borderColor, 8)
+                        setPadding(dp(12), dp(9), dp(8), dp(9))
+                        isClickable = true
+                        isLongClickable = true
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
 
-                    setOnClickListener {
-                        if (fmMultiSelect) {
-                            if (fmSelectedKeys.contains(key)) fmSelectedKeys.remove(key) else fmSelectedKeys.add(key)
+                        setOnClickListener {
+                            if (fmMultiSelect) {
+                                if (fmSelectedKeys.contains(key)) fmSelectedKeys.remove(key) else fmSelectedKeys.add(key)
+                                renderFileManagerList()
+                                openMultiFileActionBar(filtered)
+                            } else {
+                                hideFmActionBar()
+                                if (item.isDirectory) {
+                                    navigateToFmDirectory(item.file)
+                                } else {
+                                    showSendToPairedDevicesSheet(listOf(item))
+                                }
+                            }
+                        }
+                        setOnLongClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            if (!fmMultiSelect) {
+                                hideFmActionBar()
+                                fmMultiSelect = true
+                                fmSelectedKeys.clear()
+                            }
+                            fmSelectedKeys.add(key)
                             renderFileManagerList()
                             openMultiFileActionBar(filtered)
-                        } else {
-                            hideFmActionBar()
-                            if (item.isDirectory) {
-                                fmCurrentDir = item.file
-                                reloadFileManagerData()
-                            } else {
-                                showSendToPairedDevicesSheet(listOf(item))
-                            }
+                            true
                         }
                     }
-                    setOnLongClickListener {
-                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        if (!fmMultiSelect) {
-                            hideFmActionBar()
-                            fmMultiSelect = true
-                            fmSelectedKeys.clear()
+
+                    if (fmMultiSelect) {
+                        val cb = CheckBox(this).apply {
+                            isChecked = checked
+                            isClickable = false
+                            isFocusable = false
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { rightMargin = dp(6) }
                         }
-                        fmSelectedKeys.add(key)
-                        renderFileManagerList()
-                        openMultiFileActionBar(filtered)
-                        true
+                        rowView.addView(cb)
                     }
-                }
 
-                if (fmMultiSelect) {
-                    val cb = CheckBox(this).apply {
-                        isChecked = checked
-                        isClickable = false
-                        isFocusable = false
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { rightMargin = dp(6) }
+                    rowView.addView(ImageView(this).apply {
+                        setImageDrawable(getCachedFileItemIconDrawable(item.isDirectory, item.extLower, night))
+                        layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                            rightMargin = dp(8)
+                        }
+                    })
+
+                    val infoCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            rightMargin = dp(6)
+                        }
                     }
-                    rowView.addView(cb)
-                }
-
-                rowView.addView(ImageView(this).apply {
-                    setImageDrawable(makeFileItemIconDrawable(item.isDirectory, item.name, night))
-                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                        rightMargin = dp(8)
-                    }
-                })
-
-                val infoCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        rightMargin = dp(6)
-                    }
-                }
-                infoCol.addView(TextView(this).apply {
-                    text = item.name
-                    textSize = 14f
-                    setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
-                    setTextColor(primaryText)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                infoCol.addView(TextView(this).apply {
-                    val dateStr = FileManagerRepository.formatDateTime(item.lastModifiedMs)
-                    val sizeStr = if (item.isDirectory) "${item.childCount} 项" else FileManagerRepository.formatFileSize(item.byteSize)
-                    text = "$dateStr   ·   $sizeStr"
-                    textSize = 11.5f
-                    setTextColor(secondaryText)
-                    setPadding(0, dp(2), 0, 0)
-                })
-                rowView.addView(infoCol)
-
-                if (!fmMultiSelect) {
-                    val btnMore = TextView(this).apply {
-                        tag = "fm_more_btn"
-                        text = "..."
-                        textSize = 15f
-                        setTypeface(null, Typeface.BOLD)
+                    infoCol.addView(TextView(this).apply {
+                        text = item.name
+                        textSize = 14f
+                        setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
+                        setTextColor(primaryText)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    infoCol.addView(TextView(this).apply {
+                        val dateStr = item.formattedDate.ifEmpty { FileManagerRepository.formatDateTime(item.lastModifiedMs) }
+                        val sizeStr = item.formattedSize.ifEmpty {
+                            if (item.isDirectory) "${item.childCount} 项" else FileManagerRepository.formatFileSize(item.byteSize)
+                        }
+                        text = "$dateStr   ·   $sizeStr"
+                        textSize = 11.5f
                         setTextColor(secondaryText)
-                        includeFontPadding = false
-                        gravity = Gravity.CENTER
-                        layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-                        setOnClickListener {
-                            val isSameItemVisible = (fmActionSingleFile?.file?.absolutePath == item.file.absolutePath) &&
-                                ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
-                            if (isSameItemVisible) {
-                                hideFmActionBar()
-                            } else {
-                                openSingleFileActionBar(item, rowView)
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    rowView.addView(infoCol)
+
+                    if (!fmMultiSelect) {
+                        val btnMore = TextView(this).apply {
+                            tag = "fm_more_btn"
+                            text = "..."
+                            textSize = 15f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(secondaryText)
+                            includeFontPadding = false
+                            gravity = Gravity.CENTER
+                            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                            setOnClickListener {
+                                val isSameItemVisible = (fmActionSingleFile?.file?.absolutePath == item.file.absolutePath) &&
+                                    ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
+                                if (isSameItemVisible) {
+                                    hideFmActionBar()
+                                } else {
+                                    openSingleFileActionBar(item, rowView)
+                                }
                             }
                         }
+                        rowView.addView(btnMore)
                     }
-                    rowView.addView(btnMore)
+
+                    fmListContainer.addView(rowView)
                 }
 
-                fmListContainer.addView(rowView)
+                if (endIdx < filtered.size) {
+                    val nextTask = Runnable { appendFileBatch(endIdx, 45) }
+                    fmRenderRunnable = nextTask
+                    historyHandler.post(nextTask)
+                } else {
+                    fmRenderRunnable = null
+                }
             }
+
+            // 首帧立即渲染前 35 项（覆盖第 1 页和第 2 页），剩余项分批异步追加，消除主线程卡顿
+            appendFileBatch(0, 35)
         } else {
             // 回收站列表（同样为所有文件/文件夹显示左侧图标，文本严格左对齐）
             val filteredTrash = if (kw.isEmpty()) fmAllTrash else fmAllTrash.filter {
@@ -2225,98 +2298,113 @@ class MainActivity : ComponentActivity() {
                 return
             }
 
-            for ((idx, item) in filteredTrash.withIndex()) {
-                val rowBg = if (idx % 2 == 0) evenBg else oddBg
-                val checked = fmSelectedKeys.contains(item.trashId)
+            fun appendTrashBatch(startIdx: Int, batchSize: Int) {
+                if (renderGen != fmLoadGeneration || !fmIsTrashMode) return
+                val endIdx = minOf(startIdx + batchSize, filteredTrash.size)
+                for (idx in startIdx until endIdx) {
+                    val item = filteredTrash[idx]
+                    val rowBg = if (idx % 2 == 0) evenBg else oddBg
+                    val checked = fmSelectedKeys.contains(item.trashId)
 
-                lateinit var rowView: LinearLayout
-                rowView = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = makeRoundedBg(rowBg, borderColor, 8)
-                    setPadding(dp(12), dp(9), dp(12), dp(9))
-                    isClickable = true
-                    isLongClickable = true
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(6) }
+                    lateinit var rowView: LinearLayout
+                    rowView = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = makeRoundedBg(rowBg, borderColor, 8)
+                        setPadding(dp(12), dp(9), dp(12), dp(9))
+                        isClickable = true
+                        isLongClickable = true
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
 
-                    setOnClickListener {
-                        if (fmMultiSelect) {
-                            if (fmSelectedKeys.contains(item.trashId)) fmSelectedKeys.remove(item.trashId) else fmSelectedKeys.add(item.trashId)
-                            renderFileManagerList()
-                            openMultiTrashActionBar(filteredTrash)
-                        } else {
-                            val isSameVisible = (fmActionSingleTrash?.trashId == item.trashId) &&
-                                ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
-                            if (isSameVisible) {
-                                hideFmActionBar()
+                        setOnClickListener {
+                            if (fmMultiSelect) {
+                                if (fmSelectedKeys.contains(item.trashId)) fmSelectedKeys.remove(item.trashId) else fmSelectedKeys.add(item.trashId)
+                                renderFileManagerList()
+                                openMultiTrashActionBar(filteredTrash)
                             } else {
-                                openSingleTrashActionBar(item, rowView)
+                                val isSameVisible = (fmActionSingleTrash?.trashId == item.trashId) &&
+                                    ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
+                                if (isSameVisible) {
+                                    hideFmActionBar()
+                                } else {
+                                    openSingleTrashActionBar(item, rowView)
+                                }
                             }
                         }
-                    }
-                    setOnLongClickListener {
-                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        if (!fmMultiSelect) {
-                            hideFmActionBar()
-                            fmMultiSelect = true
-                            fmSelectedKeys.clear()
+                        setOnLongClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            if (!fmMultiSelect) {
+                                hideFmActionBar()
+                                fmMultiSelect = true
+                                fmSelectedKeys.clear()
+                            }
+                            fmSelectedKeys.add(item.trashId)
+                            renderFileManagerList()
+                            openMultiTrashActionBar(filteredTrash)
+                            true
                         }
-                        fmSelectedKeys.add(item.trashId)
-                        renderFileManagerList()
-                        openMultiTrashActionBar(filteredTrash)
-                        true
                     }
+
+                    if (fmMultiSelect) {
+                        val cb = CheckBox(this).apply {
+                            isChecked = checked
+                            isClickable = false
+                            isFocusable = false
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { rightMargin = dp(6) }
+                        }
+                        rowView.addView(cb)
+                    }
+
+                    rowView.addView(ImageView(this).apply {
+                        setImageDrawable(getCachedFileItemIconDrawable(item.isDirectory, item.extLower, night))
+                        layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                            rightMargin = dp(8)
+                        }
+                    })
+
+                    val infoCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    infoCol.addView(TextView(this).apply {
+                        text = item.name
+                        textSize = 14f
+                        setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
+                        setTextColor(primaryText)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    infoCol.addView(TextView(this).apply {
+                        val dateStr = item.formattedDate.ifEmpty { FileManagerRepository.formatDateTime(item.deletedAtMs) }
+                        val sizeStr = item.formattedSize.ifEmpty { FileManagerRepository.formatFileSize(item.byteSize) }
+                        text = "$dateStr   ·   $sizeStr   ·   原路径: ${item.originalRelativePath}"
+                        textSize = 11.5f
+                        setTextColor(secondaryText)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    rowView.addView(infoCol)
+
+                    fmListContainer.addView(rowView)
                 }
 
-                if (fmMultiSelect) {
-                    val cb = CheckBox(this).apply {
-                        isChecked = checked
-                        isClickable = false
-                        isFocusable = false
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { rightMargin = dp(6) }
-                    }
-                    rowView.addView(cb)
+                if (endIdx < filteredTrash.size) {
+                    val nextTask = Runnable { appendTrashBatch(endIdx, 45) }
+                    fmRenderRunnable = nextTask
+                    historyHandler.post(nextTask)
+                } else {
+                    fmRenderRunnable = null
                 }
-
-                rowView.addView(ImageView(this).apply {
-                    setImageDrawable(makeFileItemIconDrawable(item.isDirectory, item.name, night))
-                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                        rightMargin = dp(8)
-                    }
-                })
-
-                val infoCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                infoCol.addView(TextView(this).apply {
-                    text = item.name
-                    textSize = 14f
-                    setTypeface(null, if (item.isDirectory) Typeface.BOLD else Typeface.NORMAL)
-                    setTextColor(primaryText)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                infoCol.addView(TextView(this).apply {
-                    val dateStr = FileManagerRepository.formatDateTime(item.deletedAtMs)
-                    val sizeStr = FileManagerRepository.formatFileSize(item.byteSize)
-                    text = "$dateStr   ·   $sizeStr   ·   原路径: ${item.originalRelativePath}"
-                    textSize = 11.5f
-                    setTextColor(secondaryText)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(2), 0, 0)
-                })
-                rowView.addView(infoCol)
-
-                fmListContainer.addView(rowView)
             }
+
+            appendTrashBatch(0, 35)
         }
     }
 

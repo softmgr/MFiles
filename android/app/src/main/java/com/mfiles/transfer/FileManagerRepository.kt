@@ -21,7 +21,10 @@ data class ManagedFileItem(
     val lastModifiedMs: Long,
     val byteSize: Long,
     val childCount: Int = 0,
-    val contentUri: Uri? = null
+    val contentUri: Uri? = null,
+    val formattedDate: String = "",
+    val formattedSize: String = "",
+    val extLower: String = ""
 )
 
 data class TrashFileItem(
@@ -30,7 +33,10 @@ data class TrashFileItem(
     val originalRelativePath: String,
     val isDirectory: Boolean,
     val deletedAtMs: Long,
-    val byteSize: Long
+    val byteSize: Long,
+    val formattedDate: String = "",
+    val formattedSize: String = "",
+    val extLower: String = ""
 )
 
 object FileManagerRepository {
@@ -45,6 +51,12 @@ object FileManagerRepository {
     const val SORT_ORDER_NONE = 0
     const val SORT_ORDER_ASC = 1
     const val SORT_ORDER_DESC = 2
+
+    private val threadLocalDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat {
+            return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        }
+    }
 
     fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -102,20 +114,45 @@ object FileManagerRepository {
         val rawFiles = targetDir.listFiles()
         if (rawFiles != null) {
             for (f in rawFiles) {
-                if (f.name == TRASH_DIR_NAME) continue
+                val fname = f.name
+                if (fname == TRASH_DIR_NAME) continue
                 val isDir = f.isDirectory
                 val mod = f.lastModified()
+                val dateText = formatDateTime(mod)
                 if (isDir) {
-                    val count = f.listFiles()?.count { it.name != TRASH_DIR_NAME } ?: 0
-                    dirMap[f.name] = ManagedFileItem(f, f.name, true, mod, 0L, count, null)
+                    val count = f.list()?.count { it != TRASH_DIR_NAME } ?: 0
+                    dirMap[fname] = ManagedFileItem(
+                        file = f,
+                        name = fname,
+                        isDirectory = true,
+                        lastModifiedMs = mod,
+                        byteSize = 0L,
+                        childCount = count,
+                        contentUri = null,
+                        formattedDate = dateText,
+                        formattedSize = "$count 项",
+                        extLower = ""
+                    )
                 } else {
-                    fileMap[f.name] = ManagedFileItem(f, f.name, false, mod, f.length(), 0, null)
+                    val len = f.length()
+                    fileMap[fname] = ManagedFileItem(
+                        file = f,
+                        name = fname,
+                        isDirectory = false,
+                        lastModifiedMs = mod,
+                        byteSize = len,
+                        childCount = 0,
+                        contentUri = null,
+                        formattedDate = dateText,
+                        formattedSize = formatFileSize(len),
+                        extLower = fname.substringAfterLast('.', "").lowercase(Locale.US)
+                    )
                 }
             }
         }
 
-        // 2. Android 10+ 分区存储下补充检索 MediaStore 中的同目录外部文件与子目录
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // 2. 仅在 Android 10+ 未授予所有文件访问权限时，补充检索 MediaStore 中同目录的外部文件
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (!hasAllFilesAccess() || rawFiles == null)) {
             mergeMediaStoreEntries(context, rootDir, targetDir, dirMap, fileMap)
         }
 
@@ -133,7 +170,10 @@ object FileManagerRepository {
         }
 
         // 子目录永远排在文件上方
-        return dirs + files
+        val merged = ArrayList<ManagedFileItem>(dirs.size + files.size)
+        merged.addAll(dirs)
+        merged.addAll(files)
+        return merged
     }
 
     private fun mergeMediaStoreEntries(
@@ -160,12 +200,14 @@ object FileManagerRepository {
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.SIZE
         )
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf("$expectedRelPrefix%")
 
         val subDirChildSets = HashMap<String, HashSet<String>>()
 
         for (baseUri in urisToQuery) {
             try {
-                context.contentResolver.query(baseUri, projection, null, null, null)?.use { c ->
+                context.contentResolver.query(baseUri, projection, selection, selectionArgs, null)?.use { c ->
                     val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
                     val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                     val relIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
@@ -208,15 +250,19 @@ object FileManagerRepository {
                             val itemUri = if (rowId >= 0) ContentUris.withAppendedId(baseUri, rowId) else null
                             if (diskFile.exists() && diskFile.isDirectory) {
                                 if (!dirMap.containsKey(dispName)) {
+                                    val modMs = diskFile.lastModified()
                                     dirMap[dispName] = ManagedFileItem(
-                                        diskFile, dispName, true, diskFile.lastModified(), 0L, 0, itemUri
+                                        diskFile, dispName, true, modMs, 0L, 0, itemUri,
+                                        formatDateTime(modMs), "0 项", ""
                                     )
                                 }
                             } else if (!fileMap.containsKey(dispName)) {
                                 val modMs = if (diskFile.exists()) diskFile.lastModified() else modSec * 1000L
                                 val finalSize = if (diskFile.exists() && diskFile.length() > 0L) diskFile.length() else sizeVal
                                 fileMap[dispName] = ManagedFileItem(
-                                    diskFile, dispName, false, modMs, finalSize, 0, itemUri
+                                    diskFile, dispName, false, modMs, finalSize, 0, itemUri,
+                                    formatDateTime(modMs), formatFileSize(finalSize),
+                                    dispName.substringAfterLast('.', "").lowercase(Locale.US)
                                 )
                             } else if (fileMap[dispName]?.contentUri == null && itemUri != null) {
                                 val prev = fileMap[dispName]!!
@@ -230,14 +276,18 @@ object FileManagerRepository {
                                 val set = subDirChildSets.getOrPut(firstSeg) { HashSet() }
                                 set.add(restAfterCurrent.substringAfter('/') + "/" + dispName)
                                 if (!dirMap.containsKey(firstSeg)) {
+                                    val modMs = if (subDirFile.exists()) subDirFile.lastModified() else modSec * 1000L
                                     dirMap[firstSeg] = ManagedFileItem(
                                         subDirFile,
                                         firstSeg,
                                         true,
-                                        if (subDirFile.exists()) subDirFile.lastModified() else modSec * 1000L,
+                                        modMs,
                                         0L,
                                         set.size,
-                                        null
+                                        null,
+                                        formatDateTime(modMs),
+                                        "${set.size} 项",
+                                        ""
                                     )
                                 }
                             }
@@ -252,7 +302,10 @@ object FileManagerRepository {
         for ((dirName, children) in subDirChildSets) {
             val existing = dirMap[dirName]
             if (existing != null && existing.childCount == 0 && children.isNotEmpty()) {
-                dirMap[dirName] = existing.copy(childCount = children.size)
+                dirMap[dirName] = existing.copy(
+                    childCount = children.size,
+                    formattedSize = "${children.size} 项"
+                )
             }
         }
     }
@@ -321,6 +374,7 @@ object FileManagerRepository {
             val isDir = item.file.isDirectory
             val ok = moveFileOrDir(item.file, dest)
             if (ok) {
+                val nowMs = System.currentTimeMillis()
                 manifest.add(
                     0,
                     TrashFileItem(
@@ -328,8 +382,11 @@ object FileManagerRepository {
                         name = item.name,
                         originalRelativePath = relPath,
                         isDirectory = isDir,
-                        deletedAtMs = System.currentTimeMillis(),
-                        byteSize = sizeBytes
+                        deletedAtMs = nowMs,
+                        byteSize = sizeBytes,
+                        formattedDate = formatDateTime(nowMs),
+                        formattedSize = formatFileSize(sizeBytes),
+                        extLower = if (isDir) "" else item.name.substringAfterLast('.', "").lowercase(Locale.US)
                     )
                 )
                 movedCount++
@@ -469,17 +526,24 @@ object FileManagerRepository {
         if (!mf.exists()) return emptyList()
         return try {
             val arr = JSONArray(mf.readText(Charsets.UTF_8))
-            val out = mutableListOf<TrashFileItem>()
+            val out = ArrayList<TrashFileItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                val name = obj.getString("name")
+                val isDir = obj.optBoolean("isDirectory", false)
+                val delMs = obj.optLong("deletedAtMs", 0L)
+                val sz = obj.optLong("byteSize", 0L)
                 out.add(
                     TrashFileItem(
                         trashId = obj.getString("trashId"),
-                        name = obj.getString("name"),
+                        name = name,
                         originalRelativePath = obj.getString("originalRelativePath"),
-                        isDirectory = obj.optBoolean("isDirectory", false),
-                        deletedAtMs = obj.optLong("deletedAtMs", 0L),
-                        byteSize = obj.optLong("byteSize", 0L)
+                        isDirectory = isDir,
+                        deletedAtMs = delMs,
+                        byteSize = sz,
+                        formattedDate = formatDateTime(delMs),
+                        formattedSize = formatFileSize(sz),
+                        extLower = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.US)
                     )
                 )
             }
@@ -540,28 +604,38 @@ object FileManagerRepository {
     }
 
     fun formatDateTime(tsMs: Long): String {
-        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(tsMs))
+        val fmt = threadLocalDateFormat.get() ?: SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        return fmt.format(Date(tsMs))
     }
 
     // Filza 风格自然文件名排序（支持数字大小自然顺序与中文拼音/Unicode）
     fun naturalCompare(s1: String, s2: String): Int {
-        val a = s1.lowercase(Locale.getDefault())
-        val b = s2.lowercase(Locale.getDefault())
+        val len1 = s1.length
+        val len2 = s2.length
         var i = 0
         var j = 0
-        while (i < a.length && j < b.length) {
-            val c1 = a[i]
-            val c2 = b[j]
-            if (c1.isDigit() && c2.isDigit()) {
+        while (i < len1 && j < len2) {
+            val c1 = s1[i].lowercaseChar()
+            val c2 = s2[j].lowercaseChar()
+            if (c1 in '0'..'9' && c2 in '0'..'9') {
                 var end1 = i
-                while (end1 < a.length && a[end1].isDigit()) end1++
+                while (end1 < len1 && s1[end1] in '0'..'9') end1++
                 var end2 = j
-                while (end2 < b.length && b[end2].isDigit()) end2++
-                val num1 = a.substring(i, end1).trimStart('0')
-                val num2 = b.substring(j, end2).trimStart('0')
-                if (num1.length != num2.length) return num1.length.compareTo(num2.length)
-                val numCmp = num1.compareTo(num2)
-                if (numCmp != 0) return numCmp
+                while (end2 < len2 && s2[end2] in '0'..'9') end2++
+
+                var start1 = i
+                while (start1 < end1 && s1[start1] == '0') start1++
+                var start2 = j
+                while (start2 < end2 && s2[start2] == '0') start2++
+
+                val digits1 = end1 - start1
+                val digits2 = end2 - start2
+                if (digits1 != digits2) return digits1.compareTo(digits2)
+                for (k in 0 until digits1) {
+                    val d1 = s1[start1 + k]
+                    val d2 = s2[start2 + k]
+                    if (d1 != d2) return d1.compareTo(d2)
+                }
                 i = end1
                 j = end2
             } else {
@@ -570,6 +644,6 @@ object FileManagerRepository {
                 j++
             }
         }
-        return a.length.compareTo(b.length)
+        return len1.compareTo(len2)
     }
 }

@@ -11,6 +11,10 @@ struct ManagedFileItem: Identifiable, Hashable {
     let modifiedDate: Date
     let byteSize: Int64
     let childCount: Int
+    let formattedDate: String
+    let formattedSize: String
+    let symbolName: String
+    let symbolColor: Color
 }
 
 struct TrashFileItem: Identifiable, Codable, Hashable {
@@ -48,6 +52,14 @@ final class AppFileStorageService {
     static let shared = AppFileStorageService()
     static let trashDirName = ".mfiles_trash"
     private let manifestFileName = "manifest.json"
+
+    private static let dateFormatterLock = NSLock()
+    private static let sharedDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df
+    }()
 
     private init() {}
 
@@ -99,12 +111,41 @@ final class AppFileStorageService {
             let vals = try? u.resourceValues(forKeys: keys)
             let isDir = vals?.isDirectory ?? false
             let modDate = vals?.contentModificationDate ?? Date(timeIntervalSince1970: 0)
+            let dateText = Self.formatDate(modDate)
+            let sym = Self.sfSymbolInfo(isDirectory: isDir, fileName: name)
+
             if isDir {
                 let children = (try? fm.contentsOfDirectory(atPath: u.path))?.filter { $0 != Self.trashDirName && $0 != ".DS_Store" }.count ?? 0
-                dirs.append(ManagedFileItem(url: u, name: name, isDirectory: true, modifiedDate: modDate, byteSize: 0, childCount: children))
+                dirs.append(
+                    ManagedFileItem(
+                        url: u,
+                        name: name,
+                        isDirectory: true,
+                        modifiedDate: modDate,
+                        byteSize: 0,
+                        childCount: children,
+                        formattedDate: dateText,
+                        formattedSize: "\(children) 项",
+                        symbolName: sym.symbol,
+                        symbolColor: sym.color
+                    )
+                )
             } else {
                 let sz = Int64(vals?.fileSize ?? 0)
-                files.append(ManagedFileItem(url: u, name: name, isDirectory: false, modifiedDate: modDate, byteSize: sz, childCount: 0))
+                files.append(
+                    ManagedFileItem(
+                        url: u,
+                        name: name,
+                        isDirectory: false,
+                        modifiedDate: modDate,
+                        byteSize: sz,
+                        childCount: 0,
+                        formattedDate: dateText,
+                        formattedSize: Self.formatSize(sz),
+                        symbolName: sym.symbol,
+                        symbolColor: sym.color
+                    )
+                )
             }
         }
 
@@ -363,10 +404,9 @@ final class AppFileStorageService {
     }
 
     static func formatDate(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return df.string(from: date)
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        return sharedDateFormatter.string(from: date)
     }
 
     static func sfSymbolInfo(isDirectory: Bool, fileName: String) -> (symbol: String, color: Color) {
@@ -708,6 +748,9 @@ struct FileManagerTabView: View {
     @State private var currentDir: URL = AppFileStorageService.shared.rootDirectory
     @State private var allFiles: [ManagedFileItem] = []
     @State private var allTrash: [TrashFileItem] = []
+    @State private var dirCache: [String: [ManagedFileItem]] = [:]
+    @State private var loadGeneration: Int = 0
+    @State private var scrollTopTrigger: Int = 0
 
     @State private var searchText: String = ""
     @State private var debouncedQuery: String = ""
@@ -766,21 +809,49 @@ struct FileManagerTabView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: item)
     }
 
+    private func dirCacheKey(for dir: URL, col: FileSortColumn, order: FileSortOrder) -> String {
+        return "\(dir.standardizedFileURL.path)|\(col.rawValue)|\(order.rawValue)"
+    }
+
+    private func navigateToDirectory(_ targetDir: URL) {
+        exitMultiSelect()
+        let key = dirCacheKey(for: targetDir, col: sortColumn, order: sortOrder)
+        let cached = dirCache[key]
+        // 同步切换目录与列表（命中缓存直接展示，未命中立即清空旧列表），消除刷新残留帧
+        loadGeneration += 1
+        currentDir = targetDir
+        allFiles = cached ?? []
+        scrollTopTrigger += 1
+        reloadData()
+    }
+
     private func reloadData() {
         let trash = isTrashMode
         let col = sortColumn
         let order = sortOrder
         let dir = currentDir
+        loadGeneration += 1
+        let expectedGen = loadGeneration
+
         DispatchQueue.global(qos: .userInitiated).async {
             if trash {
                 let items = AppFileStorageService.shared.listTrash(sortColumn: col, sortOrder: order)
                 DispatchQueue.main.async {
-                    if self.isTrashMode { self.allTrash = items }
+                    if self.isTrashMode && self.loadGeneration == expectedGen {
+                        self.allTrash = items
+                    }
                 }
             } else {
                 let items = AppFileStorageService.shared.listDirectory(at: dir, sortColumn: col, sortOrder: order)
+                let key = "\(dir.standardizedFileURL.path)|\(col.rawValue)|\(order.rawValue)"
                 DispatchQueue.main.async {
-                    if !self.isTrashMode { self.allFiles = items }
+                    if !self.isTrashMode && self.loadGeneration == expectedGen {
+                        let prev = self.dirCache[key]
+                        self.dirCache[key] = items
+                        if prev != items || self.allFiles.isEmpty {
+                            self.allFiles = items
+                        }
+                    }
                 }
             }
         }
@@ -803,6 +874,12 @@ struct FileManagerTabView: View {
         }
         UserDefaults.standard.set(sortColumn.rawValue, forKey: Self.kSortColKey)
         UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.kSortOrderKey)
+        if !isTrashMode {
+            let key = dirCacheKey(for: currentDir, col: sortColumn, order: sortOrder)
+            if let cached = dirCache[key] {
+                allFiles = cached
+            }
+        }
         reloadData()
     }
 
@@ -839,6 +916,7 @@ struct FileManagerTabView: View {
             let result = AppFileStorageService.shared.renameItem(item, to: newName)
             switch result {
             case .success:
+                self.dirCache.removeAll()
                 self.showToast("重命名成功")
                 self.reloadData()
             case .failure(let err):
@@ -898,6 +976,7 @@ struct FileManagerTabView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let res = AppFileStorageService.shared.restoreFromTrash(items)
             DispatchQueue.main.async {
+                self.dirCache.removeAll()
                 switch res {
                 case .success(let count):
                     self.showToast("已成功还原 \(count) 项")
@@ -1060,274 +1139,278 @@ struct FileManagerTabView: View {
                     .cornerRadius(8)
                     .padding(.horizontal, 16)
 
-                    // 文件 / 回收站列表
-                    ScrollView(.vertical, showsIndicators: true) {
-                        VStack(spacing: 6) {
-                            ScrollOffsetObserver {
-                                if singleActionFile != nil || singleActionTrash != nil {
-                                    singleActionFile = nil
-                                    singleActionTrash = nil
-                                    activeToolbarGlobalRect = .zero
-                                }
-                            }
-                            .frame(height: 0)
-
-                            if !isTrashMode {
-                                let list = filteredFiles
-                                let showParentRow = isSubDirectory
-
-                                if showParentRow {
-                                    let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                                    ZStack(alignment: .leading) {
-                                        // 隐藏的等高参照骨架，保证“..”行高与普通文件/文件夹行逐像素一致
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text("..")
-                                                .font(.subheadline.weight(.semibold))
-                                                .lineLimit(1)
-                                            Text("0000-00-00 00:00:00")
-                                                .font(.caption2)
-                                                .lineLimit(1)
-                                        }
-                                        .opacity(0)
-                                        .accessibility(hidden: true)
-
-                                        HStack(alignment: .center, spacing: 8) {
-                                            Image(systemName: "folder.fill")
-                                                .font(.system(size: 15))
-                                                .foregroundColor(.accentColor)
-                                                .frame(width: 22, alignment: .center)
-
-                                            Text("..")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundColor(.primary)
-
-                                            Text("根目录 / \(rel)")
-                                                .font(.caption2)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(2)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(rowBackgroundColor(for: 0))
-                                    .cornerRadius(8)
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                    .overlay(
-                                        FileRowGestureBridge(
-                                            onTap: {
-                                                exitMultiSelect()
-                                                currentDir = currentDir.deletingLastPathComponent()
-                                                reloadData()
-                                            },
-                                            onLongPress: {}
-                                        )
-                                    )
-                                }
-
-                                if list.isEmpty && !showParentRow {
-                                    Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前目录为空" : "未找到匹配的文件")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 32)
-                                } else {
-                                    ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
-                                        let rowIdx = idx + (showParentRow ? 1 : 0)
-                                        let isChecked = selectedPaths.contains(item.id)
-                                        let iconInfo = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
-                                        let triggerLongPress = {
-                                            let gen = UIImpactFeedbackGenerator(style: .medium)
-                                            gen.impactOccurred()
-                                            if !isMultiSelect {
+                    // 文件 / 回收站列表（使用 LazyVStack 按需懒加载可见页及缓冲行，消除大目录卡顿）
+                    ScrollViewReader { scrollProxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(spacing: 6) {
+                                Color.clear
+                                    .frame(height: 0)
+                                    .id("FM_TOP_ANCHOR")
+                                    .background(
+                                        ScrollOffsetObserver {
+                                            if singleActionFile != nil || singleActionTrash != nil {
                                                 singleActionFile = nil
+                                                singleActionTrash = nil
                                                 activeToolbarGlobalRect = .zero
-                                                isMultiSelect = true
-                                                selectedPaths.removeAll()
                                             }
-                                            selectedPaths.insert(item.id)
                                         }
+                                    )
 
-                                        HStack(spacing: 8) {
-                                            if isMultiSelect {
-                                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                                    .font(.system(size: 19))
-                                                    .foregroundColor(isChecked ? .accentColor : .secondary)
-                                            }
+                                if !isTrashMode {
+                                    let list = filteredFiles
+                                    let showParentRow = isSubDirectory
 
-                                            Image(systemName: iconInfo.symbol)
-                                                .font(.system(size: 15))
-                                                .foregroundColor(iconInfo.color)
-                                                .frame(width: 22, alignment: .center)
-
+                                    if showParentRow {
+                                        let rel = AppFileStorageService.shared.relativePath(of: currentDir)
+                                        ZStack(alignment: .leading) {
+                                            // 隐藏的等高参照骨架，保证“..”行高与普通文件/文件夹行逐像素一致
                                             VStack(alignment: .leading, spacing: 4) {
-                                                Text(item.name)
-                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                    .foregroundColor(.primary)
+                                                Text("..")
+                                                    .font(.subheadline.weight(.semibold))
                                                     .lineLimit(1)
+                                                Text("0000-00-00 00:00:00")
+                                                    .font(.caption2)
+                                                    .lineLimit(1)
+                                            }
+                                            .opacity(0)
+                                            .accessibility(hidden: true)
 
-                                                let dateStr = AppFileStorageService.formatDate(item.modifiedDate)
-                                                let sizeStr = item.isDirectory ? "\(item.childCount) 项" : AppFileStorageService.formatSize(item.byteSize)
-                                                Text("\(dateStr)   ·   \(sizeStr)")
+                                            HStack(alignment: .center, spacing: 8) {
+                                                Image(systemName: "folder.fill")
+                                                    .font(.system(size: 15))
+                                                    .foregroundColor(.accentColor)
+                                                    .frame(width: 22, alignment: .center)
+
+                                                Text("..")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(.primary)
+
+                                                Text("根目录 / \(rel)")
                                                     .font(.caption2)
                                                     .foregroundColor(.secondary)
-                                                    .lineLimit(1)
+                                                    .lineLimit(2)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
                                             }
-                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                        .padding(.leading, 12)
-                                        .padding(.trailing, isMultiSelect ? 12 : 44)
+                                        .padding(.horizontal, 12)
                                         .padding(.vertical, 9)
-                                        .background(rowBackgroundColor(for: rowIdx))
+                                        .background(rowBackgroundColor(for: 0))
                                         .cornerRadius(8)
                                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
                                         .overlay(
                                             FileRowGestureBridge(
                                                 onTap: {
-                                                    if isMultiSelect {
-                                                        if selectedPaths.contains(item.id) {
-                                                            selectedPaths.remove(item.id)
-                                                        } else {
-                                                            selectedPaths.insert(item.id)
-                                                        }
-                                                    } else if singleActionFile != nil {
-                                                        singleActionFile = nil
-                                                        activeToolbarGlobalRect = .zero
-                                                    } else {
-                                                        if item.isDirectory {
-                                                            currentDir = item.url
-                                                            reloadData()
-                                                        } else {
-                                                            triggerSendItems([item])
-                                                        }
-                                                    }
+                                                    navigateToDirectory(currentDir.deletingLastPathComponent())
                                                 },
-                                                onLongPress: triggerLongPress
+                                                onLongPress: {}
                                             )
                                         )
-                                        .overlay(
-                                            GeometryReader { rowGeo in
-                                                HStack {
-                                                    Spacer()
-                                                    if !isMultiSelect {
-                                                        Button {
-                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
-                                                            if singleActionFile?.id == item.id {
-                                                                singleActionFile = nil
-                                                                activeToolbarGlobalRect = .zero
-                                                            } else {
-                                                                singleActionAnchorRect = rect
-                                                                singleActionFile = item
-                                                            }
-                                                        } label: {
-                                                            Text("...")
-                                                                .font(.system(size: 16, weight: .bold))
-                                                                .foregroundColor(.secondary)
-                                                                .frame(width: 40, height: 38)
-                                                                .contentShape(Rectangle())
-                                                        }
-                                                        .buttonStyle(PlainButtonStyle())
-                                                        .simultaneousGesture(
-                                                            LongPressGesture(minimumDuration: 0.45)
-                                                                .onEnded { _ in
-                                                                    triggerLongPress()
-                                                                }
-                                                        )
-                                                    }
-                                                }
-                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                                .padding(.trailing, 4)
-                                            }
-                                        )
                                     }
-                                }
-                            } else {
-                                // 回收站列表（同样显示文件类型图标，不显示右侧 ... 按钮）
-                                let trashList = filteredTrash
-                                if trashList.isEmpty {
-                                    Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 32)
-                                } else {
-                                    ForEach(Array(trashList.enumerated()), id: \.element.id) { idx, item in
-                                        let isChecked = selectedPaths.contains(item.trashId)
-                                        let iconInfo = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
-                                        HStack(spacing: 8) {
-                                            if isMultiSelect {
-                                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                                    .font(.system(size: 19))
-                                                    .foregroundColor(isChecked ? .accentColor : .secondary)
+
+                                    if list.isEmpty && !showParentRow {
+                                        Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前目录为空" : "未找到匹配的文件")
+                                            .font(.footnote)
+                                            .foregroundColor(.secondary)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 32)
+                                    } else {
+                                        ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
+                                            let rowIdx = idx + (showParentRow ? 1 : 0)
+                                            let isChecked = selectedPaths.contains(item.id)
+                                            let triggerLongPress = {
+                                                let gen = UIImpactFeedbackGenerator(style: .medium)
+                                                gen.impactOccurred()
+                                                if !isMultiSelect {
+                                                    singleActionFile = nil
+                                                    activeToolbarGlobalRect = .zero
+                                                    isMultiSelect = true
+                                                    selectedPaths.removeAll()
+                                                }
+                                                selectedPaths.insert(item.id)
                                             }
 
-                                            Image(systemName: iconInfo.symbol)
-                                                .font(.system(size: 15))
-                                                .foregroundColor(iconInfo.color)
-                                                .frame(width: 22, alignment: .center)
+                                            HStack(spacing: 8) {
+                                                if isMultiSelect {
+                                                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                                        .font(.system(size: 19))
+                                                        .foregroundColor(isChecked ? .accentColor : .secondary)
+                                                }
 
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(item.name)
-                                                    .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                    .foregroundColor(.primary)
-                                                    .lineLimit(1)
+                                                Image(systemName: item.symbolName)
+                                                    .font(.system(size: 15))
+                                                    .foregroundColor(item.symbolColor)
+                                                    .frame(width: 22, alignment: .center)
 
-                                                let dateStr = AppFileStorageService.formatDate(Date(timeIntervalSince1970: Double(item.deletedAtMs) / 1000.0))
-                                                let sizeStr = AppFileStorageService.formatSize(item.byteSize)
-                                                Text("\(dateStr)   ·   \(sizeStr)   ·   原路径: \(item.originalRelativePath)")
-                                                    .font(.caption2)
-                                                    .foregroundColor(.secondary)
-                                                    .lineLimit(1)
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(item.name)
+                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                        .foregroundColor(.primary)
+                                                        .lineLimit(1)
+
+                                                    Text("\(item.formattedDate)   ·   \(item.formattedSize)")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                             }
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
-                                        .background(rowBackgroundColor(for: idx))
-                                        .cornerRadius(8)
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                        .overlay(
-                                            GeometryReader { rowGeo in
+                                            .padding(.leading, 12)
+                                            .padding(.trailing, isMultiSelect ? 12 : 44)
+                                            .padding(.vertical, 9)
+                                            .background(rowBackgroundColor(for: rowIdx))
+                                            .cornerRadius(8)
+                                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
+                                            .overlay(
                                                 FileRowGestureBridge(
                                                     onTap: {
                                                         if isMultiSelect {
-                                                            if selectedPaths.contains(item.trashId) {
-                                                                selectedPaths.remove(item.trashId)
+                                                            if selectedPaths.contains(item.id) {
+                                                                selectedPaths.remove(item.id)
                                                             } else {
-                                                                selectedPaths.insert(item.trashId)
+                                                                selectedPaths.insert(item.id)
                                                             }
+                                                        } else if singleActionFile != nil {
+                                                            singleActionFile = nil
+                                                            activeToolbarGlobalRect = .zero
                                                         } else {
-                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
-                                                            if singleActionTrash?.trashId == item.trashId {
-                                                                singleActionTrash = nil
-                                                                activeToolbarGlobalRect = .zero
+                                                            if item.isDirectory {
+                                                                navigateToDirectory(item.url)
                                                             } else {
-                                                                singleActionAnchorRect = rect
-                                                                singleActionTrash = item
+                                                                triggerSendItems([item])
                                                             }
                                                         }
                                                     },
-                                                    onLongPress: {
-                                                        let gen = UIImpactFeedbackGenerator(style: .medium)
-                                                        gen.impactOccurred()
-                                                        if !isMultiSelect {
-                                                            singleActionTrash = nil
-                                                            activeToolbarGlobalRect = .zero
-                                                            isMultiSelect = true
-                                                            selectedPaths.removeAll()
-                                                        }
-                                                        selectedPaths.insert(item.trashId)
-                                                    }
+                                                    onLongPress: triggerLongPress
                                                 )
+                                            )
+                                            .overlay(
+                                                GeometryReader { rowGeo in
+                                                    HStack {
+                                                        Spacer()
+                                                        if !isMultiSelect {
+                                                            Button {
+                                                                let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                                if singleActionFile?.id == item.id {
+                                                                    singleActionFile = nil
+                                                                    activeToolbarGlobalRect = .zero
+                                                                } else {
+                                                                    singleActionAnchorRect = rect
+                                                                    singleActionFile = item
+                                                                }
+                                                            } label: {
+                                                                Text("...")
+                                                                    .font(.system(size: 16, weight: .bold))
+                                                                    .foregroundColor(.secondary)
+                                                                    .frame(width: 40, height: 38)
+                                                                    .contentShape(Rectangle())
+                                                            }
+                                                            .buttonStyle(PlainButtonStyle())
+                                                            .simultaneousGesture(
+                                                                LongPressGesture(minimumDuration: 0.45)
+                                                                    .onEnded { _ in
+                                                                        triggerLongPress()
+                                                                    }
+                                                            )
+                                                        }
+                                                    }
+                                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                                    .padding(.trailing, 4)
+                                                }
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    // 回收站列表（同样使用 LazyVStack 懒加载）
+                                    let trashList = filteredTrash
+                                    if trashList.isEmpty {
+                                        Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
+                                            .font(.footnote)
+                                            .foregroundColor(.secondary)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 32)
+                                    } else {
+                                        ForEach(Array(trashList.enumerated()), id: \.element.id) { idx, item in
+                                            let isChecked = selectedPaths.contains(item.trashId)
+                                            let iconInfo = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
+                                            let dateStr = AppFileStorageService.formatDate(Date(timeIntervalSince1970: Double(item.deletedAtMs) / 1000.0))
+                                            let sizeStr = AppFileStorageService.formatSize(item.byteSize)
+
+                                            HStack(spacing: 8) {
+                                                if isMultiSelect {
+                                                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                                        .font(.system(size: 19))
+                                                        .foregroundColor(isChecked ? .accentColor : .secondary)
+                                                }
+
+                                                Image(systemName: iconInfo.symbol)
+                                                    .font(.system(size: 15))
+                                                    .foregroundColor(iconInfo.color)
+                                                    .frame(width: 22, alignment: .center)
+
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(item.name)
+                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                        .foregroundColor(.primary)
+                                                        .lineLimit(1)
+
+                                                    Text("\(dateStr)   ·   \(sizeStr)   ·   原路径: \(item.originalRelativePath)")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                             }
-                                        )
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(rowBackgroundColor(for: idx))
+                                            .cornerRadius(8)
+                                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
+                                            .overlay(
+                                                GeometryReader { rowGeo in
+                                                    FileRowGestureBridge(
+                                                        onTap: {
+                                                            if isMultiSelect {
+                                                                if selectedPaths.contains(item.trashId) {
+                                                                    selectedPaths.remove(item.trashId)
+                                                                } else {
+                                                                    selectedPaths.insert(item.trashId)
+                                                                }
+                                                            } else {
+                                                                let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                                if singleActionTrash?.trashId == item.trashId {
+                                                                    singleActionTrash = nil
+                                                                    activeToolbarGlobalRect = .zero
+                                                                } else {
+                                                                    singleActionAnchorRect = rect
+                                                                    singleActionTrash = item
+                                                                }
+                                                            }
+                                                        },
+                                                        onLongPress: {
+                                                            let gen = UIImpactFeedbackGenerator(style: .medium)
+                                                            gen.impactOccurred()
+                                                            if !isMultiSelect {
+                                                                singleActionTrash = nil
+                                                                activeToolbarGlobalRect = .zero
+                                                                isMultiSelect = true
+                                                                selectedPaths.removeAll()
+                                                            }
+                                                            selectedPaths.insert(item.trashId)
+                                                        }
+                                                    )
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 128)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 128)
+                        .onChange(of: scrollTopTrigger) { _ in
+                            scrollProxy.scrollTo("FM_TOP_ANCHOR", anchor: .top)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1355,6 +1438,7 @@ struct FileManagerTabView: View {
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     let n = AppFileStorageService.shared.moveToTrash(chosen)
                                     DispatchQueue.main.async {
+                                        self.dirCache.removeAll()
                                         if n > 0 { self.showToast("已将 \(n) 项移至回收站") }
                                         self.reloadData()
                                     }
@@ -1392,6 +1476,7 @@ struct FileManagerTabView: View {
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let n = AppFileStorageService.shared.moveToTrash([target])
                                 DispatchQueue.main.async {
+                                    self.dirCache.removeAll()
                                     if n > 0 { self.showToast("已移至回收站") }
                                     self.reloadData()
                                 }
@@ -1526,6 +1611,7 @@ struct FileManagerTabView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: HistoryDatabase.didChangeNotification)) { _ in
+            dirCache.removeAll()
             reloadData()
         }
     }
