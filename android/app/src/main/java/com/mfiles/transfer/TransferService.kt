@@ -1193,7 +1193,6 @@ class TransferService : Service() {
                         text = text
                     )
                     triggerHaptic()
-                    wakeScreenOnce()
                     val charCount = text.codePointCount(0, text.length)
                     log("已接收来自 ${tempSess.info.name} 的剪贴板（$charCount 字符）")
                 }
@@ -1209,7 +1208,6 @@ class TransferService : Service() {
                         tempSess.recvDoneBytes = 0L
                         tempSess.recvFileIndex = -1
                         setTransferWakeLocks(true)
-                        wakeScreenOnce()
                         log("正在接收 ${tempSess.info.ip} 发送的 $fileCount 个文件 ...")
                     }
                 }
@@ -1291,7 +1289,6 @@ class TransferService : Service() {
                         setTransferWakeLocks(false)
                         onProgressUpdated?.invoke(ProgressState(false, false, "接收完成", 100))
                         triggerHaptic()
-                        wakeScreenOnce()
                     }
                 }
                 0x07 -> {

@@ -682,22 +682,34 @@ namespace {
         OpenTargetSelectionDialog();
     }
 
-    // ==================== 2. 传送进度条窗口（支持中止 + DPI 缩放） ====================
-    constexpr int IDC_PROG_LABEL = 401;
-    constexpr int IDC_PROG_BAR   = 402;
-    constexpr int IDC_PROG_STAT  = 403;
-    constexpr int IDC_PROG_ABORT = 404;
+    // ==================== 2. 传送进度条窗口（支持中止 + DPI 缩放 + 传输期间防息屏休眠） ====================
+    constexpr int IDC_PROG_LABEL      = 401;
+    constexpr int IDC_PROG_BAR        = 402;
+    constexpr int IDC_PROG_STAT       = 403;
+    constexpr int IDC_PROG_ABORT      = 404;
+    constexpr UINT_PTR IDT_PROG_AWAKE = 405;
     HFONT g_hProgFont = nullptr;
+
+    void SetTransferDisplayKeepAwake(bool keepAwake) {
+        if (keepAwake) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        } else {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
 
     void RefreshProgressUI() {
         auto snap = NetworkEngine::Instance().GetProgress();
         if (!snap.active) {
+            SetTransferDisplayKeepAwake(false);
             if (g_hProgressWnd && IsWindow(g_hProgressWnd)) {
                 DestroyWindow(g_hProgressWnd);
                 g_hProgressWnd = nullptr;
             }
             return;
         }
+        SetTransferDisplayKeepAwake(true);
+
         std::wstring winTitle = (snap.isSending ? L"传送门 - 正在发送至 " : L"传送门 - 正在接收自 ") +
             Utf8ToWide(snap.peerName);
         if (!g_hProgressWnd || !IsWindow(g_hProgressWnd)) {
@@ -764,8 +776,16 @@ namespace {
                 DpiScale(416, dpi), DpiScale(98, dpi), DpiScale(90, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PROG_ABORT), g_hInst, nullptr);
             ApplyFontToChildren(hwnd, g_hProgFont);
+            SetTransferDisplayKeepAwake(true);
+            SetTimer(hwnd, IDT_PROG_AWAKE, 15000, nullptr);
             return 0;
         }
+        case WM_TIMER:
+            if (wParam == IDT_PROG_AWAKE) {
+                SetTransferDisplayKeepAwake(true);
+                return 0;
+            }
+            break;
         case WM_COMMAND:
             if (LOWORD(wParam) == IDC_PROG_ABORT) {
                 NetworkEngine::Instance().AbortCurrentTransfer();
@@ -776,6 +796,8 @@ namespace {
             }
             return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, IDT_PROG_AWAKE);
+            SetTransferDisplayKeepAwake(false);
             g_hProgressWnd = nullptr;
             return 0;
         }

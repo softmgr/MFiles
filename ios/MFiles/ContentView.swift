@@ -1474,6 +1474,10 @@ struct ContentView: View {
         presenter.present(alert, animated: true, completion: nil)
     }
 
+    private func updateIdleTimerState() {
+        UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn || mgr.isTransferring
+    }
+
     var body: some View {
         ZStack {
             NativeMainTabContainer(selectedTab: $uiState.selectedTab)
@@ -1551,7 +1555,7 @@ struct ContentView: View {
         }
         .onAppear {
             uiState.portInput = String(mgr.listenPort)
-            UIApplication.shared.isIdleTimerDisabled = mgr.keepScreenOn
+            updateIdleTimerState()
             mgr.refreshLocalNetworkInfoIfNeeded()
             syncInputsWithConnectionState()
             if !uiState.hasCheckedLcOnLaunch {
@@ -1564,8 +1568,11 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: mgr.keepScreenOn) { newVal in
-            UIApplication.shared.isIdleTimerDisabled = newVal
+        .onChange(of: mgr.keepScreenOn) { _ in
+            updateIdleTimerState()
+        }
+        .onChange(of: mgr.isTransferring) { _ in
+            updateIdleTimerState()
         }
         .onChange(of: mgr.savedPeers) { _ in
             if activeConnectedPeers.isEmpty {
@@ -2642,7 +2649,7 @@ struct QrScannerSheet: View {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = TransferManager.shared.keepScreenOn
+            UIApplication.shared.isIdleTimerDisabled = TransferManager.shared.keepScreenOn || TransferManager.shared.isTransferring
         }
     }
 

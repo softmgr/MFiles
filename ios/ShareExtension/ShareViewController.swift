@@ -10,6 +10,11 @@ import Darwin
     func open(_ url: URL, options: [UIApplication.OpenExternalURLOptionsKey: Any], completionHandler completion: ((Bool) -> Void)?)
 }
 
+@objc private protocol IdleTimerControllingApplication {
+    @objc(setIdleTimerDisabled:)
+    func setIdleTimerDisabled(_ disabled: Bool)
+}
+
 private struct SharedPeerItem: Codable, Hashable {
     let deviceId: String
     var name: String
@@ -156,6 +161,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        setExtensionIdleTimerDisabled(false)
         stopLanDiscovery()
         cancelActiveTransferTransport()
         cleanupStagingDirectory()
@@ -165,6 +171,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isBeingDismissed || isMovingFromParent {
+            setExtensionIdleTimerDisabled(false)
             cleanupStagingDirectory()
             cleanupExtensionTempDirectory()
         }
@@ -186,11 +193,39 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         }
     }
 
+    private func setExtensionIdleTimerDisabled(_ disabled: Bool) {
+        let apply = {
+            let selector = #selector(IdleTimerControllingApplication.setIdleTimerDisabled(_:))
+            if let appClass = NSClassFromString("UIApplication") as? NSObject.Type,
+               appClass.responds(to: NSSelectorFromString("sharedApplication")),
+               let sharedApp = appClass.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? AnyObject,
+               sharedApp.responds(to: selector) {
+                sharedApp.setIdleTimerDisabled(disabled)
+                return
+            }
+            var responder: UIResponder? = self
+            while let current = responder {
+                if current.responds(to: selector), let app = current as? AnyObject {
+                    app.setIdleTimerDisabled(disabled)
+                    return
+                }
+                responder = current.next
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     private func setBusyState(_ busy: Bool) {
         isBusy = busy
+        setExtensionIdleTimerDisabled(busy)
     }
 
     deinit {
+        setExtensionIdleTimerDisabled(false)
         stopLanDiscovery()
         cancelActiveTransferTransport()
         cleanupStagingDirectory()
@@ -1804,6 +1839,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         guard !isBusy else { return }
         isFinished = true
         isSendAborted = true
+        setExtensionIdleTimerDisabled(false)
         stopLanDiscovery()
         cancelActiveTransferTransport()
         cleanupStagingDirectory()
@@ -1812,6 +1848,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func completeExtension() {
+        setExtensionIdleTimerDisabled(false)
         stopLanDiscovery()
         cleanupStagingDirectory()
         cleanupExtensionTempDirectory()

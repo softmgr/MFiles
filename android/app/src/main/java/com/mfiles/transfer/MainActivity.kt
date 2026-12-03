@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvPairCode: TextView
     private lateinit var btnScan: ImageButton
     private var keepScreenOn = false
+    private var isTransferringActive = false
+    private var reopenScannerOnGalleryCancel = false
+    private var scannerHadCamera = false
     private lateinit var etIp: EditText
     private lateinit var etCode: EditText
     private lateinit var btnConnect: Button
@@ -153,22 +156,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // 直接调用系统相册 App（MediaStore Images）选图
+    // 直接调用系统相册 App（MediaStore Images）选图；若未选择或未识别到二维码则返回扫码界面
     private val galleryPickerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        if (res.resultCode != Activity.RESULT_OK) return@registerForActivityResult
-        val uri = res.data?.data ?: return@registerForActivityResult
+        val shouldReopen = reopenScannerOnGalleryCancel
+        reopenScannerOnGalleryCancel = false
+
+        if (res.resultCode != Activity.RESULT_OK || res.data?.data == null) {
+            if (shouldReopen) {
+                showQrScannerDialog(withCamera = scannerHadCamera)
+            }
+            return@registerForActivityResult
+        }
+
+        val uri = res.data?.data!!
         try {
             val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
             if (bmp != null) {
                 val raw = QrCodeHelper.decodeFromBitmap(bmp)
                 if (raw != null) {
                     handleScannedQrText(raw)
+                    return@registerForActivityResult
                 } else {
                     appendLog("所选图片中未检测到有效二维码")
+                    if (shouldReopen) {
+                        showQrScannerDialog(withCamera = scannerHadCamera, initialHint = "所选图片中未检测到有效二维码，请重新扫码或选图")
+                    }
+                    return@registerForActivityResult
                 }
             }
         } catch (e: Exception) {
             appendLog("读取相册图片失败：${e.message}")
+        }
+
+        if (shouldReopen) {
+            showQrScannerDialog(withCamera = scannerHadCamera)
         }
     }
 
@@ -205,6 +226,14 @@ class MainActivity : ComponentActivity() {
         scheduleBgSwitchRefresh()
     }
 
+    private fun updateKeepScreenOnFlag() {
+        if (keepScreenOn || isTransferringActive) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as TransferService.LocalBinder).getService()
@@ -220,6 +249,8 @@ class MainActivity : ComponentActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             bound = false
             service = null
+            isTransferringActive = false
+            updateKeepScreenOnFlag()
         }
     }
 
@@ -246,9 +277,7 @@ class MainActivity : ComponentActivity() {
 
         val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
         keepScreenOn = prefs.getBoolean("keep_screen_on", false)
-        if (keepScreenOn) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        updateKeepScreenOnFlag()
 
         val savedHistCat = prefs.getInt("history_selected_category", HistoryDatabase.CATEGORY_FILE)
         historyCategory = if (savedHistCat == HistoryDatabase.CATEGORY_CLIPBOARD) {
@@ -3523,11 +3552,7 @@ class MainActivity : ComponentActivity() {
                     else (if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt())
                 )
                 keepThumb.translationX = if (keepScreenOn) dp(18).toFloat() else 0f
-                if (keepScreenOn) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
+                updateKeepScreenOnFlag()
             }
         }
 
@@ -3694,6 +3719,8 @@ class MainActivity : ComponentActivity() {
                 progressHideToken++
                 val token = progressHideToken
                 if (state.active) {
+                    isTransferringActive = true
+                    updateKeepScreenOnFlag()
                     progressLayout.visibility = View.VISIBLE
                     mainScroll.setPadding(0, 0, 0, dp(188))
                     tvProgress.text = "${state.label} (${state.percent}%)"
@@ -3701,6 +3728,8 @@ class MainActivity : ComponentActivity() {
                     btnAbortTransfer.isEnabled = true
                     btnAbortTransfer.alpha = 1.0f
                 } else if (state.percent >= 100) {
+                    isTransferringActive = true
+                    updateKeepScreenOnFlag()
                     progressLayout.visibility = View.VISIBLE
                     mainScroll.setPadding(0, 0, 0, dp(188))
                     tvProgress.text = "${state.label} (100%)"
@@ -3709,6 +3738,8 @@ class MainActivity : ComponentActivity() {
                     btnAbortTransfer.alpha = 0.45f
                     progressLayout.postDelayed({
                         if (progressHideToken == token) {
+                            isTransferringActive = false
+                            updateKeepScreenOnFlag()
                             progressLayout.visibility = View.GONE
                             mainScroll.setPadding(0, 0, 0, dp(84))
                             btnAbortTransfer.isEnabled = true
@@ -3716,6 +3747,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }, 120L)
                 } else {
+                    isTransferringActive = false
+                    updateKeepScreenOnFlag()
                     progressLayout.visibility = View.GONE
                     mainScroll.setPadding(0, 0, 0, dp(84))
                     btnAbortTransfer.isEnabled = true
@@ -4151,6 +4184,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openSystemGalleryPicker() {
+        scannerHadCamera = (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+        reopenScannerOnGalleryCancel = true
         closeCameraResources()
         activeScannerDialog?.dismiss()
         activeScannerDialog = null
@@ -4160,8 +4195,13 @@ class MainActivity : ComponentActivity() {
         try {
             galleryPickerLauncher.launch(pickIntent)
         } catch (_: Exception) {
-            val fallback = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
-            galleryPickerLauncher.launch(fallback)
+            try {
+                val fallback = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
+                galleryPickerLauncher.launch(fallback)
+            } catch (_: Exception) {
+                reopenScannerOnGalleryCancel = false
+                showQrScannerDialog(withCamera = scannerHadCamera)
+            }
         }
     }
 
@@ -4182,7 +4222,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showQrScannerDialog(withCamera: Boolean) {
+    private fun showQrScannerDialog(withCamera: Boolean, initialHint: String? = null) {
         closeCameraResources()
         torchEnabled = false
 
@@ -4216,8 +4256,11 @@ class MainActivity : ComponentActivity() {
 
         // 顶部提示文字
         val tvHint = TextView(this).apply {
-            text = if (withCamera) "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
-                   else "请点击右下角“从相册选择”选取二维码图片"
+            text = initialHint ?: if (withCamera) {
+                "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
+            } else {
+                "请点击右下角“从相册选择”选取二维码图片"
+            }
             textSize = 13f
             setTextColor(Color.WHITE)
             setBackgroundColor(0x99000000.toInt())
