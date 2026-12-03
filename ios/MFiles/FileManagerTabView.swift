@@ -1246,6 +1246,10 @@ struct FileManagerTabView: View {
     }
 
     private func confirmEmptyTrash() {
+        if allTrash.isEmpty {
+            showToast("回收站已经是空的")
+            return
+        }
         guard let presenter = TopVCNavigator.topMostViewController() else { return }
         let alert = UIAlertController(
             title: "清空回收站",
@@ -1463,7 +1467,7 @@ struct FileManagerTabView: View {
                 .cornerRadius(8)
                 .padding(.horizontal, 16)
 
-                // 文件 / 回收站列表（原生 UITableView 固定行高虚拟化，彻底消除顶部下拉回弹抽搐）
+                // 文件 / 回收站列表（卡片左右内边距为 16pt）
                 FileListTableView(
                     isTrashMode: isTrashMode,
                     showParentRow: !isTrashMode && isSubDirectory,
@@ -1552,7 +1556,7 @@ struct FileManagerTabView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
 
-            // 浮动操作工具栏：单行操作时放在当前文件下方；多选状态放在底部导航栏上方
+            // 浮动操作工具栏：水平边距设为 6pt（列表卡片为 16pt），使工具栏整体比文件列表宽 20pt，层次更分明
             if !isTrashMode && isMultiSelect {
                 VStack {
                     Spacer()
@@ -1593,7 +1597,7 @@ struct FileManagerTabView: View {
                             exitMultiSelect()
                         })
                     ])
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 6)
                     .padding(.bottom, 64)
                 }
             } else if !isTrashMode, let target = singleActionFile {
@@ -1631,7 +1635,7 @@ struct FileManagerTabView: View {
                         activeToolbarGlobalRect = .zero
                     })
                 ], trackGlobalFrame: true)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 6)
                 .padding(.top, topOffset)
             } else if isTrashMode && isMultiSelect {
                 VStack {
@@ -1656,7 +1660,7 @@ struct FileManagerTabView: View {
                             exitMultiSelect()
                         })
                     ])
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 6)
                     .padding(.bottom, 64)
                 }
             } else if isTrashMode, let target = singleActionTrash {
@@ -1682,7 +1686,7 @@ struct FileManagerTabView: View {
                         activeToolbarGlobalRect = .zero
                     })
                 ], trackGlobalFrame: true)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 6)
                 .padding(.top, topOffset)
             }
 
@@ -1769,6 +1773,7 @@ struct FileManagerTabView: View {
 
     @ViewBuilder
     private func floatingActionToolbar(items: [(String, Bool, () -> Void)], trackGlobalFrame: Bool = false) -> some View {
+        let isDark = (colorScheme == .dark)
         HStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { idx, entry in
                 Button(action: entry.2) {
@@ -1785,13 +1790,13 @@ struct FileManagerTabView: View {
                 }
             }
         }
-        .background(Color(.secondarySystemBackground))
+        .background(isDark ? Color(red: 0.17, green: 0.17, blue: 0.19) : Color.white)
         .cornerRadius(12)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.secondary.opacity(0.28), lineWidth: 0.8)
+                .stroke(isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 1.0)
         )
-        .shadow(color: Color.black.opacity(0.2), radius: 10, x: 0, y: 3)
+        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.24), radius: 12, x: 0, y: 4)
         .background(
             GeometryReader { geo -> Color in
                 if trackGlobalFrame {

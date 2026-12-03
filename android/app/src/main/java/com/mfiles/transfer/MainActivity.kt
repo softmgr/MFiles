@@ -1727,12 +1727,12 @@ class MainActivity : ComponentActivity() {
     ) {
         if (!::fmBottomBar.isInitialized) return
         val night = isNightMode()
-        val barBg = if (night) 0xF71E1E22.toInt() else 0xF7FFFFFF.toInt()
-        val border = if (night) 0xFF3A3A3C.toInt() else 0xFFD1D1D6.toInt()
+        val barBg = if (night) 0xFA26262A.toInt() else 0xFAFFFFFF.toInt()
+        val border = if (night) 0xFF4C4C52.toInt() else 0xFFC7C7CC.toInt()
 
         fmBottomBar.removeAllViews()
         fmBottomBar.background = makeRoundedBg(barBg, border, radiusDp = 12)
-        fmBottomBar.elevation = dp(12).toFloat()
+        fmBottomBar.elevation = dp(14).toFloat()
 
         for ((idx, pair) in buttons.withIndex()) {
             val (label, action) = pair
@@ -1764,6 +1764,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val sideMarginPx = dp(4)
         if (anchorRow != null && ::filesPageRoot.isInitialized && filesPageRoot.height > 0) {
             val pageLoc = IntArray(2)
             val rowLoc = IntArray(2)
@@ -1772,7 +1773,7 @@ class MainActivity : ComponentActivity() {
             val rowBottomInPage = (rowLoc[1] - pageLoc[1]) + anchorRow.height
 
             val widthSpec = View.MeasureSpec.makeMeasureSpec(
-                (filesPageRoot.width - dp(24)).coerceAtLeast(dp(200)),
+                (filesPageRoot.width - sideMarginPx * 2).coerceAtLeast(dp(200)),
                 View.MeasureSpec.EXACTLY
             )
             val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -1787,8 +1788,8 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
             ).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
+                leftMargin = sideMarginPx
+                rightMargin = sideMarginPx
                 topMargin = targetTop
             }
         } else {
@@ -1797,8 +1798,8 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
             ).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
+                leftMargin = sideMarginPx
+                rightMargin = sideMarginPx
                 bottomMargin = dp(78)
             }
         }
@@ -2801,6 +2802,10 @@ class MainActivity : ComponentActivity() {
                 dp(32)
             )
             setOnClickListener {
+                if (fmAllTrash.isEmpty()) {
+                    showFmToast("回收站已经是空的")
+                    return@setOnClickListener
+                }
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("清空回收站")
                     .setMessage("确定要彻底删除回收站中的所有文件吗？此操作无法恢复。")
@@ -3028,8 +3033,8 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
             ).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
+                leftMargin = dp(4)
+                rightMargin = dp(4)
                 bottomMargin = dp(78)
             }
         }
