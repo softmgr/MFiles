@@ -1,7 +1,6 @@
 // ShareViewController.swift
 import UIKit
 import UniformTypeIdentifiers
-import MachO
 import CryptoKit
 import Network
 import Darwin
@@ -9,155 +8,6 @@ import Darwin
 @objc private protocol URLOpeningApplication {
     @objc(openURL:options:completionHandler:)
     func open(_ url: URL, options: [UIApplication.OpenExternalURLOptionsKey: Any], completionHandler completion: ((Bool) -> Void)?)
-}
-
-private enum ShareAppGroupLocator {
-    static let defaultGroupId = "group.com.mfiles.transfer"
-
-    static func sharedContainerURL() -> URL? {
-        for groupId in candidateGroupIds() {
-            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
-                return url
-            }
-        }
-        return nil
-    }
-
-    static func hasEmbeddedGroupEntitlement() -> Bool {
-        if let sigGroups = extractGroupsFromCodeSignature(), !sigGroups.isEmpty {
-            return true
-        }
-        if let secGroups = extractGroupsFromTextSection(), !secGroups.isEmpty {
-            return true
-        }
-        return false
-    }
-
-    private static func candidateGroupIds() -> [String] {
-        var ids: [String] = []
-        if let sigGroups = extractGroupsFromCodeSignature() {
-            for g in sigGroups where !ids.contains(g) { ids.append(g) }
-        }
-        if let secGroups = extractGroupsFromTextSection() {
-            for g in secGroups where !ids.contains(g) { ids.append(g) }
-        }
-        if let provGroups = extractGroupsFromProvisioningProfile() {
-            for g in provGroups where !ids.contains(g) { ids.append(g) }
-        }
-        if !ids.contains(defaultGroupId) {
-            ids.append(defaultGroupId)
-        }
-        return ids
-    }
-
-    private static func extractGroupsFromCodeSignature() -> [String]? {
-        guard let execUrl = Bundle.main.executableURL,
-              let fileData = try? Data(contentsOf: execUrl, options: .mappedIfSafe),
-              fileData.count >= 32 else {
-            return nil
-        }
-        guard readUInt32LE(fileData, at: 0) == 0xfeedfacf else { return nil }
-        let ncmds = Int(readUInt32LE(fileData, at: 16))
-        var offset = 32
-
-        for _ in 0..<ncmds {
-            guard offset + 8 <= fileData.count else { break }
-            let cmd = readUInt32LE(fileData, at: offset)
-            let cmdSize = Int(readUInt32LE(fileData, at: offset + 4))
-            guard cmdSize >= 8, offset + cmdSize <= fileData.count else { break }
-
-            if cmd == 0x1d && cmdSize >= 16 {
-                let dataOff = Int(readUInt32LE(fileData, at: offset + 8))
-                let dataSize = Int(readUInt32LE(fileData, at: offset + 12))
-                guard dataOff >= 0, dataSize >= 12, dataOff + dataSize <= fileData.count else { break }
-                let sigBlob = fileData.subdata(in: dataOff..<(dataOff + dataSize))
-
-                guard readUInt32BE(sigBlob, at: 0) == 0xfade0cc0 else { break }
-                let count = Int(readUInt32BE(sigBlob, at: 8))
-                guard count > 0, count <= 32, 12 + count * 8 <= sigBlob.count else { break }
-
-                for i in 0..<count {
-                    let slotOffset = Int(readUInt32BE(sigBlob, at: 12 + i * 8 + 4))
-                    guard slotOffset >= 0, slotOffset + 8 <= sigBlob.count else { continue }
-                    let blobMagic = readUInt32BE(sigBlob, at: slotOffset)
-                    let blobLen = Int(readUInt32BE(sigBlob, at: slotOffset + 4))
-                    if blobMagic == 0xfade7171 && blobLen > 8 && slotOffset + blobLen <= sigBlob.count {
-                        let xmlData = sigBlob.subdata(in: (slotOffset + 8)..<(slotOffset + blobLen))
-                        if let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
-                           let groups = plist["com.apple.security.application-groups"] as? [String],
-                           !groups.isEmpty {
-                            return groups
-                        }
-                    }
-                }
-                break
-            }
-            offset += cmdSize
-        }
-        return nil
-    }
-
-    private static func extractGroupsFromTextSection() -> [String]? {
-        guard let header = _dyld_get_image_header(0) else { return nil }
-        let header64 = UnsafeRawPointer(header).assumingMemoryBound(to: mach_header_64.self)
-        var size: UInt = 0
-        guard let sectionPtr = getsectiondata(header64, "__TEXT", "__entitlements", &size), size > 0 else {
-            return nil
-        }
-        let data = Data(bytes: sectionPtr, count: Int(size))
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let groups = plist["com.apple.security.application-groups"] as? [String],
-              !groups.isEmpty else {
-            return nil
-        }
-        return groups
-    }
-
-    private static func extractGroupsFromProvisioningProfile() -> [String]? {
-        let hostBundleUrl = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-        let candidateUrls = [
-            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-            hostBundleUrl.appendingPathComponent("embedded.mobileprovision")
-        ].compactMap { $0 }
-
-        var results: [String] = []
-        for provUrl in candidateUrls {
-            guard let raw = try? Data(contentsOf: provUrl),
-                  let content = String(data: raw, encoding: .isoLatin1),
-                  let startRange = content.range(of: "<plist"),
-                  let endRange = content.range(of: "</plist>") else {
-                continue
-            }
-            let xmlString = String(content[startRange.lowerBound..<endRange.upperBound])
-            guard let xmlData = xmlString.data(using: .utf8),
-                  let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any] else {
-                continue
-            }
-            if let entitlements = plist["Entitlements"] as? [String: Any],
-               let groups = entitlements["com.apple.security.application-groups"] as? [String] {
-                for g in groups where !results.contains(g) { results.append(g) }
-            }
-            if let teamIds = plist["TeamIdentifier"] as? [String], let teamId = teamIds.first, !teamId.isEmpty {
-                let suffixed = "\(defaultGroupId).\(teamId)"
-                if !results.contains(suffixed) { results.append(suffixed) }
-            }
-        }
-        return results.isEmpty ? nil : results
-    }
-
-    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
-        return UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
-    }
-
-    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
-        return (UInt32(data[offset]) << 24)
-            | (UInt32(data[offset + 1]) << 16)
-            | (UInt32(data[offset + 2]) << 8)
-            | UInt32(data[offset + 3])
-    }
 }
 
 private struct SharedPeerItem: Codable, Hashable {
@@ -351,7 +201,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     // MARK: - 读取主程序配置
 
     private func loadBridgeConfiguration() {
-        guard let gUrl = ShareAppGroupLocator.sharedContainerURL() else { return }
+        guard let gUrl = AppGroupLocator.sharedContainerURL() else { return }
         self.groupUrl = gUrl
 
         if let labelData = try? String(contentsOf: gUrl.appendingPathComponent("default_save_label.txt"), encoding: .utf8) {
@@ -1418,7 +1268,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
             isPreparing = false
             headerSpinner.stopAnimating()
             subtitleLabel.text = "读取失败"
-            let reason = ShareAppGroupLocator.hasEmbeddedGroupEntitlement()
+            let reason = AppGroupLocator.hasEmbeddedGroupEntitlement()
                 ? "系统拒绝访问 App Group 共享容器"
                 : "未检测到 App Group 权限：若使用 SideStore 安装，请选择「Register App ID for Each Extension」"
             showStatus(text: reason, style: .error, progress: nil, showAbort: false)
@@ -1435,17 +1285,22 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         let inboxDir = gUrl.appendingPathComponent("ShareInbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
 
-        // 启动分享时顺带清理超过 60 秒的历史遗留 .staging-* 临时目录
+        // 启动分享时顺带清理超过 60 秒的历史遗留 .staging-* 及超过 1 小时的过期批次
         if let existingItems = try? FileManager.default.contentsOfDirectory(
             at: inboxDir,
             includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
             options: []
         ) {
             let now = Date()
-            for item in existingItems where item.lastPathComponent.hasPrefix(".staging-") {
+            for item in existingItems {
                 let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
                 let mtime = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
-                if now.timeIntervalSince(mtime) > 60 {
+                let age = now.timeIntervalSince(mtime)
+                if item.lastPathComponent.hasPrefix(".staging-") {
+                    if age > 60 {
+                        try? FileManager.default.removeItem(at: item)
+                    }
+                } else if age > 3600 {
                     try? FileManager.default.removeItem(at: item)
                 }
             }

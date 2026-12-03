@@ -1,6 +1,183 @@
 // HistoryDatabase.swift
 import Foundation
 import SQLite3
+import MachO
+
+enum AppGroupLocator {
+    static let defaultGroupId = "group.com.mfiles.transfer"
+
+    static func sharedContainerURL() -> URL? {
+        let fm = FileManager.default
+        for groupId in candidateGroupIds() {
+            if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+                if !fm.fileExists(atPath: url.path) {
+                    try? fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+                }
+                if fm.isWritableFile(atPath: url.path) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    static func hasEmbeddedGroupEntitlement() -> Bool {
+        if let sigGroups = extractGroupsFromCodeSignature(), !sigGroups.isEmpty {
+            return true
+        }
+        if let secGroups = extractGroupsFromTextSection(), !secGroups.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private static func candidateGroupIds() -> [String] {
+        var ids: [String] = []
+        if let embedded = readEmbeddedAppGroups() {
+            for g in embedded where !ids.contains(g) {
+                ids.append(g)
+            }
+        }
+        if !ids.contains(defaultGroupId) {
+            ids.append(defaultGroupId)
+        }
+        return ids
+    }
+
+    private static func readEmbeddedAppGroups() -> [String]? {
+        var found: [String] = []
+        if let sigGroups = extractGroupsFromCodeSignature() {
+            for g in sigGroups where !found.contains(g) { found.append(g) }
+        }
+        if let secGroups = extractGroupsFromTextSection() {
+            for g in secGroups where !found.contains(g) { found.append(g) }
+        }
+        if let provGroups = extractGroupsFromProvisioningProfile() {
+            for g in provGroups where !found.contains(g) { found.append(g) }
+        }
+        return found.isEmpty ? nil : found
+    }
+
+    private static func extractGroupsFromCodeSignature() -> [String]? {
+        guard let execUrl = Bundle.main.executableURL,
+              let fileData = try? Data(contentsOf: execUrl, options: .mappedIfSafe),
+              fileData.count >= 32 else {
+            return nil
+        }
+        // MH_MAGIC_64 (0xfeedfacf)
+        guard readUInt32LE(fileData, at: 0) == 0xfeedfacf else { return nil }
+        let ncmds = Int(readUInt32LE(fileData, at: 16))
+        var offset = 32
+
+        for _ in 0..<ncmds {
+            guard offset + 8 <= fileData.count else { break }
+            let cmd = readUInt32LE(fileData, at: offset)
+            let cmdSize = Int(readUInt32LE(fileData, at: offset + 4))
+            guard cmdSize >= 8, offset + cmdSize <= fileData.count else { break }
+
+            // LC_CODE_SIGNATURE (0x1d)
+            if cmd == 0x1d && cmdSize >= 16 {
+                let dataOff = Int(readUInt32LE(fileData, at: offset + 8))
+                let dataSize = Int(readUInt32LE(fileData, at: offset + 12))
+                guard dataOff >= 0, dataSize >= 12, dataOff + dataSize <= fileData.count else { break }
+                let sigBlob = fileData.subdata(in: dataOff..<(dataOff + dataSize))
+
+                // CSMAGIC_EMBEDDED_SIGNATURE (0xfade0cc0)
+                guard readUInt32BE(sigBlob, at: 0) == 0xfade0cc0 else { break }
+                let count = Int(readUInt32BE(sigBlob, at: 8))
+                guard count > 0, count <= 32, 12 + count * 8 <= sigBlob.count else { break }
+
+                for i in 0..<count {
+                    let slotOffset = Int(readUInt32BE(sigBlob, at: 12 + i * 8 + 4))
+                    guard slotOffset >= 0, slotOffset + 8 <= sigBlob.count else { continue }
+                    let blobMagic = readUInt32BE(sigBlob, at: slotOffset)
+                    let blobLen = Int(readUInt32BE(sigBlob, at: slotOffset + 4))
+                    // CSMAGIC_EMBEDDED_ENTITLEMENTS (0xfade7171)
+                    if blobMagic == 0xfade7171 && blobLen > 8 && slotOffset + blobLen <= sigBlob.count {
+                        let xmlData = sigBlob.subdata(in: (slotOffset + 8)..<(slotOffset + blobLen))
+                        if let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
+                           let groups = plist["com.apple.security.application-groups"] as? [String],
+                           !groups.isEmpty {
+                            return groups
+                        }
+                    }
+                }
+                break
+            }
+            offset += cmdSize
+        }
+        return nil
+    }
+
+    private static func extractGroupsFromTextSection() -> [String]? {
+        guard let header = _dyld_get_image_header(0) else { return nil }
+        let header64 = UnsafeRawPointer(header).assumingMemoryBound(to: mach_header_64.self)
+        var size: UInt = 0
+        guard let sectionPtr = getsectiondata(header64, "__TEXT", "__entitlements", &size), size > 0 else {
+            return nil
+        }
+        let data = Data(bytes: sectionPtr, count: Int(size))
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let groups = plist["com.apple.security.application-groups"] as? [String],
+              !groups.isEmpty else {
+            return nil
+        }
+        return groups
+    }
+
+    private static func extractGroupsFromProvisioningProfile() -> [String]? {
+        var candidateUrls: [URL] = []
+        if let mainProv = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") {
+            candidateUrls.append(mainProv)
+        }
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            let hostBundleUrl = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+            candidateUrls.append(hostBundleUrl.appendingPathComponent("embedded.mobileprovision"))
+        }
+
+        var results: [String] = []
+        for provUrl in candidateUrls {
+            guard let raw = try? Data(contentsOf: provUrl),
+                  let content = String(data: raw, encoding: .isoLatin1),
+                  let startRange = content.range(of: "<plist"),
+                  let endRange = content.range(of: "</plist>") else {
+                continue
+            }
+            let xmlString = String(content[startRange.lowerBound..<endRange.upperBound])
+            guard let xmlData = xmlString.data(using: .utf8),
+                  let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any] else {
+                continue
+            }
+            if let entitlements = plist["Entitlements"] as? [String: Any],
+               let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+                for g in groups where !results.contains(g) {
+                    results.append(g)
+                }
+            }
+            if let teamIds = plist["TeamIdentifier"] as? [String], let teamId = teamIds.first, !teamId.isEmpty {
+                let suffixed = "\(defaultGroupId).\(teamId)"
+                if !results.contains(suffixed) {
+                    results.append(suffixed)
+                }
+            }
+        }
+        return results.isEmpty ? nil : results
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        return UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        return (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+}
 
 struct TransferHistoryRecord: Identifiable, Hashable {
     let id: Int64
@@ -161,27 +338,50 @@ final class HistoryDatabase {
     }
 
     private func resolveDatabaseURL() -> URL {
-        let defaultGroup = "group.com.mfiles.transfer"
-        if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: defaultGroup) {
-            return url.appendingPathComponent("mfiles_transfer_history.sqlite")
+        let fm = FileManager.default
+        let dbFileName = "mfiles_transfer_history.sqlite"
+
+        // 1. 优先存入动态解析到的 App Group 共享容器目录（兼容 TrollStore 与 SideStore 重签）
+        // 2. 若无 App Group（免费 Apple ID），存入私有 Application Support/MFiles，绝不落在 Documents（“我的 iPhone/传送门”）
+        let targetDir: URL
+        if let groupUrl = AppGroupLocator.sharedContainerURL() {
+            targetDir = groupUrl
+        } else {
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let privateDir = appSupport.appendingPathComponent("MFiles", isDirectory: true)
+            if !fm.fileExists(atPath: privateDir.path) {
+                try? fm.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: nil)
+            }
+            targetDir = privateDir
         }
-        if let baseContainers = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Shared/AppGroup", isDirectory: true),
-           let dirs = try? FileManager.default.contentsOfDirectory(at: baseContainers, includingPropertiesForKeys: nil) {
-            for d in dirs {
-                let plist = d.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-                if let dict = NSDictionary(contentsOf: plist),
-                   let ident = dict["MCMMetadataIdentifier"] as? String,
-                   ident.hasPrefix(defaultGroup) {
-                    return d.appendingPathComponent("mfiles_transfer_history.sqlite")
+
+        let targetDbUrl = targetDir.appendingPathComponent(dbFileName)
+
+        // 自动将此前误创建在 Documents（“我的 iPhone/传送门”）下的数据库迁移至目标目录并清理残留
+        let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let legacyDbUrl = docsDir.appendingPathComponent(dbFileName)
+        if legacyDbUrl.standardizedFileURL.path != targetDbUrl.standardizedFileURL.path,
+           fm.fileExists(atPath: legacyDbUrl.path) {
+            let sidecars = ["", "-wal", "-shm"]
+            if !fm.fileExists(atPath: targetDbUrl.path) {
+                for suffix in sidecars {
+                    let src = docsDir.appendingPathComponent(dbFileName + suffix)
+                    let dst = targetDir.appendingPathComponent(dbFileName + suffix)
+                    if fm.fileExists(atPath: src.path) {
+                        try? fm.moveItem(at: src, to: dst)
+                    }
+                }
+            } else {
+                for suffix in sidecars {
+                    let src = docsDir.appendingPathComponent(dbFileName + suffix)
+                    if fm.fileExists(atPath: src.path) {
+                        try? fm.removeItem(at: src)
+                    }
                 }
             }
         }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("mfiles_transfer_history.sqlite")
+
+        return targetDbUrl
     }
 
     private func ensureOpenAndMigratedLocked() {
