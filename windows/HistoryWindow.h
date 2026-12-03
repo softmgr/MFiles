@@ -35,6 +35,9 @@ public:
             ShowWindow(hwnd_, SW_SHOW);
             SetForegroundWindow(hwnd_);
             ReloadRecords();
+            if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+                SetForegroundWindow(hDetailWnd_);
+            }
             return;
         }
 
@@ -163,12 +166,18 @@ private:
     static constexpr int kMinClientW  = 520;
     static constexpr int kMinClientH  = 340;
 
+    static constexpr int kDetailClientW    = 500;
+    static constexpr int kDetailClientH    = 340;
+    static constexpr int kDetailMinClientW = 320;
+    static constexpr int kDetailMinClientH = 200;
+
     static constexpr int kIdComboCategory = 3101;
     static constexpr int kIdEditSearch    = 3102;
     static constexpr int kIdBtnClearQuery = 3103;
     static constexpr int kIdBtnClearHist  = 3104;
     static constexpr int kIdListHistory   = 3105;
     static constexpr int kIdToastLabel    = 3106;
+    static constexpr int kIdEditDetail    = 3201;
 
     static constexpr UINT_PTR kTimerSearch         = 1;
     static constexpr UINT_PTR kTimerToast          = 2;
@@ -185,9 +194,12 @@ private:
     HWND hBtnClearHist_ = nullptr;
     HWND hList_ = nullptr;
     HWND hToast_ = nullptr;
+    HWND hDetailWnd_ = nullptr;
+    HWND hDetailEdit_ = nullptr;
     HFONT hFont_ = nullptr;
     HBRUSH hBgBrush_ = nullptr;
     HBRUSH hToastBrush_ = nullptr;
+    HBRUSH hDetailEditBrush_ = nullptr;
     HICON hIconBig_ = nullptr;
     HICON hIconSmall_ = nullptr;
     bool ownsExtractedIcons_ = false;
@@ -259,7 +271,7 @@ private:
         HFONT oldFont = hFont_;
         hFont_ = newFont;
 
-        HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_ };
+        HWND ctrls[] = { hCombo_, hEditSearch_, hBtnClearQuery_, hBtnClearHist_, hList_, hToast_, hDetailEdit_ };
         for (HWND c : ctrls) {
             if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(hFont_), TRUE);
         }
@@ -438,6 +450,28 @@ private:
         return w;
     }
 
+    static std::wstring NormalizeNewlinesForEdit(const std::wstring& src) {
+        std::wstring out;
+        out.reserve(src.size() + 32);
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (src[i] == L'\r') {
+                out.push_back(L'\r');
+                if (i + 1 < src.size() && src[i + 1] == L'\n') {
+                    out.push_back(L'\n');
+                    ++i;
+                } else {
+                    out.push_back(L'\n');
+                }
+            } else if (src[i] == L'\n') {
+                out.push_back(L'\r');
+                out.push_back(L'\n');
+            } else {
+                out.push_back(src[i]);
+            }
+        }
+        return out;
+    }
+
     void CopyUtf8ToClipboard(const std::string& utf8) {
         std::wstring w = Utf8ToWide(utf8);
         if (!OpenClipboard(hwnd_)) return;
@@ -474,6 +508,9 @@ private:
         if (hBgBrush_) DeleteObject(hBgBrush_);
         hBgBrush_ = CreateSolidBrush(isDark_ ? RGB(24, 24, 27) : RGB(246, 246, 248));
 
+        if (hDetailEditBrush_) DeleteObject(hDetailEditBrush_);
+        hDetailEditBrush_ = CreateSolidBrush(isDark_ ? RGB(18, 18, 20) : RGB(255, 255, 255));
+
         BOOL darkAttr = isDark_ ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkAttr, sizeof(darkAttr));
 
@@ -492,6 +529,14 @@ private:
         }
         if (hBtnClearQuery_) {
             SetWindowTheme(hBtnClearQuery_, isDark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        }
+        if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+            DwmSetWindowAttribute(hDetailWnd_, 20, &darkAttr, sizeof(darkAttr));
+            if (hDetailEdit_) {
+                SetWindowTheme(hDetailEdit_, isDark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+                InvalidateRect(hDetailEdit_, nullptr, TRUE);
+            }
+            InvalidateRect(hDetailWnd_, nullptr, TRUE);
         }
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
@@ -614,6 +659,278 @@ private:
             MoveWindow(hToast_, (w - toastW) / 2, h - pad - toastH - ScaleDpi(18, dpi_), toastW, toastH, TRUE);
             SetWindowPos(hToast_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+    }
+
+    // ==================== 双击记录详细信息模态小窗口 ====================
+    void LayoutDetailControls() {
+        if (!hDetailWnd_ || !IsWindow(hDetailWnd_) || !hDetailEdit_) return;
+        RECT rc{};
+        GetClientRect(hDetailWnd_, &rc);
+        UINT curDpi = GetDpiForHwnd(hDetailWnd_);
+        int pad = ScaleDpi(12, curDpi);
+        int editW = (std::max)(10, static_cast<int>(rc.right - rc.left) - pad * 2);
+        int editH = (std::max)(10, static_cast<int>(rc.bottom - rc.top) - pad * 2);
+        MoveWindow(hDetailEdit_, pad, pad, editW, editH, TRUE);
+    }
+
+    void CloseDetailDialog() {
+        if (hwnd_ && IsWindow(hwnd_)) {
+            EnableWindow(hwnd_, TRUE);
+        }
+        if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+            DestroyWindow(hDetailWnd_);
+        }
+        if (hwnd_ && IsWindow(hwnd_)) {
+            SetForegroundWindow(hwnd_);
+        }
+    }
+
+    void ShowDetailDialog(const TransferHistoryRecord& rec) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+
+        KillTimer(hwnd_, kTimerLeftLongPress);
+        KillTimer(hwnd_, kTimerRightLongPress);
+        leftPressedRow_ = -1;
+        rightPressedRow_ = -1;
+
+        static bool detailClassRegistered = false;
+        if (!detailClassRegistered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = &HistoryWindow::StaticDetailWndProc;
+            wc.hInstance = hInst_;
+            wc.hIcon = hIconBig_ ? hIconBig_ : LoadIconW(nullptr, IDI_APPLICATION);
+            wc.hIconSm = hIconSmall_ ? hIconSmall_ : wc.hIcon;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+            wc.lpszClassName = L"MFilesHistoryDetailClass";
+            RegisterClassExW(&wc);
+            detailClassRegistered = true;
+        }
+
+        std::wstring wTime = Utf8ToWide(rec.created_at);
+        std::wstring wDir = (rec.direction == HistoryDatabase::DIRECTION_RECEIVE)
+            ? L"\u63A5\u6536"
+            : L"\u53D1\u9001";
+        std::wstring wPeer = Utf8ToWide(
+            (!rec.peer_name.empty() && rec.peer_name != rec.peer_ip)
+                ? (rec.peer_name + " (" + rec.peer_ip + ")")
+                : rec.peer_ip
+        );
+        std::wstring wContent = NormalizeNewlinesForEdit(Utf8ToWide(rec.content));
+
+        // 日期时间 / 方向 / 对端设备 / 详细信息
+        std::wstring fullText =
+            L"\u65E5\u671F\u65F6\u95F4\uFF1A" + wTime + L"\r\n" +
+            L"\u65B9\u5411\uFF1A" + wDir + L"\r\n" +
+            L"\u5BF9\u7AEF\u8BBE\u5907\uFF1A" + wPeer + L"\r\n" +
+            L"\u8BE6\u7EC6\u5185\u5BB9\uFF1A\r\n" + wContent;
+
+        if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+            EnableWindow(hwnd_, FALSE);
+            if (hDetailEdit_) {
+                SetWindowTextW(hDetailEdit_, fullText.c_str());
+                SendMessageW(hDetailEdit_, EM_SETSEL, static_cast<WPARAM>(-1), 0);
+            }
+            ShowWindow(hDetailWnd_, SW_SHOW);
+            SetForegroundWindow(hDetailWnd_);
+            if (hDetailEdit_) SetFocus(hDetailEdit_);
+            return;
+        }
+
+        UINT curDpi = GetDpiForHwnd(hwnd_);
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
+        RECT wrc = CalcWindowRectForClientDpi(kDetailClientW, kDetailClientH, style, 0, curDpi);
+        int winW = wrc.right - wrc.left;
+        int winH = wrc.bottom - wrc.top;
+
+        RECT ownerRc{};
+        GetWindowRect(hwnd_, &ownerRc);
+        int posX = ownerRc.left + ((ownerRc.right - ownerRc.left) - winW) / 2;
+        int posY = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - winH) / 2;
+
+        HMONITOR hMon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(hMon, &mi)) {
+            const RECT& mwa = mi.rcWork;
+            int mwaW = mwa.right - mwa.left;
+            int mwaH = mwa.bottom - mwa.top;
+            if (winW > mwaW) winW = mwaW;
+            if (winH > mwaH) winH = mwaH;
+            if (posX + winW > mwa.right) posX = mwa.right - winW;
+            if (posY + winH > mwa.bottom) posY = mwa.bottom - winH;
+            if (posX < mwa.left) posX = mwa.left;
+            if (posY < mwa.top) posY = mwa.top;
+        }
+
+        EnableWindow(hwnd_, FALSE);
+
+        // 标题: "传输历史 - 详细信息"
+        hDetailWnd_ = CreateWindowExW(
+            0,
+            L"MFilesHistoryDetailClass",
+            L"\u4F20\u8F93\u5386\u53F2 - \u8BE6\u7EC6\u4FE1\u606F",
+            style,
+            posX, posY, winW, winH,
+            hwnd_, nullptr, hInst_, this
+        );
+
+        if (!hDetailWnd_) {
+            EnableWindow(hwnd_, TRUE);
+            return;
+        }
+
+        if (hDetailEdit_) {
+            SetWindowTextW(hDetailEdit_, fullText.c_str());
+        }
+        if (hIconBig_) SendMessageW(hDetailWnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig_));
+        if (hIconSmall_) SendMessageW(hDetailWnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall_));
+
+        ShowWindow(hDetailWnd_, SW_SHOW);
+        UpdateWindow(hDetailWnd_);
+        SetForegroundWindow(hDetailWnd_);
+        if (hDetailEdit_) {
+            SetFocus(hDetailEdit_);
+            SendMessageW(hDetailEdit_, EM_SETSEL, static_cast<WPARAM>(-1), 0);
+        }
+    }
+
+    static LRESULT CALLBACK DetailEditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+        auto* self = reinterpret_cast<HistoryWindow*>(dwRefData);
+        if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
+            if (self && self->hDetailWnd_ && IsWindow(self->hDetailWnd_)) {
+                PostMessageW(self->hDetailWnd_, WM_CLOSE, 0, 0);
+            }
+            return 0;
+        }
+        if (msg == WM_CHAR && wParam == VK_ESCAPE) {
+            return 0;
+        }
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hWnd, &HistoryWindow::DetailEditSubclassProc, uIdSubclass);
+        }
+        return DefSubclassProc(hWnd, msg, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK StaticDetailWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        HistoryWindow* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            self = reinterpret_cast<HistoryWindow*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            self->hDetailWnd_ = hwnd;
+        } else {
+            self = reinterpret_cast<HistoryWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        if (self) return self->HandleDetailMessage(msg, wParam, lParam);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    LRESULT HandleDetailMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+        switch (msg) {
+        case WM_CREATE: {
+            BOOL darkAttr = isDark_ ? TRUE : FALSE;
+            DwmSetWindowAttribute(hDetailWnd_, 20, &darkAttr, sizeof(darkAttr));
+
+            hDetailEdit_ = CreateWindowExW(
+                WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                0, 0, 400, 260,
+                hDetailWnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditDetail)), hInst_, nullptr
+            );
+            if (hDetailEdit_) {
+                if (hFont_) {
+                    SendMessageW(hDetailEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(hFont_), TRUE);
+                }
+                SetWindowTheme(hDetailEdit_, isDark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+                SetWindowSubclass(hDetailEdit_, &HistoryWindow::DetailEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            }
+            LayoutDetailControls();
+            return 0;
+        }
+
+        case kWmDpiChanged: {
+            UINT newDpi = HIWORD(wParam);
+            if (newDpi > 0) {
+                dpi_ = newDpi;
+                RebuildScaledFont();
+            }
+            if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hDetailWnd_, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LayoutDetailControls();
+            return 0;
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hDetailWnd_, GWL_STYLE));
+            if (style == 0) style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
+            UINT d = (hDetailWnd_ && IsWindow(hDetailWnd_)) ? GetDpiForHwnd(hDetailWnd_) : dpi_;
+            RECT minRc = CalcWindowRectForClientDpi(kDetailMinClientW, kDetailMinClientH, style, 0, d);
+            mmi->ptMinTrackSize.x = minRc.right - minRc.left;
+            mmi->ptMinTrackSize.y = minRc.bottom - minRc.top;
+            return 0;
+        }
+
+        case WM_SIZE:
+            LayoutDetailControls();
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                CloseDetailDialog();
+                return 0;
+            }
+            break;
+
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDCANCEL) {
+                CloseDetailDialog();
+                return 0;
+            }
+            break;
+
+        case WM_CTLCOLORSTATIC: {
+            HWND hCtrl = reinterpret_cast<HWND>(lParam);
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            if (hCtrl == hDetailEdit_ && hDetailEditBrush_) {
+                SetTextColor(hdc, isDark_ ? RGB(242, 242, 247) : RGB(24, 24, 27));
+                SetBkColor(hdc, isDark_ ? RGB(18, 18, 20) : RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(hDetailEditBrush_);
+            }
+            break;
+        }
+
+        case WM_ERASEBKGND: {
+            if (hBgBrush_) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                RECT rc{};
+                GetClientRect(hDetailWnd_, &rc);
+                FillRect(hdc, &rc, hBgBrush_);
+                return 1;
+            }
+            break;
+        }
+
+        case WM_CLOSE:
+            CloseDetailDialog();
+            return 0;
+
+        case WM_DESTROY:
+            if (hwnd_ && IsWindow(hwnd_)) {
+                EnableWindow(hwnd_, TRUE);
+            }
+            hDetailWnd_ = nullptr;
+            hDetailEdit_ = nullptr;
+            return 0;
+        }
+        return DefWindowProcW(hDetailWnd_, msg, wParam, lParam);
     }
 
     static LRESULT CALLBACK ListSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
@@ -925,22 +1242,32 @@ private:
 
         case WM_NOTIFY: {
             auto* nm = reinterpret_cast<NMHDR*>(lParam);
-            if (nm && nm->hwndFrom == hList_ && nm->code == NM_CUSTOMDRAW) {
-                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
-                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
-                    return CDRF_NOTIFYITEMDRAW;
-                }
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                    size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
-                    bool isEven = (row % 2 == 0);
-                    if (isDark_) {
-                        cd->clrTextBk = isEven ? RGB(0, 0, 0) : RGB(16, 42, 26);
-                        cd->clrText = RGB(242, 242, 247);
-                    } else {
-                        cd->clrTextBk = isEven ? RGB(255, 255, 255) : RGB(234, 247, 238);
-                        cd->clrText = RGB(24, 24, 27);
+            if (nm && nm->hwndFrom == hList_) {
+                if (nm->code == NM_DBLCLK) {
+                    auto* lpnmia = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                    int row = lpnmia ? lpnmia->iItem : ListView_GetNextItem(hList_, -1, LVNI_SELECTED);
+                    if (row >= 0 && row < static_cast<int>(filteredRecords_.size())) {
+                        ShowDetailDialog(filteredRecords_[static_cast<size_t>(row)]);
                     }
-                    return CDRF_NEWFONT;
+                    return 0;
+                }
+                if (nm->code == NM_CUSTOMDRAW) {
+                    auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                        return CDRF_NOTIFYITEMDRAW;
+                    }
+                    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                        size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                        bool isEven = (row % 2 == 0);
+                        if (isDark_) {
+                            cd->clrTextBk = isEven ? RGB(0, 0, 0) : RGB(16, 42, 26);
+                            cd->clrText = RGB(242, 242, 247);
+                        } else {
+                            cd->clrTextBk = isEven ? RGB(255, 255, 255) : RGB(234, 247, 238);
+                            cd->clrText = RGB(24, 24, 27);
+                        }
+                        return CDRF_NEWFONT;
+                    }
                 }
             }
             break;
@@ -968,11 +1295,17 @@ private:
         }
 
         case WM_CLOSE:
+            if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+                DestroyWindow(hDetailWnd_);
+            }
             SaveWindowRectLogical();
             DestroyWindow(hwnd_);
             return 0;
 
         case WM_DESTROY:
+            if (hDetailWnd_ && IsWindow(hDetailWnd_)) {
+                DestroyWindow(hDetailWnd_);
+            }
             SaveWindowRectLogical();
             HistoryDatabase::Instance().SetOnHistoryChanged(nullptr);
             KillTimer(hwnd_, kTimerSearch);
@@ -982,6 +1315,7 @@ private:
             if (hFont_) { DeleteObject(hFont_); hFont_ = nullptr; }
             if (hBgBrush_) { DeleteObject(hBgBrush_); hBgBrush_ = nullptr; }
             if (hToastBrush_) { DeleteObject(hToastBrush_); hToastBrush_ = nullptr; }
+            if (hDetailEditBrush_) { DeleteObject(hDetailEditBrush_); hDetailEditBrush_ = nullptr; }
             if (ownsExtractedIcons_) {
                 if (hIconBig_) { DestroyIcon(hIconBig_); hIconBig_ = nullptr; }
                 if (hIconSmall_) { DestroyIcon(hIconSmall_); hIconSmall_ = nullptr; }
@@ -994,6 +1328,8 @@ private:
             hBtnClearHist_ = nullptr;
             hList_ = nullptr;
             hToast_ = nullptr;
+            hDetailWnd_ = nullptr;
+            hDetailEdit_ = nullptr;
             return 0;
         }
         return DefWindowProcW(hwnd_, msg, wParam, lParam);
