@@ -6,18 +6,24 @@
 #include <sstream>
 #include <algorithm>
 #include <mutex>
+#include <set>
+#include <utility>
 #include "Config.h"
 #include "Constants.h"
 
 #pragma comment(lib, "advapi32.lib")
 
-static std::mutex g_cfgMutex;
+static std::recursive_mutex g_cfgMutex;
 
 static std::string TrimCfgStr(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return {};
     size_t e = s.find_last_not_of(" \t\r\n");
     return s.substr(b, e - b + 1);
+}
+
+static uint16_t NormalizePeerPort(uint16_t port) {
+    return (port > 0) ? port : MFilesConst::DEFAULT_PORT;
 }
 
 const std::wstring& GetMFilesDataDir() {
@@ -61,7 +67,7 @@ std::wstring AppConfig::GetExeDir() const {
 }
 
 void AppConfig::Load() {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::wstring iniPath = GetMFilesDataDir() + L"\\config.ini";
     wchar_t dirBuf[MAX_PATH] = { 0 };
     GetPrivateProfileStringW(L"General", L"SaveDir", L"", dirBuf, MAX_PATH, iniPath.c_str());
@@ -82,8 +88,9 @@ void AppConfig::Load() {
 
     autoSendClipboard_ = (GetPrivateProfileIntW(L"General", L"AutoSendClipboard", 0, iniPath.c_str()) != 0);
 
-    // 加载已配对设备 peers.dat
+    // 加载已配对设备 peers.dat，同时按 deviceId 与 IP:端口 清洗历史重复记录
     savedPeers_.clear();
+    bool needRewritePeers = false;
     std::wstring peersPath = GetMFilesDataDir() + L"\\peers.dat";
     std::ifstream ifs(peersPath, std::ios::binary);
     std::string line;
@@ -97,25 +104,43 @@ void AppConfig::Load() {
             std::getline(ss, portStr, '\t')) {
             std::getline(ss, code, '\t');
             id = TrimCfgStr(id);
-            if (id.empty()) continue;
-            bool dup = false;
-            for (const auto& existing : savedPeers_) {
-                if (existing.deviceId == id) { dup = true; break; }
+            if (id.empty()) {
+                needRewritePeers = true;
+                continue;
             }
-            if (dup) continue;
 
             PeerInfo p;
             p.deviceId = id;
             p.name     = TrimCfgStr(name);
             p.ip       = TrimCfgStr(ip);
-            p.port     = static_cast<uint16_t>(std::atoi(portStr.c_str()));
+            p.port     = NormalizePeerPort(static_cast<uint16_t>(std::atoi(portStr.c_str())));
             p.pairCode = TrimCfgStr(code);
+
+            bool isDup = false;
+            for (auto& existing : savedPeers_) {
+                bool sameId = (existing.deviceId == p.deviceId);
+                bool sameEndpoint = (!p.ip.empty() && existing.ip == p.ip &&
+                    NormalizePeerPort(existing.port) == p.port);
+                if (sameId || sameEndpoint) {
+                    if (existing.pairCode.empty() && !p.pairCode.empty()) {
+                        existing.pairCode = p.pairCode;
+                    }
+                    isDup = true;
+                    needRewritePeers = true;
+                    break;
+                }
+            }
+            if (isDup) continue;
+
             savedPeers_.push_back(p);
         }
     }
-    // savedPeers_ 始终按**最近连接时间**从新到旧排列，超出 MAX_SAVED_PEERS 台时直接移除末尾最久未连接的设备
+    ifs.close();
+
+    // savedPeers_ 始终按最近连接时间从新到旧排列，超出 MAX_SAVED_PEERS 台时移除末尾最久未连接的设备
     if (savedPeers_.size() > MFilesConst::MAX_SAVED_PEERS) {
         savedPeers_.resize(MFilesConst::MAX_SAVED_PEERS);
+        needRewritePeers = true;
     }
 
     unpairedPeers_.clear();
@@ -128,9 +153,15 @@ void AppConfig::Load() {
             unpairedPeers_.push_back(uid);
         }
     }
+    uifs.close();
+
+    if (needRewritePeers) {
+        Save();
+    }
 }
 
 void AppConfig::Save() {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::wstring iniPath = GetMFilesDataDir() + L"\\config.ini";
     WritePrivateProfileStringW(L"General", L"SaveDir", saveDir_.c_str(), iniPath.c_str());
     wchar_t portBuf[16] = { 0 };
@@ -141,7 +172,7 @@ void AppConfig::Save() {
     std::wstring peersPath = GetMFilesDataDir() + L"\\peers.dat";
     std::ofstream ofs(peersPath, std::ios::binary | std::ios::trunc);
     for (const auto& p : savedPeers_) {
-        ofs << p.deviceId << '\t' << p.name << '\t' << p.ip << '\t' << p.port << '\t' << p.pairCode << "\r\n";
+        ofs << p.deviceId << '\t' << p.name << '\t' << p.ip << '\t' << NormalizePeerPort(p.port) << '\t' << p.pairCode << "\r\n";
     }
 
     std::wstring unpairedPath = GetMFilesDataDir() + L"\\unpaired.dat";
@@ -189,12 +220,12 @@ bool AppConfig::SetAutoStartEnabled(bool enable) {
 }
 
 std::vector<PeerInfo> AppConfig::GetSavedPeers() const {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     return savedPeers_;
 }
 
 bool AppConfig::FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
     for (const auto& p : savedPeers_) {
         if (p.deviceId == cid) {
@@ -206,23 +237,32 @@ bool AppConfig::FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) co
 }
 
 void AppConfig::UpsertSavedPeer(const PeerInfo& peer) {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     PeerInfo clean = peer;
-    clean.deviceId = TrimCfgStr(clean.deviceId);
-    clean.name     = TrimCfgStr(clean.name);
-    clean.ip       = TrimCfgStr(clean.ip);
-    clean.pairCode = TrimCfgStr(clean.pairCode);
+    clean.deviceId  = TrimCfgStr(clean.deviceId);
+    clean.name      = TrimCfgStr(clean.name);
+    clean.ip        = TrimCfgStr(clean.ip);
+    clean.port      = NormalizePeerPort(clean.port);
+    clean.pairCode  = TrimCfgStr(clean.pairCode);
     clean.connected = false;
+    if (clean.deviceId.empty()) return;
+
+    auto isSameDeviceOrEndpoint = [&](const PeerInfo& old) -> bool {
+        if (old.deviceId == clean.deviceId) return true;
+        if (!clean.ip.empty() && old.ip == clean.ip && NormalizePeerPort(old.port) == clean.port) {
+            return true;
+        }
+        return false;
+    };
 
     for (const auto& old : savedPeers_) {
-        if (old.deviceId == clean.deviceId && clean.pairCode.empty() && !old.pairCode.empty()) {
+        if (isSameDeviceOrEndpoint(old) && clean.pairCode.empty() && !old.pairCode.empty()) {
             clean.pairCode = old.pairCode;
             break;
         }
     }
     savedPeers_.erase(
-        std::remove_if(savedPeers_.begin(), savedPeers_.end(),
-            [&](const PeerInfo& p) { return p.deviceId == clean.deviceId; }),
+        std::remove_if(savedPeers_.begin(), savedPeers_.end(), isSameDeviceOrEndpoint),
         savedPeers_.end());
     // 每次连接（含重连）均将该设备移至首位，确保末尾始终为距离现在最久未连接的设备
     savedPeers_.insert(savedPeers_.begin(), clean);
@@ -233,7 +273,7 @@ void AppConfig::UpsertSavedPeer(const PeerInfo& peer) {
 }
 
 void AppConfig::RemoveSavedPeer(const std::string& deviceId) {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
     savedPeers_.erase(
         std::remove_if(savedPeers_.begin(), savedPeers_.end(),
@@ -243,13 +283,13 @@ void AppConfig::RemoveSavedPeer(const std::string& deviceId) {
 }
 
 bool AppConfig::IsPeerUnpaired(const std::string& deviceId) const {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
     return std::find(unpairedPeers_.begin(), unpairedPeers_.end(), cid) != unpairedPeers_.end();
 }
 
 void AppConfig::MarkPeerUnpaired(const std::string& deviceId) {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
     if (cid.empty()) return;
     if (std::find(unpairedPeers_.begin(), unpairedPeers_.end(), cid) == unpairedPeers_.end()) {
@@ -262,7 +302,7 @@ void AppConfig::MarkPeerUnpaired(const std::string& deviceId) {
 }
 
 void AppConfig::ClearPeerUnpaired(const std::string& deviceId) {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
     auto it = std::remove(unpairedPeers_.begin(), unpairedPeers_.end(), cid);
     if (it != unpairedPeers_.end()) {
