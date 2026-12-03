@@ -1515,8 +1515,10 @@ class MainActivity : ComponentActivity() {
                 val trashList = FileManagerRepository.listTrash(this@MainActivity, col, order)
                 runOnUiThread {
                     if (fmIsTrashMode && gen == fmLoadGeneration) {
-                        fmAllTrash = trashList
-                        renderFileManagerList()
+                        if (fmAllTrash != trashList || fmListContainer.childCount == 0) {
+                            fmAllTrash = trashList
+                            renderFileManagerList()
+                        }
                     }
                 }
             } else {
@@ -1524,9 +1526,8 @@ class MainActivity : ComponentActivity() {
                 val cacheKey = "${dir.canonicalPath}|$col|$order"
                 runOnUiThread {
                     if (!fmIsTrashMode && gen == fmLoadGeneration) {
-                        val previous = fmDirCache[cacheKey]
                         fmDirCache[cacheKey] = fileList
-                        if (previous == null || previous != fileList || fmAllFiles.isEmpty()) {
+                        if (fmAllFiles != fileList || fmListContainer.childCount == 0) {
                             fmAllFiles = fileList
                             renderFileManagerList()
                         }

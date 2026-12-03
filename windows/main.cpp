@@ -798,10 +798,12 @@ namespace {
     constexpr int IDC_QR_ZOOM_TITLE = 514;
     constexpr int IDC_LBL_CODE      = 515;
     constexpr int IDC_INFO_HINT     = 516;
+    constexpr int IDC_PEER_SPLITTER = 517;
+    constexpr int IDC_LBL_LOG       = 518;
     HFONT g_hConnFont = nullptr;
 
     constexpr int kConnectMinClientW = 558;
-    constexpr int kConnectMinClientH = 616;
+    constexpr int kConnectMinClientH = 626;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
     std::vector<PeerDisplayItem>  g_uiMergedPeers;
@@ -813,6 +815,13 @@ namespace {
     // 仅在内存会话内保存连接窗口的位置与大小（不写入 config.ini）
     bool                          g_hasSavedConnectRect = false;
     RECT                          g_savedConnectRect{};
+
+    // IDC_PEER_LIST 增高的无 DPI 缩放逻辑高度（96 DPI 基准，持久化到 config.ini）
+    int                           g_peerListExtraLogicalH = 0;
+    bool                          g_isDraggingPeerSplitter = false;
+    bool                          g_isHoveringPeerSplitter = false;
+    int                           g_splitterDragStartScreenY = 0;
+    int                           g_splitterDragStartExtraPx = 0;
 
     void UpdatePeerActionButtons(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
@@ -834,6 +843,19 @@ namespace {
         EnableWindow(hBtnConn, isConnected ? FALSE : TRUE);
         EnableWindow(hBtnDisc, isConnected ? TRUE : FALSE);
         EnableWindow(hBtnDel,  TRUE);
+    }
+
+    int CalcClampedPeerExtraPx(int clientH, UINT dpi) {
+        int margin = DpiScale(14, dpi);
+        int basePeerY = DpiScale(308, dpi);
+        int basePeerH = DpiScale(105, dpi);
+        int splitterH = DpiScale(10, dpi);
+        int btnH = DpiScale(28, dpi);
+        // 保证三个操作按钮（连接设备 / 断开连接 / 删除配对）底部不超出窗口客户区底部
+        int fixedBelowPeer = DpiScale(1, dpi) + splitterH + DpiScale(4, dpi) + btnH + margin;
+        int maxExtraPx = std::max(0, clientH - (basePeerY + basePeerH + fixedBelowPeer));
+        int desiredExtraPx = DpiScale(std::max(0, g_peerListExtraLogicalH), dpi);
+        return std::clamp(desiredExtraPx, 0, maxExtraPx);
     }
 
     void LayoutConnectWindowControls(HWND hwnd) {
@@ -862,11 +884,25 @@ namespace {
         int ipEditX   = DpiScale(88, dpi);
         int ipEditW   = std::max(DpiScale(100, dpi), codeLblX - DpiScale(11, dpi) - ipEditX);
 
-        // 日志框宽度与高度随窗口变化
-        int logY = DpiScale(486, dpi);
-        int logH = std::max(DpiScale(116, dpi), ch - logY - margin);
+        // 已配对列表框及下方随动控件布局
+        int peerY     = DpiScale(308, dpi);
+        int extraPx   = CalcClampedPeerExtraPx(ch, dpi);
+        int peerH     = DpiScale(105, dpi) + extraPx;
+        int splitterY = peerY + peerH + DpiScale(1, dpi);
+        int splitterH = DpiScale(10, dpi);
+        int btnY      = splitterY + splitterH + DpiScale(4, dpi);
+        int btnH      = DpiScale(28, dpi);
+        int lblLogY   = btnY + btnH + DpiScale(12, dpi);
+        int lblLogH   = DpiScale(20, dpi);
+        int logY      = lblLogY + lblLogH + DpiScale(4, dpi);
+        int logH      = std::max(0, ch - logY - margin);
 
-        HDWP hdwp = BeginDeferWindowPos(10);
+        HWND hLblLog = GetDlgItem(hwnd, IDC_LBL_LOG);
+        HWND hLogEdit = GetDlgItem(hwnd, IDC_LOG_EDIT);
+        if (hLblLog) ShowWindow(hLblLog, (!g_qrZoomed && lblLogY + lblLogH <= ch - margin) ? SW_SHOW : SW_HIDE);
+        if (hLogEdit) ShowWindow(hLogEdit, (!g_qrZoomed && logH >= DpiScale(16, dpi)) ? SW_SHOW : SW_HIDE);
+
+        HDWP hdwp = BeginDeferWindowPos(15);
         if (hdwp) {
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_IP), nullptr, infoX, DpiScale(18, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_CODE), nullptr, infoX, DpiScale(48, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
@@ -876,17 +912,130 @@ namespace {
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_LBL_CODE), nullptr, codeLblX, DpiScale(250, dpi), codeLblW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_EDIT_CODE), nullptr, codeEditX, DpiScale(247, dpi), codeEditW, DpiScale(25, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_CONNECT), nullptr, btnConnX, DpiScale(246, dpi), btnConnW, DpiScale(27, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
-            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, margin, DpiScale(308, dpi), fullW, DpiScale(105, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
-            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_LOG_EDIT), nullptr, margin, logY, fullW, logH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_PEER_LIST), nullptr, margin, peerY, fullW, peerH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_PEER_SPLITTER), nullptr, margin, splitterY, fullW, splitterH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_RECONN), nullptr, DpiScale(14, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_DISCONN), nullptr, DpiScale(140, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_DELPEER), nullptr, DpiScale(266, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, hLblLog, nullptr, margin, lblLogY, DpiScale(350, dpi), lblLogH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, hLogEdit, nullptr, margin, logY, fullW, std::max(1, logH), SWP_NOZORDER | SWP_NOACTIVATE);
             EndDeferWindowPos(hdwp);
         }
 
-        const int refreshIds[] = { IDC_INFO_IP, IDC_INFO_CODE, IDC_INFO_HINT, IDC_LBL_CODE, IDC_EDIT_CODE, IDC_BTN_CONNECT };
+        const int refreshIds[] = {
+            IDC_INFO_IP, IDC_INFO_CODE, IDC_INFO_HINT, IDC_LBL_CODE, IDC_EDIT_CODE,
+            IDC_BTN_CONNECT, IDC_PEER_SPLITTER, IDC_BTN_RECONN, IDC_BTN_DISCONN, IDC_BTN_DELPEER, IDC_LBL_LOG
+        };
         for (int cid : refreshIds) {
             if (HWND hCtrl = GetDlgItem(hwnd, cid)) {
                 InvalidateRect(hCtrl, nullptr, TRUE);
             }
         }
+    }
+
+    LRESULT CALLBACK PeerSplitterWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        switch (msg) {
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            return TRUE;
+        case WM_MOUSEMOVE: {
+            if (g_isDraggingPeerSplitter && GetCapture() == hwnd) {
+                HWND hParent = GetParent(hwnd);
+                if (hParent && IsWindow(hParent)) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    int deltaY = pt.y - g_splitterDragStartScreenY;
+                    RECT rcClient{};
+                    GetClientRect(hParent, &rcClient);
+                    int ch = rcClient.bottom - rcClient.top;
+                    UINT dpi = GetWindowDpiSafe(hParent);
+                    int margin = DpiScale(14, dpi);
+                    int basePeerY = DpiScale(308, dpi);
+                    int basePeerH = DpiScale(105, dpi);
+                    int splitterH = DpiScale(10, dpi);
+                    int btnH = DpiScale(28, dpi);
+                    int fixedBelowPeer = DpiScale(1, dpi) + splitterH + DpiScale(4, dpi) + btnH + margin;
+                    int maxExtraPx = std::max(0, ch - (basePeerY + basePeerH + fixedBelowPeer));
+                    int newExtraPx = std::clamp(g_splitterDragStartExtraPx + deltaY, 0, maxExtraPx);
+                    int newLogicalExtra = MulDiv(newExtraPx, 96, static_cast<int>(dpi));
+                    if (newLogicalExtra != g_peerListExtraLogicalH) {
+                        g_peerListExtraLogicalH = newLogicalExtra;
+                        LayoutConnectWindowControls(hParent);
+                    }
+                }
+            } else if (!g_isHoveringPeerSplitter) {
+                g_isHoveringPeerSplitter = true;
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_isHoveringPeerSplitter) {
+                g_isHoveringPeerSplitter = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            HWND hParent = GetParent(hwnd);
+            if (hParent && IsWindow(hParent)) {
+                SetCapture(hwnd);
+                g_isDraggingPeerSplitter = true;
+                POINT pt{};
+                GetCursorPos(&pt);
+                g_splitterDragStartScreenY = pt.y;
+                RECT rcClient{};
+                GetClientRect(hParent, &rcClient);
+                g_splitterDragStartExtraPx = CalcClampedPeerExtraPx(rcClient.bottom - rcClient.top, GetWindowDpiSafe(hParent));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (g_isDraggingPeerSplitter) {
+                g_isDraggingPeerSplitter = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (g_isDraggingPeerSplitter) {
+                g_isDraggingPeerSplitter = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
+            int cw = rc.right - rc.left;
+            int ch = rc.bottom - rc.top;
+            int gripW = std::min(cw / 3, 48);
+            int gx1 = (cw - gripW) / 2;
+            int gx2 = gx1 + gripW;
+            int midY = ch / 2;
+
+            COLORREF gripColor = g_isDraggingPeerSplitter
+                ? GetSysColor(COLOR_HIGHLIGHT)
+                : (g_isHoveringPeerSplitter ? GetSysColor(COLOR_WINDOWTEXT) : GetSysColor(COLOR_BTNSHADOW));
+            HPEN hPen = CreatePen(PS_SOLID, 1, gripColor);
+            HGDIOBJ hOldPen = SelectObject(hdc, hPen);
+            MoveToEx(hdc, gx1, midY - 1, nullptr);
+            LineTo(hdc, gx2, midY - 1);
+            MoveToEx(hdc, gx1, midY + 1, nullptr);
+            LineTo(hdc, gx2, midY + 1);
+            SelectObject(hdc, hOldPen);
+            DeleteObject(hPen);
+
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     void UpdateZoomedQrLayout(HWND hwnd) {
@@ -1108,7 +1257,14 @@ namespace {
         return L".\\config.ini";
     }
 
+    static void LoadPeerListExtraLogicalHeight() {
+        std::wstring ini = GetConnectIniPath();
+        int extraH = static_cast<int>(GetPrivateProfileIntW(L"ConnectWindow", L"PeerListExtraH", 0, ini.c_str()));
+        g_peerListExtraLogicalH = std::max(0, extraH);
+    }
+
     static bool LoadConnectWindowRectLogical(int& outX, int& outY, int& outW, int& outH) {
+        LoadPeerListExtraLogicalHeight();
         std::wstring ini = GetConnectIniPath();
         wchar_t bufX[32]{}, bufY[32]{}, bufW[32]{}, bufH[32]{};
         GetPrivateProfileStringW(L"ConnectWindow", L"WinX", L"", bufX, 31, ini.c_str());
@@ -1134,6 +1290,13 @@ namespace {
 
     static void SaveConnectWindowRectLogical(HWND hConnWnd) {
         if (!hConnWnd || !IsWindow(hConnWnd)) return;
+        std::wstring ini = GetConnectIniPath();
+
+        // 始终保存不包含 DPI 缩放的已配对列表增高高度
+        wchar_t extraBuf[32]{};
+        wsprintfW(extraBuf, L"%d", std::max(0, g_peerListExtraLogicalH));
+        WritePrivateProfileStringW(L"ConnectWindow", L"PeerListExtraH", extraBuf, ini.c_str());
+
         RECT rc{};
         if (!IsIconic(hConnWnd) && !IsZoomed(hConnWnd)) {
             if (!GetWindowRect(hConnWnd, &rc)) return;
@@ -1161,7 +1324,6 @@ namespace {
         int logicalW = MulDiv(physW, 96, static_cast<int>(curDpi));
         int logicalH = MulDiv(physH, 96, static_cast<int>(curDpi));
 
-        std::wstring ini = GetConnectIniPath();
         wchar_t buf[32]{};
         wsprintfW(buf, L"%d", logicalX);
         WritePrivateProfileStringW(L"ConnectWindow", L"WinX", buf, ini.c_str());
@@ -1236,22 +1398,27 @@ namespace {
                 DpiScale(14, dpi), DpiScale(308, dpi), DpiScale(530, dpi), DpiScale(105, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_PEER_LIST), g_hInst, nullptr);
 
+            CreateWindowExW(0, L"MFilesSplitterClass", nullptr,
+                WS_CHILD | WS_VISIBLE,
+                DpiScale(14, dpi), DpiScale(414, dpi), DpiScale(530, dpi), DpiScale(10, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_PEER_SPLITTER), g_hInst, nullptr);
+
             CreateWindowExW(0, L"BUTTON", L"连接设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(14, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(14, dpi), DpiScale(428, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_RECONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"断开连接", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(140, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(140, dpi), DpiScale(428, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DISCONN), g_hInst, nullptr);
             CreateWindowExW(0, L"BUTTON", L"删除配对", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                DpiScale(266, dpi), DpiScale(422, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
+                DpiScale(266, dpi), DpiScale(428, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"运行与收发日志（最新消息在首行）：", WS_CHILD | WS_VISIBLE,
-                DpiScale(14, dpi), DpiScale(462, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
-                hwnd, nullptr, g_hInst, nullptr);
+                DpiScale(14, dpi), DpiScale(468, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_LBL_LOG), g_hInst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                DpiScale(14, dpi), DpiScale(486, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
+                DpiScale(14, dpi), DpiScale(492, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_LOG_EDIT), g_hInst, nullptr);
 
             ApplyFontToChildren(hwnd, g_hConnFont);
@@ -2227,6 +2394,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     regClass(L"MFilesAboutClass", AboutWndProc);
     regClass(L"MFilesTargetSelectClass", TargetSelectProc);
     regClass(L"MFilesProgressClass", ProgressWndProc);
+    regClass(L"MFilesSplitterClass", PeerSplitterWndProc);
 
     g_hMainWnd = CreateWindowExW(0, L"MFilesMainClass", L"传送门", WS_OVERLAPPEDWINDOW,
         0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
@@ -2271,6 +2439,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         HWND hActive = GetActiveWindow();
+        if (g_hConnectWnd && IsWindow(g_hConnectWnd) && hActive == g_hConnectWnd) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == 'V') {
+                bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (ctrlDown && !shiftDown && !altDown) {
+                    HWND hFocus = GetFocus();
+                    HWND hEditIp   = GetDlgItem(g_hConnectWnd, IDC_EDIT_IP);
+                    HWND hEditCode = GetDlgItem(g_hConnectWnd, IDC_EDIT_CODE);
+                    HWND hEditLog  = GetDlgItem(g_hConnectWnd, IDC_LOG_EDIT);
+                    if (hFocus != hEditIp && hFocus != hEditCode && hFocus != hEditLog) {
+                        SendMessageW(g_hMainWnd, WM_COMMAND, IDM_SEND_CLIP, 0);
+                        continue;
+                    }
+                }
+            }
+        }
         if (hActive && (hActive == g_hConnectWnd || hActive == g_hSettingsWnd || hActive == g_hAboutWnd || hActive == g_hTargetWnd || hActive == g_hProgressWnd)) {
             if (IsDialogMessageW(hActive, &msg)) {
                 continue;

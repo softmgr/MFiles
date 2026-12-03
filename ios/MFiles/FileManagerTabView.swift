@@ -432,112 +432,73 @@ final class AppFileStorageService {
     }
 }
 
-private struct FileRowGestureBridge: UIViewRepresentable {
-    var onTap: () -> Void
-    var onLongPress: () -> Void
-
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        v.backgroundColor = .clear
-
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        tap.cancelsTouchesInView = false
-
-        let lp = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        lp.minimumPressDuration = 0.45
-        lp.allowableMovement = 10
-        lp.cancelsTouchesInView = false
-
-        v.addGestureRecognizer(tap)
-        v.addGestureRecognizer(lp)
-        return v
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onTap = onTap
-        context.coordinator.onLongPress = onLongPress
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onTap: onTap, onLongPress: onLongPress)
-    }
-
-    final class Coordinator: NSObject {
-        var onTap: () -> Void
-        var onLongPress: () -> Void
-        private var didTriggerLongPress = false
-
-        init(onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
-            self.onTap = onTap
-            self.onLongPress = onLongPress
-        }
-
-        @objc func handleTap(_ gr: UITapGestureRecognizer) {
-            if gr.state == .ended {
-                if didTriggerLongPress {
-                    didTriggerLongPress = false
-                    return
-                }
-                onTap()
-            }
-        }
-
-        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
-            if gr.state == .began {
-                didTriggerLongPress = true
-                onLongPress()
-            } else if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
-                DispatchQueue.main.async {
-                    self.didTriggerLongPress = false
-                }
-            }
-        }
-    }
-}
-
 private struct ScrollOffsetObserver: UIViewRepresentable {
+    var isActive: Bool
     var onScroll: () -> Void
 
     func makeUIView(context: Context) -> ObserverView {
         let v = ObserverView()
         v.isUserInteractionEnabled = false
         v.backgroundColor = .clear
+        v.isActive = isActive
         v.onScroll = onScroll
         return v
     }
 
     func updateUIView(_ uiView: ObserverView, context: Context) {
+        uiView.isActive = isActive
         uiView.onScroll = onScroll
+        uiView.attachIfNeeded()
     }
 
     final class ObserverView: UIView {
+        var isActive: Bool = false
         var onScroll: (() -> Void)?
         private var obs: NSKeyValueObservation?
+        private weak var observedScrollView: UIScrollView?
         private var lastY: CGFloat = 0
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            obs?.invalidate()
-            obs = nil
-            guard window != nil else { return }
-            var cur = superview
-            while let v = cur {
-                if let sv = v as? UIScrollView {
-                    lastY = sv.contentOffset.y
-                    obs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
-                        guard let self = self else { return }
-                        let newY = scrollView.contentOffset.y
-                        if abs(newY - self.lastY) > 1.5 {
-                            self.lastY = newY
-                            DispatchQueue.main.async {
-                                self.onScroll?()
-                            }
+            if window == nil {
+                obs?.invalidate()
+                obs = nil
+                observedScrollView = nil
+            } else {
+                attachIfNeeded()
+            }
+        }
+
+        func attachIfNeeded() {
+            guard window != nil, observedScrollView == nil else { return }
+            guard let sv = Self.findScrollView(from: self) else { return }
+            observedScrollView = sv
+            lastY = sv.contentOffset.y
+            obs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+                guard let self = self else { return }
+                let newY = scrollView.contentOffset.y
+                let dy = abs(newY - self.lastY)
+                self.lastY = newY
+                if self.isActive && dy > 2.0 {
+                    DispatchQueue.main.async {
+                        if self.isActive {
+                            self.onScroll?()
                         }
                     }
-                    break
+                }
+            }
+        }
+
+        private static func findScrollView(from view: UIView) -> UIScrollView? {
+            var cur: UIView? = view.superview
+            while let v = cur {
+                if let sv = v as? UIScrollView { return sv }
+                for sub in v.subviews {
+                    if let sv = sub as? UIScrollView { return sv }
                 }
                 cur = v.superview
             }
+            return nil
         }
 
         deinit {
@@ -740,6 +701,7 @@ struct FileManagerTabView: View {
     private static let kIsTrashKey = "mfiles_fm_is_trash_mode"
     private static let kSortColKey = "mfiles_fm_sort_col"
     private static let kSortOrderKey = "mfiles_fm_sort_order"
+    private static let rowHeight: CGFloat = 54
 
     @State private var isTrashMode: Bool = UserDefaults.standard.bool(forKey: "mfiles_fm_is_trash_mode")
     @State private var sortColumn: FileSortColumn = FileSortColumn(rawValue: UserDefaults.standard.integer(forKey: "mfiles_fm_sort_col")) ?? .none
@@ -838,7 +800,9 @@ struct FileManagerTabView: View {
                 let items = AppFileStorageService.shared.listTrash(sortColumn: col, sortOrder: order)
                 DispatchQueue.main.async {
                     if self.isTrashMode && self.loadGeneration == expectedGen {
-                        self.allTrash = items
+                        if self.allTrash != items {
+                            self.allTrash = items
+                        }
                     }
                 }
             } else {
@@ -846,9 +810,8 @@ struct FileManagerTabView: View {
                 let key = "\(dir.standardizedFileURL.path)|\(col.rawValue)|\(order.rawValue)"
                 DispatchQueue.main.async {
                     if !self.isTrashMode && self.loadGeneration == expectedGen {
-                        let prev = self.dirCache[key]
                         self.dirCache[key] = items
-                        if prev != items || self.allFiles.isEmpty {
+                        if self.allFiles != items {
                             self.allFiles = items
                         }
                     }
@@ -1139,22 +1102,13 @@ struct FileManagerTabView: View {
                     .cornerRadius(8)
                     .padding(.horizontal, 16)
 
-                    // 文件 / 回收站列表（使用 LazyVStack 按需懒加载可见页及缓冲行，消除大目录卡顿）
+                    // 文件 / 回收站列表（固定行高 + 纯 SwiftUI 手势，消除滚动掉帧与顶部回弹抽搐）
                     ScrollViewReader { scrollProxy in
                         ScrollView(.vertical, showsIndicators: true) {
                             LazyVStack(spacing: 6) {
                                 Color.clear
                                     .frame(height: 0)
                                     .id("FM_TOP_ANCHOR")
-                                    .background(
-                                        ScrollOffsetObserver {
-                                            if singleActionFile != nil || singleActionTrash != nil {
-                                                singleActionFile = nil
-                                                singleActionTrash = nil
-                                                activeToolbarGlobalRect = .zero
-                                            }
-                                        }
-                                    )
 
                                 if !isTrashMode {
                                     let list = filteredFiles
@@ -1162,50 +1116,31 @@ struct FileManagerTabView: View {
 
                                     if showParentRow {
                                         let rel = AppFileStorageService.shared.relativePath(of: currentDir)
-                                        ZStack(alignment: .leading) {
-                                            // 隐藏的等高参照骨架，保证“..”行高与普通文件/文件夹行逐像素一致
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text("..")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .lineLimit(1)
-                                                Text("0000-00-00 00:00:00")
-                                                    .font(.caption2)
-                                                    .lineLimit(1)
-                                            }
-                                            .opacity(0)
-                                            .accessibility(hidden: true)
+                                        HStack(alignment: .center, spacing: 8) {
+                                            Image(systemName: "folder.fill")
+                                                .font(.system(size: 15))
+                                                .foregroundColor(.accentColor)
+                                                .frame(width: 22, alignment: .center)
 
-                                            HStack(alignment: .center, spacing: 8) {
-                                                Image(systemName: "folder.fill")
-                                                    .font(.system(size: 15))
-                                                    .foregroundColor(.accentColor)
-                                                    .frame(width: 22, alignment: .center)
+                                            Text("..")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundColor(.primary)
 
-                                                Text("..")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundColor(.primary)
-
-                                                Text("根目录 / \(rel)")
-                                                    .font(.caption2)
-                                                    .foregroundColor(.secondary)
-                                                    .lineLimit(2)
-                                                    .fixedSize(horizontal: false, vertical: true)
-                                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                            }
+                                            Text("根目录 / \(rel)")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(2)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                         }
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
+                                        .frame(height: Self.rowHeight)
                                         .background(rowBackgroundColor(for: 0))
                                         .cornerRadius(8)
                                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                        .overlay(
-                                            FileRowGestureBridge(
-                                                onTap: {
-                                                    navigateToDirectory(currentDir.deletingLastPathComponent())
-                                                },
-                                                onLongPress: {}
-                                            )
-                                        )
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            navigateToDirectory(currentDir.deletingLastPathComponent())
+                                        }
                                     }
 
                                     if list.isEmpty && !showParentRow {
@@ -1237,91 +1172,97 @@ struct FileManagerTabView: View {
                                                         .foregroundColor(isChecked ? .accentColor : .secondary)
                                                 }
 
-                                                Image(systemName: item.symbolName)
-                                                    .font(.system(size: 15))
-                                                    .foregroundColor(item.symbolColor)
-                                                    .frame(width: 22, alignment: .center)
+                                                HStack(spacing: 8) {
+                                                    Image(systemName: item.symbolName)
+                                                        .font(.system(size: 15))
+                                                        .foregroundColor(item.symbolColor)
+                                                        .frame(width: 22, alignment: .center)
 
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(item.name)
-                                                        .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
-                                                        .foregroundColor(.primary)
-                                                        .lineLimit(1)
+                                                    VStack(alignment: .leading, spacing: 4) {
+                                                        Text(item.name)
+                                                            .font(.subheadline.weight(item.isDirectory ? .semibold : .regular))
+                                                            .foregroundColor(.primary)
+                                                            .lineLimit(1)
 
-                                                    Text("\(item.formattedDate)   ·   \(item.formattedSize)")
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                        .lineLimit(1)
+                                                        Text("\(item.formattedDate)   ·   \(item.formattedSize)")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
                                                 }
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                            }
-                                            .padding(.leading, 12)
-                                            .padding(.trailing, isMultiSelect ? 12 : 44)
-                                            .padding(.vertical, 9)
-                                            .background(rowBackgroundColor(for: rowIdx))
-                                            .cornerRadius(8)
-                                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                            .overlay(
-                                                FileRowGestureBridge(
-                                                    onTap: {
-                                                        if isMultiSelect {
-                                                            if selectedPaths.contains(item.id) {
-                                                                selectedPaths.remove(item.id)
-                                                            } else {
-                                                                selectedPaths.insert(item.id)
-                                                            }
-                                                        } else if singleActionFile != nil {
+                                                .contentShape(Rectangle())
+                                                .onTapGesture {
+                                                    if isMultiSelect {
+                                                        if selectedPaths.contains(item.id) {
+                                                            selectedPaths.remove(item.id)
+                                                        } else {
+                                                            selectedPaths.insert(item.id)
+                                                        }
+                                                    } else if singleActionFile != nil {
+                                                        singleActionFile = nil
+                                                        activeToolbarGlobalRect = .zero
+                                                    } else {
+                                                        if item.isDirectory {
+                                                            navigateToDirectory(item.url)
+                                                        } else {
+                                                            triggerSendItems([item])
+                                                        }
+                                                    }
+                                                }
+                                                .onLongPressGesture(minimumDuration: 0.45) {
+                                                    triggerLongPress()
+                                                }
+
+                                                if !isMultiSelect {
+                                                    Button {
+                                                        if singleActionFile?.id == item.id {
                                                             singleActionFile = nil
                                                             activeToolbarGlobalRect = .zero
                                                         } else {
-                                                            if item.isDirectory {
-                                                                navigateToDirectory(item.url)
-                                                            } else {
-                                                                triggerSendItems([item])
-                                                            }
+                                                            singleActionFile = item
                                                         }
-                                                    },
-                                                    onLongPress: triggerLongPress
-                                                )
-                                            )
-                                            .overlay(
-                                                GeometryReader { rowGeo in
-                                                    HStack {
-                                                        Spacer()
-                                                        if !isMultiSelect {
-                                                            Button {
-                                                                let rect = rowGeo.frame(in: .named("FileManagerSpace"))
-                                                                if singleActionFile?.id == item.id {
-                                                                    singleActionFile = nil
-                                                                    activeToolbarGlobalRect = .zero
-                                                                } else {
-                                                                    singleActionAnchorRect = rect
-                                                                    singleActionFile = item
-                                                                }
-                                                            } label: {
-                                                                Text("...")
-                                                                    .font(.system(size: 16, weight: .bold))
-                                                                    .foregroundColor(.secondary)
-                                                                    .frame(width: 40, height: 38)
-                                                                    .contentShape(Rectangle())
+                                                    } label: {
+                                                        Text("...")
+                                                            .font(.system(size: 16, weight: .bold))
+                                                            .foregroundColor(.secondary)
+                                                            .frame(width: 36, height: 38)
+                                                            .contentShape(Rectangle())
+                                                    }
+                                                    .buttonStyle(PlainButtonStyle())
+                                                    .simultaneousGesture(
+                                                        LongPressGesture(minimumDuration: 0.45)
+                                                            .onEnded { _ in
+                                                                triggerLongPress()
                                                             }
-                                                            .buttonStyle(PlainButtonStyle())
-                                                            .simultaneousGesture(
-                                                                LongPressGesture(minimumDuration: 0.45)
-                                                                    .onEnded { _ in
-                                                                        triggerLongPress()
-                                                                    }
-                                                            )
+                                                    )
+                                                }
+                                            }
+                                            .padding(.leading, 12)
+                                            .padding(.trailing, isMultiSelect ? 12 : 4)
+                                            .frame(height: Self.rowHeight)
+                                            .background(rowBackgroundColor(for: rowIdx))
+                                            .cornerRadius(8)
+                                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
+                                            .background(
+                                                Group {
+                                                    if singleActionFile?.id == item.id {
+                                                        GeometryReader { rowGeo -> Color in
+                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                            DispatchQueue.main.async {
+                                                                if self.singleActionAnchorRect != rect {
+                                                                    self.singleActionAnchorRect = rect
+                                                                }
+                                                            }
+                                                            return Color.clear
                                                         }
                                                     }
-                                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                                    .padding(.trailing, 4)
                                                 }
                                             )
                                         }
                                     }
                                 } else {
-                                    // 回收站列表（同样使用 LazyVStack 懒加载）
+                                    // 回收站列表（同样保持固定行高与零开销手势）
                                     let trashList = filteredTrash
                                     if trashList.isEmpty {
                                         Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "回收站为空" : "回收站中未找到匹配项")
@@ -1362,43 +1303,49 @@ struct FileManagerTabView: View {
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                             }
                                             .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
+                                            .frame(height: Self.rowHeight)
                                             .background(rowBackgroundColor(for: idx))
                                             .cornerRadius(8)
                                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.22), lineWidth: 0.8))
-                                            .overlay(
-                                                GeometryReader { rowGeo in
-                                                    FileRowGestureBridge(
-                                                        onTap: {
-                                                            if isMultiSelect {
-                                                                if selectedPaths.contains(item.trashId) {
-                                                                    selectedPaths.remove(item.trashId)
-                                                                } else {
-                                                                    selectedPaths.insert(item.trashId)
-                                                                }
-                                                            } else {
-                                                                let rect = rowGeo.frame(in: .named("FileManagerSpace"))
-                                                                if singleActionTrash?.trashId == item.trashId {
-                                                                    singleActionTrash = nil
-                                                                    activeToolbarGlobalRect = .zero
-                                                                } else {
-                                                                    singleActionAnchorRect = rect
-                                                                    singleActionTrash = item
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                if isMultiSelect {
+                                                    if selectedPaths.contains(item.trashId) {
+                                                        selectedPaths.remove(item.trashId)
+                                                    } else {
+                                                        selectedPaths.insert(item.trashId)
+                                                    }
+                                                } else if singleActionTrash?.trashId == item.trashId {
+                                                    singleActionTrash = nil
+                                                    activeToolbarGlobalRect = .zero
+                                                } else {
+                                                    singleActionTrash = item
+                                                }
+                                            }
+                                            .onLongPressGesture(minimumDuration: 0.45) {
+                                                let gen = UIImpactFeedbackGenerator(style: .medium)
+                                                gen.impactOccurred()
+                                                if !isMultiSelect {
+                                                    singleActionTrash = nil
+                                                    activeToolbarGlobalRect = .zero
+                                                    isMultiSelect = true
+                                                    selectedPaths.removeAll()
+                                                }
+                                                selectedPaths.insert(item.trashId)
+                                            }
+                                            .background(
+                                                Group {
+                                                    if singleActionTrash?.trashId == item.trashId {
+                                                        GeometryReader { rowGeo -> Color in
+                                                            let rect = rowGeo.frame(in: .named("FileManagerSpace"))
+                                                            DispatchQueue.main.async {
+                                                                if self.singleActionAnchorRect != rect {
+                                                                    self.singleActionAnchorRect = rect
                                                                 }
                                                             }
-                                                        },
-                                                        onLongPress: {
-                                                            let gen = UIImpactFeedbackGenerator(style: .medium)
-                                                            gen.impactOccurred()
-                                                            if !isMultiSelect {
-                                                                singleActionTrash = nil
-                                                                activeToolbarGlobalRect = .zero
-                                                                isMultiSelect = true
-                                                                selectedPaths.removeAll()
-                                                            }
-                                                            selectedPaths.insert(item.trashId)
+                                                            return Color.clear
                                                         }
-                                                    )
+                                                    }
                                                 }
                                             )
                                         }
@@ -1408,6 +1355,13 @@ struct FileManagerTabView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 128)
                         }
+                        .background(
+                            ScrollOffsetObserver(isActive: hasSingleActionBar) {
+                                singleActionFile = nil
+                                singleActionTrash = nil
+                                activeToolbarGlobalRect = .zero
+                            }
+                        )
                         .onChange(of: scrollTopTrigger) { _ in
                             scrollProxy.scrollTo("FM_TOP_ANCHOR", anchor: .top)
                         }
