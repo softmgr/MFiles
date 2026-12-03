@@ -2271,7 +2271,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (endIdx < filtered.size) {
-                    val nextTask = Runnable { appendFileBatch(endIdx, 45) }
+                    val nextTask = Runnable { appendFileBatch(endIdx, 80) }
                     fmRenderRunnable = nextTask
                     historyHandler.post(nextTask)
                 } else {
@@ -2279,8 +2279,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // 首帧立即渲染前 35 项（覆盖第 1 页和第 2 页），剩余项分批异步追加，消除主线程卡顿
-            appendFileBatch(0, 35)
+            // 首帧立即渲染前 60 项（覆盖第 1 页和第 2 页），剩余项分批异步追加，消除主线程卡顿
+            appendFileBatch(0, 60)
         } else {
             // 回收站列表（同样为所有文件/文件夹显示左侧图标，文本严格左对齐）
             val filteredTrash = if (kw.isEmpty()) fmAllTrash else fmAllTrash.filter {
@@ -2397,7 +2397,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (endIdx < filteredTrash.size) {
-                    val nextTask = Runnable { appendTrashBatch(endIdx, 45) }
+                    val nextTask = Runnable { appendTrashBatch(endIdx, 80) }
                     fmRenderRunnable = nextTask
                     historyHandler.post(nextTask)
                 } else {
@@ -2405,7 +2405,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            appendTrashBatch(0, 35)
+            appendTrashBatch(0, 60)
         }
     }
 
@@ -3002,7 +3002,7 @@ class MainActivity : ComponentActivity() {
         var lastFmScrollY = 0
         fmScroll.viewTreeObserver.addOnScrollChangedListener {
             val curY = fmScroll.scrollY
-            if (curY != lastFmScrollY) {
+            if (kotlin.math.abs(curY - lastFmScrollY) > dp(2)) {
                 lastFmScrollY = curY
                 if (!fmMultiSelect && (fmActionSingleFile != null || fmActionSingleTrash != null)) {
                     hideFmActionBar()

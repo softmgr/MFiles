@@ -851,7 +851,7 @@ namespace {
         int basePeerH = DpiScale(105, dpi);
         int splitterH = DpiScale(10, dpi);
         int btnH = DpiScale(28, dpi);
-        // 保证三个操作按钮（连接设备 / 断开连接 / 删除配对）底部不超出窗口客户区底部
+        // 保证下方三个操作按钮（连接设备 / 断开连接 / 删除配对）始终保留在窗口底部内，不会被移出窗口
         int fixedBelowPeer = DpiScale(1, dpi) + splitterH + DpiScale(4, dpi) + btnH + margin;
         int maxExtraPx = std::max(0, clientH - (basePeerY + basePeerH + fixedBelowPeer));
         int desiredExtraPx = DpiScale(std::max(0, g_peerListExtraLogicalH), dpi);
@@ -884,7 +884,7 @@ namespace {
         int ipEditX   = DpiScale(88, dpi);
         int ipEditW   = std::max(DpiScale(100, dpi), codeLblX - DpiScale(11, dpi) - ipEditX);
 
-        // 已配对列表框及下方随动控件布局
+        // 已配对列表框拉高后，同步下移下方按钮与日志框
         int peerY     = DpiScale(308, dpi);
         int extraPx   = CalcClampedPeerExtraPx(ch, dpi);
         int peerH     = DpiScale(105, dpi) + extraPx;
@@ -1292,7 +1292,7 @@ namespace {
         if (!hConnWnd || !IsWindow(hConnWnd)) return;
         std::wstring ini = GetConnectIniPath();
 
-        // 始终保存不包含 DPI 缩放的已配对列表增高高度
+        // 保存不包含 DPI 缩放的已配对列表增高高度
         wchar_t extraBuf[32]{};
         wsprintfW(extraBuf, L"%d", std::max(0, g_peerListExtraLogicalH));
         WritePrivateProfileStringW(L"ConnectWindow", L"PeerListExtraH", extraBuf, ini.c_str());
@@ -2390,11 +2390,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
     regClass(L"MFilesMainClass", MainWndProc);
     regClass(L"MFilesConnectClass", ConnectWndProc);
+    regClass(L"MFilesSplitterClass", PeerSplitterWndProc);
     regClass(L"MFilesSettingsClass", SettingsWndProc);
     regClass(L"MFilesAboutClass", AboutWndProc);
     regClass(L"MFilesTargetSelectClass", TargetSelectProc);
     regClass(L"MFilesProgressClass", ProgressWndProc);
-    regClass(L"MFilesSplitterClass", PeerSplitterWndProc);
 
     g_hMainWnd = CreateWindowExW(0, L"MFilesMainClass", L"传送门", WS_OVERLAPPEDWINDOW,
         0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
