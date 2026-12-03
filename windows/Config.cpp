@@ -6,8 +6,6 @@
 #include <sstream>
 #include <algorithm>
 #include <mutex>
-#include <set>
-#include <utility>
 #include "Config.h"
 #include "Constants.h"
 
@@ -88,7 +86,7 @@ void AppConfig::Load() {
 
     autoSendClipboard_ = (GetPrivateProfileIntW(L"General", L"AutoSendClipboard", 0, iniPath.c_str()) != 0);
 
-    // 加载已配对设备 peers.dat，同时按 deviceId 与 IP:端口 清洗历史重复记录
+    // 加载已配对设备 peers.dat
     savedPeers_.clear();
     bool needRewritePeers = false;
     std::wstring peersPath = GetMFilesDataDir() + L"\\peers.dat";
@@ -116,21 +114,24 @@ void AppConfig::Load() {
             p.port     = NormalizePeerPort(static_cast<uint16_t>(std::atoi(portStr.c_str())));
             p.pairCode = TrimCfgStr(code);
 
-            bool isDup = false;
+            bool dup = false;
             for (auto& existing : savedPeers_) {
                 bool sameId = (existing.deviceId == p.deviceId);
-                bool sameEndpoint = (!p.ip.empty() && existing.ip == p.ip &&
-                    NormalizePeerPort(existing.port) == p.port);
-                if (sameId || sameEndpoint) {
+                // 仅当 IP、端口与 6 位配对码三者全部相同时才判定为同一物理设备的历史残留记录
+                bool sameReinstalledDevice = (!p.ip.empty() && !p.pairCode.empty() &&
+                    existing.ip == p.ip &&
+                    NormalizePeerPort(existing.port) == p.port &&
+                    existing.pairCode == p.pairCode);
+                if (sameId || sameReinstalledDevice) {
                     if (existing.pairCode.empty() && !p.pairCode.empty()) {
                         existing.pairCode = p.pairCode;
                     }
-                    isDup = true;
+                    dup = true;
                     needRewritePeers = true;
                     break;
                 }
             }
-            if (isDup) continue;
+            if (dup) continue;
 
             savedPeers_.push_back(p);
         }
@@ -247,22 +248,26 @@ void AppConfig::UpsertSavedPeer(const PeerInfo& peer) {
     clean.connected = false;
     if (clean.deviceId.empty()) return;
 
-    auto isSameDeviceOrEndpoint = [&](const PeerInfo& old) -> bool {
+    for (const auto& old : savedPeers_) {
+        if (old.deviceId == clean.deviceId && clean.pairCode.empty() && !old.pairCode.empty()) {
+            clean.pairCode = old.pairCode;
+            break;
+        }
+    }
+
+    auto isSamePeerRecord = [&](const PeerInfo& old) -> bool {
         if (old.deviceId == clean.deviceId) return true;
-        if (!clean.ip.empty() && old.ip == clean.ip && NormalizePeerPort(old.port) == clean.port) {
+        if (!clean.ip.empty() && !clean.pairCode.empty() &&
+            old.ip == clean.ip &&
+            NormalizePeerPort(old.port) == clean.port &&
+            old.pairCode == clean.pairCode) {
             return true;
         }
         return false;
     };
 
-    for (const auto& old : savedPeers_) {
-        if (isSameDeviceOrEndpoint(old) && clean.pairCode.empty() && !old.pairCode.empty()) {
-            clean.pairCode = old.pairCode;
-            break;
-        }
-    }
     savedPeers_.erase(
-        std::remove_if(savedPeers_.begin(), savedPeers_.end(), isSameDeviceOrEndpoint),
+        std::remove_if(savedPeers_.begin(), savedPeers_.end(), isSamePeerRecord),
         savedPeers_.end());
     // 每次连接（含重连）均将该设备移至首位，确保末尾始终为距离现在最久未连接的设备
     savedPeers_.insert(savedPeers_.begin(), clean);

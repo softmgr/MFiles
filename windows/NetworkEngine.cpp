@@ -508,7 +508,6 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
     session->sock = s;
     session->lastSendMs = GetTickCount64();
     session->lastRecvMs = GetTickCount64();
-    uint16_t effectivePort = MFilesConst::DEFAULT_PORT;
 
     if (isOutbound) {
         bool isReconnect = false;
@@ -580,21 +579,12 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
         }
 
-        effectivePort = (peerPort > 0) ? peerPort : MFilesConst::DEFAULT_PORT;
+        uint16_t effectivePort = (peerPort > 0) ? peerPort : MFilesConst::DEFAULT_PORT;
         AppConfig::Instance().ClearPeerUnpaired(peerId);
         session->info = { peerId, peerName, remoteIp, effectivePort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
         {
             MutexGuard dlk(discoveryMutex_);
-            for (auto it = discovered_.begin(); it != discovered_.end(); ) {
-                uint16_t dPort = (it->second.port > 0) ? it->second.port : MFilesConst::DEFAULT_PORT;
-                if (it->first != session->info.deviceId && !remoteIp.empty() &&
-                    it->second.ip == remoteIp && dPort == effectivePort) {
-                    it = discovered_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
             discovered_[session->info.deviceId] = {
                 session->info.deviceId, session->info.name, remoteIp, effectivePort, GetTickCount64()
             };
@@ -693,40 +683,25 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
         PeerInfo saved;
         bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
         std::string storedCode = !peerOwnCode.empty() ? peerOwnCode : (alreadyPaired ? saved.pairCode : "");
-        effectivePort = (peerPort > 0) ? peerPort : MFilesConst::DEFAULT_PORT;
+        uint16_t effectivePort = (peerPort > 0) ? peerPort : MFilesConst::DEFAULT_PORT;
         session->info = { peerId, peerName, remoteIp, effectivePort, storedCode, true };
         AppConfig::Instance().UpsertSavedPeer(session->info);
         {
             MutexGuard dlk(discoveryMutex_);
-            for (auto it = discovered_.begin(); it != discovered_.end(); ) {
-                uint16_t dPort = (it->second.port > 0) ? it->second.port : MFilesConst::DEFAULT_PORT;
-                if (it->first != session->info.deviceId && !remoteIp.empty() &&
-                    it->second.ip == remoteIp && dPort == effectivePort) {
-                    it = discovered_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
             discovered_[session->info.deviceId] = {
                 session->info.deviceId, session->info.name, remoteIp, effectivePort, GetTickCount64()
             };
         }
     }
 
-    // 注册活跃会话（若同一设备或同 IP:端口 已有旧连接则替换）
+    // 注册活跃会话（若同一 deviceId 已有旧连接则替换）
     {
         MutexGuard lk(sessionsMutex_);
-        for (auto it = sessions_.begin(); it != sessions_.end(); ) {
-            uint16_t sPort = (it->second->info.port > 0) ? it->second->info.port : MFilesConst::DEFAULT_PORT;
-            if (it->first == session->info.deviceId ||
-                (!remoteIp.empty() && it->second->info.ip == remoteIp && sPort == effectivePort)) {
-                it->second->alive = false;
-                closesocket(it->second->sock);
-                CloseSessionFile(*it->second, true);
-                it = sessions_.erase(it);
-            } else {
-                ++it;
-            }
+        auto it = sessions_.find(session->info.deviceId);
+        if (it != sessions_.end()) {
+            it->second->alive = false;
+            closesocket(it->second->sock);
+            CloseSessionFile(*it->second, true);
         }
         sessions_[session->info.deviceId] = session;
     }
@@ -1379,21 +1354,16 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
     uint64_t now = GetTickCount64();
     std::vector<PeerDisplayItem> out;
     std::set<std::string> seenIds;
-    std::set<std::pair<std::string, uint16_t>> seenEndpoints;
-
-    auto normPort = [](uint16_t p) -> uint16_t {
-        return (p > 0) ? p : MFilesConst::DEFAULT_PORT;
-    };
 
     auto savedList = AppConfig::Instance().GetSavedPeers();
     MutexGuard slk(sessionsMutex_);
     MutexGuard dlk(discoveryMutex_);
 
-    // 按保存顺序（最近连接排在首位）遍历已配对设备，杜绝同设备或同 IP:端口 出现两行
+    // 按保存顺序（最近连接排在首位）遍历已配对设备，仅按 deviceId 去重，保留所有已配对设备
     for (auto p : savedList) {
         p.deviceId = TrimStr(p.deviceId);
-        p.ip = TrimStr(p.ip);
         if (p.deviceId.empty() || seenIds.count(p.deviceId)) continue;
+        seenIds.insert(p.deviceId);
 
         PeerDisplayItem item;
         item.info = p;
@@ -1401,7 +1371,7 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
         if (sit != sessions_.end() && sit->second->alive) {
             item.info.connected = true;
             item.info.ip = sit->second->info.ip;
-            item.info.port = normPort(sit->second->info.port);
+            item.info.port = sit->second->info.port;
             item.info.name = sit->second->info.name;
         } else {
             item.info.connected = false;
@@ -1409,18 +1379,10 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
             if (dit != discovered_.end() && (now - dit->second.lastSeenTick < 15000)) {
                 item.onlineInLan = true;
                 item.info.ip = dit->second.ip;
-                item.info.port = normPort(dit->second.port);
+                item.info.port = dit->second.port;
                 item.info.name = dit->second.name;
-            } else {
-                item.info.port = normPort(item.info.port);
             }
         }
-
-        auto ep = std::make_pair(item.info.ip, normPort(item.info.port));
-        if (!item.info.ip.empty() && seenEndpoints.count(ep)) continue;
-
-        seenIds.insert(p.deviceId);
-        if (!item.info.ip.empty()) seenEndpoints.insert(ep);
         out.push_back(std::move(item));
     }
 
@@ -1429,17 +1391,10 @@ std::vector<PeerDisplayItem> NetworkEngine::GetAllPeersMerged() const {
         if (!kv.second->alive) continue;
         std::string cid = TrimStr(kv.first);
         if (seenIds.count(cid)) continue;
-
+        seenIds.insert(cid);
         PeerDisplayItem item;
         item.info = kv.second->info;
-        item.info.port = normPort(item.info.port);
         item.info.connected = true;
-
-        auto ep = std::make_pair(item.info.ip, item.info.port);
-        if (!item.info.ip.empty() && seenEndpoints.count(ep)) continue;
-
-        seenIds.insert(cid);
-        if (!item.info.ip.empty()) seenEndpoints.insert(ep);
         out.insert(out.begin(), std::move(item));
     }
     return out;
