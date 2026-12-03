@@ -877,6 +877,7 @@ class MainActivity : ComponentActivity() {
     private inner class SwipeRevealLayout(
         context: Context,
         private val peerId: String,
+        private val deleteView: View,
         private val foregroundView: View,
         private val deleteWidthPx: Float
     ) : FrameLayout(context) {
@@ -892,6 +893,9 @@ class MainActivity : ComponentActivity() {
             if (isHorizontalDrag == dragging) return
             isHorizontalDrag = dragging
             isSwipingPeerRow = dragging
+            if (dragging) {
+                deleteView.visibility = View.VISIBLE
+            }
             if (!dragging && pendingRefreshAfterSwipe) {
                 pendingRefreshAfterSwipe = false
                 post { refreshAll() }
@@ -908,9 +912,15 @@ class MainActivity : ComponentActivity() {
                     .setDuration(220L)
                     .setInterpolator(DecelerateInterpolator(2.2f))
                     .withLayer()
+                    .withEndAction {
+                        if (foregroundView.translationX >= -0.5f) {
+                            deleteView.visibility = View.INVISIBLE
+                        }
+                    }
                     .start()
             } else {
                 foregroundView.translationX = 0f
+                deleteView.visibility = View.INVISIBLE
             }
         }
 
@@ -920,6 +930,7 @@ class MainActivity : ComponentActivity() {
             }
             swipedOpenPeerId = peerId
             openSwipeLayout = this
+            deleteView.visibility = View.VISIBLE
             foregroundView.animate().cancel()
             if (animated) {
                 foregroundView.animate()
@@ -1022,7 +1033,9 @@ class MainActivity : ComponentActivity() {
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (isHorizontalDrag) {
-                        foregroundView.translationX = (startTransX + dx).coerceIn(-deleteWidthPx, 0f)
+                        val nextX = (startTransX + dx).coerceIn(-deleteWidthPx, 0f)
+                        deleteView.visibility = if (nextX < -0.5f) View.VISIBLE else View.INVISIBLE
+                        foregroundView.translationX = nextX
                         return true
                     }
                 }
@@ -3894,17 +3907,18 @@ class MainActivity : ComponentActivity() {
             val deleteWidthPx = dp(76).toFloat()
             for (p in savedPeers) {
                 val isOnlineOrConnected = p.connected || p.onlineInLan
+                val isInitiallyOpen = (swipedOpenPeerId == p.deviceId)
 
                 val foregroundRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setBackgroundColor(cardBgColor)
+                    background = makeRoundedBg(cardBgColor, radiusDp = 8)
                     setPadding(dp(10), dp(8), dp(10), dp(8))
                     layoutParams = FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT
                     )
-                    if (swipedOpenPeerId == p.deviceId) {
+                    if (isInitiallyOpen) {
                         translationX = -deleteWidthPx
                     }
                 }
@@ -3978,7 +3992,8 @@ class MainActivity : ComponentActivity() {
                     textSize = 13.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(Color.WHITE)
-                    background = makeRoundedBg(destructiveSolid, radiusDp = 0)
+                    background = makeRoundedBg(destructiveSolid, radiusDp = 8)
+                    visibility = if (isInitiallyOpen) View.VISIBLE else View.INVISIBLE
                     stateListAnimator = null
                     elevation = 0f
                     minWidth = 0
@@ -4006,13 +4021,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                swipeWrapper = SwipeRevealLayout(this, p.deviceId, foregroundRow, deleteWidthPx).apply {
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                        cornerRadius = dp(8).toFloat()
-                        setColor(cardBgColor)
-                    }
-                    clipToOutline = true
+                swipeWrapper = SwipeRevealLayout(this, p.deviceId, btnDel, foregroundRow, deleteWidthPx).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -4022,7 +4031,7 @@ class MainActivity : ComponentActivity() {
                     addView(btnDel)
                     addView(foregroundRow)
                 }
-                if (swipedOpenPeerId == p.deviceId) {
+                if (isInitiallyOpen) {
                     openSwipeLayout = swipeWrapper
                 }
                 peersContainer.addView(swipeWrapper)
@@ -4205,7 +4214,7 @@ class MainActivity : ComponentActivity() {
         }
         rootFrame.addView(frameBox)
 
-        // 顶部提示文字（原在底部，现移至顶部）
+        // 顶部提示文字
         val tvHint = TextView(this).apply {
             text = if (withCamera) "将取景框对准 传送门 二维码（支持双指缩放 / 点击屏幕对焦）"
                    else "请点击右下角“从相册选择”选取二维码图片"
@@ -4226,10 +4235,11 @@ class MainActivity : ComponentActivity() {
         }
         rootFrame.addView(tvHint)
 
-        // 底部操作栏：取消 + 手电筒 + 从相册选择（原在顶部，现移至底部方便单手点击）
+        // 底部操作栏：取消 + 手电筒 + 从相册选择（等宽加宽按钮，缩小间距方便按压）
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(16), dp(12), dp(16), dp(32))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(32))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -4238,26 +4248,55 @@ class MainActivity : ComponentActivity() {
         }
         val btnCancel = Button(this).apply {
             text = "取消"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(0xBF24262B.toInt(), 0x4DFFFFFF.toInt(), radiusDp = 10)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
             setOnClickListener { dlg.dismiss() }
-        }
-        val spacer1 = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
         val btnTorch = Button(this).apply {
             text = "手电筒"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(0xBF24262B.toInt(), 0x4DFFFFFF.toInt(), radiusDp = 10)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(8), 0, dp(8), 0)
             visibility = View.GONE
-        }
-        val spacer2 = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                leftMargin = dp(10)
+            }
         }
         val btnGallery = Button(this).apply {
             text = "从相册选择"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            background = makeRoundedBg(0xBF24262B.toInt(), 0x4DFFFFFF.toInt(), radiusDp = 10)
+            stateListAnimator = null
+            elevation = 0f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                leftMargin = dp(10)
+            }
             setOnClickListener { openSystemGalleryPicker() }
         }
         bottomBar.addView(btnCancel)
-        bottomBar.addView(spacer1)
         bottomBar.addView(btnTorch)
-        bottomBar.addView(spacer2)
         bottomBar.addView(btnGallery)
         rootFrame.addView(bottomBar)
 

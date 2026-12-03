@@ -2576,48 +2576,65 @@ struct QrScannerSheet: View {
 
                 Spacer()
 
-                HStack(spacing: 0) {
+                HStack(spacing: 10) {
                     Button {
                         onClose()
                     } label: {
                         Text("取消")
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .lineLimit(1)
-                            .frame(width: 104, height: 38)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
                             .foregroundColor(.white)
-                            .background(Color.black.opacity(0.65))
-                            .cornerRadius(8)
+                            .background(Color.black.opacity(0.68))
+                            .cornerRadius(10)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                            )
+                            .contentShape(Rectangle())
                     }
-
-                    Spacer()
+                    .buttonStyle(PlainButtonStyle())
 
                     Button {
                         torchOn.toggle()
                     } label: {
                         Text(torchOn ? "关灯" : "手电筒")
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .lineLimit(1)
-                            .frame(width: 104, height: 38)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
                             .foregroundColor(.white)
-                            .background(Color.black.opacity(0.65))
-                            .cornerRadius(8)
+                            .background(Color.black.opacity(0.68))
+                            .cornerRadius(10)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                            )
+                            .contentShape(Rectangle())
                     }
-
-                    Spacer()
+                    .buttonStyle(PlainButtonStyle())
 
                     Button {
                         openNativePhotoLibrary()
                     } label: {
                         Text("从照片选择")
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .lineLimit(1)
-                            .frame(width: 104, height: 38)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
                             .foregroundColor(.white)
-                            .background(Color.black.opacity(0.65))
-                            .cornerRadius(8)
+                            .background(Color.black.opacity(0.68))
+                            .cornerRadius(10)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                            )
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(PlainButtonStyle())
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
                 .padding(.bottom, 34)
             }
         }
