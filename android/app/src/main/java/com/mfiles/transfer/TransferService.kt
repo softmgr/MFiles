@@ -1097,7 +1097,7 @@ class TransferService : Service() {
                 }
                 else -> {
                     val saved = getSavedPeers().find { it.deviceId == pId }
-                    val ok = (recvCode == identity.pairCode) || (saved != nil && !wasUnpaired)
+                    val ok = (recvCode == identity.pairCode) || (saved != null && !wasUnpaired)
                     if (!ok) 0x01 else {
                         if (wasUnpaired) clearPeerUnpaired(pId)
                         0x00
