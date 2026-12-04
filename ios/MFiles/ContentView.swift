@@ -659,6 +659,7 @@ private struct HomeTabView: View {
                             .resizable()
                             .scaledToFit()
                             .frame(width: 44, height: 44)
+                            .foregroundColor(.primary)
                     }
 
                     Spacer(minLength: 0)
