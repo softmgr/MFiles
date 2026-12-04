@@ -20,6 +20,13 @@
 #define MFILES_VERSION_STR "1.0.0"
 #endif
 
+#ifndef IF_TYPE_WWANPP
+#define IF_TYPE_WWANPP 243
+#endif
+#ifndef IF_TYPE_WWANPP2
+#define IF_TYPE_WWANPP2 244
+#endif
+
 using MutexGuard = std::lock_guard<std::mutex>;
 static std::mutex g_recvFileMutex;
 static std::map<std::string, uint64_t> g_abortedRecvTaskIds;
@@ -101,6 +108,127 @@ static bool RecvAllBytes(SOCKET s, uint8_t* buf, size_t len) {
         got += static_cast<size_t>(n);
     }
     return true;
+}
+
+namespace {
+    struct RankedWinIPv4 {
+        std::string ip;
+        int priority = 99;
+        bool isHotspot = false;
+    };
+
+    std::wstring ToLowerWideStr(const wchar_t* s) {
+        if (!s) return {};
+        std::wstring out(s);
+        for (wchar_t& ch : out) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
+        return out;
+    }
+
+    bool IsWinHotspotOrVirtualAdapter(
+        const IP_ADAPTER_ADDRESSES* curr,
+        const std::wstring& descLower,
+        const std::wstring& friendlyLower
+    ) {
+        const wchar_t* virtualKeywords[] = {
+            L"wi-fi direct",
+            L"hosted network",
+            L"virtual adapter",
+            L"virtualbox",
+            L"vmware",
+            L"hyper-v",
+            L"vethernet",
+            L"wsl",
+            L"wintun",
+            L"wireguard",
+            L"zerotier",
+            L"tailscale",
+            L"tap-windows",
+            L"openvpn",
+            L"loopback",
+            L"vpn"
+        };
+        for (const wchar_t* kw : virtualKeywords) {
+            if (descLower.find(kw) != std::wstring::npos) {
+                return true;
+            }
+        }
+        // Windows 移动热点虚拟共享网卡名称通常带有 '*'（如 "本地连接* 10" / "Local Area Connection* 10"）且无默认网关
+        if (friendlyLower.find(L'*') != std::wstring::npos && curr->FirstGatewayAddress == nullptr) {
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<RankedWinIPv4> CollectRankedWinIPv4s() {
+        std::vector<RankedWinIPv4> ranked;
+        ULONG outBufLen = 15000;
+        std::vector<uint8_t> buffer(outBufLen);
+        auto* pAddresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+        if (GetAdaptersAddresses(AF_INET, flags, nullptr, pAddresses, &outBufLen) != NO_ERROR) {
+            return ranked;
+        }
+
+        for (auto* curr = pAddresses; curr; curr = curr->Next) {
+            if (curr->OperStatus != IfOperStatusUp ||
+                curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+                curr->IfType == IF_TYPE_TUNNEL) {
+                continue;
+            }
+
+            std::wstring descLower = ToLowerWideStr(curr->Description);
+            std::wstring friendlyLower = ToLowerWideStr(curr->FriendlyName);
+            bool hasGateway = (curr->FirstGatewayAddress != nullptr);
+            bool hotspot = IsWinHotspotOrVirtualAdapter(curr, descLower, friendlyLower);
+
+            for (auto* ua = curr->FirstUnicastAddress; ua; ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                    continue;
+                }
+                auto* sa = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+                uint32_t ipHost = ntohl(sa->sin_addr.s_addr);
+                // 过滤 127.0.0.0/8 回环与 169.254.0.0/16 APIPA 链路本地地址
+                if ((ipHost & 0xFF000000u) == 0x7F000000u || (ipHost & 0xFFFF0000u) == 0xA9FE0000u) {
+                    continue;
+                }
+
+                char ipStr[INET_ADDRSTRLEN] = { 0 };
+                inet_ntop(AF_INET, &sa->sin_addr, ipStr, sizeof(ipStr));
+                std::string ip(ipStr);
+                if (ip.empty()) continue;
+
+                int priority = 3;
+                if (hotspot) {
+                    priority = 10;
+                } else if (curr->IfType == IF_TYPE_IEEE80211) {
+                    priority = hasGateway ? 0 : 1; // 真实无线 Wi-Fi 最高优先级
+                } else if (curr->IfType == IF_TYPE_ETHERNET_CSMACD) {
+                    priority = hasGateway ? 0 : 1; // 有线局域网同级
+                } else if (curr->IfType == IF_TYPE_WWANPP || curr->IfType == IF_TYPE_WWANPP2 || curr->IfType == IF_TYPE_PPP) {
+                    priority = 2; // 蜂窝移动数据次之
+                }
+
+                auto existingIt = std::find_if(ranked.begin(), ranked.end(), [&](const RankedWinIPv4& item) {
+                    return item.ip == ip;
+                });
+                if (existingIt == ranked.end()) {
+                    ranked.push_back({ ip, priority, hotspot });
+                } else if (priority < existingIt->priority) {
+                    existingIt->priority = priority;
+                    existingIt->isHotspot = hotspot;
+                }
+            }
+        }
+
+        std::stable_sort(ranked.begin(), ranked.end(), [](const RankedWinIPv4& a, const RankedWinIPv4& b) {
+            return a.priority < b.priority;
+        });
+        return ranked;
+    }
 }
 
 NetworkEngine& NetworkEngine::Instance() {
@@ -1427,21 +1555,20 @@ std::vector<DiscoveredDevice> NetworkEngine::GetDiscoveredDevices() const {
 
 std::vector<std::string> NetworkEngine::GetLocalIPv4s() const {
     std::vector<std::string> ips;
-    ULONG outBufLen = 15000;
-    std::vector<uint8_t> buffer(outBufLen);
-    auto* pAddresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, pAddresses, &outBufLen) == NO_ERROR) {
-        for (auto* curr = pAddresses; curr; curr = curr->Next) {
-            if (curr->OperStatus != IfOperStatusUp || curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-            for (auto* ua = curr->FirstUnicastAddress; ua; ua = ua->Next) {
-                auto* sa = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
-                char ipStr[INET_ADDRSTRLEN] = { 0 };
-                inet_ntop(AF_INET, &sa->sin_addr, ipStr, sizeof(ipStr));
-                ips.emplace_back(ipStr);
-            }
-        }
+    for (const auto& item : CollectRankedWinIPv4s()) {
+        ips.push_back(item.ip);
     }
     return ips;
+}
+
+std::string NetworkEngine::GetPrimaryQrIPv4() const {
+    auto ranked = CollectRankedWinIPv4s();
+    for (const auto& item : ranked) {
+        if (!item.isHotspot) {
+            return item.ip;
+        }
+    }
+    return ranked.empty() ? "127.0.0.1" : ranked.front().ip;
 }
 
 void NetworkEngine::SendClipboardToTargets(const std::string& text, const std::vector<std::string>& targetDeviceIds) {

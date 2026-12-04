@@ -173,8 +173,7 @@ namespace {
     }
 
     HBITMAP GetOrUpdateCachedQrBitmap(int sizePx) {
-        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+        std::string primaryIp = NetworkEngine::Instance().GetPrimaryQrIPv4();
         uint16_t port = AppConfig::Instance().GetListenPort();
         auto id = NetworkEngine::Instance().GetIdentity();
         std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(sizePx);
@@ -1100,8 +1099,7 @@ namespace {
         SetWindowTextW(hZoomTitle, topTitle.c_str());
         SetWindowPos(hZoomTitle, HWND_TOP, DpiScale(12, dpi), startY, cw - DpiScale(24, dpi), titleH, SWP_SHOWWINDOW);
 
-        auto ips = NetworkEngine::Instance().GetLocalIPv4s();
-        std::string primaryIp = ips.empty() ? "127.0.0.1" : ips[0];
+        std::string primaryIp = NetworkEngine::Instance().GetPrimaryQrIPv4();
         uint16_t port = AppConfig::Instance().GetListenPort();
         auto id = NetworkEngine::Instance().GetIdentity();
         std::string key = primaryIp + ":" + std::to_string(port) + ":" + id.deviceName + ":" + std::to_string(qrDim);

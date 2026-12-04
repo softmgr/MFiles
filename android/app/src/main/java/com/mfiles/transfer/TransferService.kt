@@ -579,22 +579,6 @@ class TransferService : Service() {
         } catch (_: Exception) {}
     }
 
-    @Suppress("DEPRECATION")
-    private fun wakeScreenOnce() {
-        try {
-            val prefs = getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE)
-            if (prefs.getBoolean("keep_screen_on", false)) return
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wl = pm.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
-                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
-                    PowerManager.ON_AFTER_RELEASE,
-                "MFiles:ReceiveWakeLock"
-            )
-            wl.acquire(3000L)
-        } catch (_: Exception) {}
-    }
-
     private fun getAllBroadcastAddresses(): List<InetAddress> {
         val set = LinkedHashSet<InetAddress>()
         try {
@@ -1113,7 +1097,7 @@ class TransferService : Service() {
                 }
                 else -> {
                     val saved = getSavedPeers().find { it.deviceId == pId }
-                    val ok = (recvCode == identity.pairCode) || (saved != null && !wasUnpaired)
+                    val ok = (recvCode == identity.pairCode) || (saved != nil && !wasUnpaired)
                     if (!ok) 0x01 else {
                         if (wasUnpaired) clearPeerUnpaired(pId)
                         0x00
@@ -1824,16 +1808,122 @@ class TransferService : Service() {
             .sortedBy { it.deviceId }
     }
 
-    fun getLocalIpAddresses(): List<String> {
-        val list = mutableListOf<String>()
-        NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
-            if (!nif.isLoopback && nif.isUp) {
-                nif.inetAddresses.toList().filterIsInstance<Inet4Address>().forEach {
-                    it.hostAddress?.let { ip -> list.add(ip) }
+    private data class RankedLocalIp(
+        val ip: String,
+        val priority: Int,
+        val isHotspot: Boolean
+    )
+
+    private fun isTetheringInterfaceName(ifNameLower: String): Boolean {
+        return ifNameLower.startsWith("ap") ||
+            ifNameLower.startsWith("swlan") ||
+            ifNameLower.startsWith("softap") ||
+            ifNameLower.startsWith("rndis") ||
+            ifNameLower.startsWith("usb") ||
+            ifNameLower.startsWith("ncm") ||
+            ifNameLower.startsWith("ecm") ||
+            ifNameLower.startsWith("p2p") ||
+            ifNameLower.startsWith("wigig") ||
+            ifNameLower.startsWith("bridge") ||
+            ifNameLower == "bt-pan"
+    }
+
+    private fun isVpnOrDummyInterface(ifNameLower: String): Boolean {
+        return ifNameLower.startsWith("tun") ||
+            ifNameLower.startsWith("tap") ||
+            ifNameLower.startsWith("utun") ||
+            ifNameLower.startsWith("ppp") ||
+            ifNameLower.startsWith("wg") ||
+            ifNameLower.startsWith("dummy") ||
+            ifNameLower.startsWith("sit") ||
+            ifNameLower.startsWith("ip6tnl") ||
+            ifNameLower.startsWith("rmnet_ims") ||
+            ifNameLower.startsWith("v4-rmnet")
+    }
+
+    private fun collectRankedLocalIps(): List<RankedLocalIp> {
+        val bestByIp = LinkedHashMap<String, RankedLocalIp>()
+        val upstreamLanIps = HashSet<String>()
+        val upstreamLanIfNames = HashSet<String>()
+
+        fun putCandidate(ip: String, priority: Int, isHotspot: Boolean) {
+            val prev = bestByIp[ip]
+            if (prev == null || priority < prev.priority) {
+                bestByIp[ip] = RankedLocalIp(ip, priority, isHotspot)
+            }
+        }
+
+        // 1. 从 ConnectivityManager 读取系统确认的上行客户端网络（Wi-Fi STA / 以太网 / 蜂窝数据，天然不包含下游热点）
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        if (cm != null) {
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) continue
+
+                val priority = when {
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> 0
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> 1
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                    else -> continue
+                }
+                val lp = cm.getLinkProperties(net) ?: continue
+                val lpIfName = lp.interfaceName.orEmpty().lowercase(java.util.Locale.ROOT)
+                if (priority <= 1 && lpIfName.isNotEmpty()) {
+                    upstreamLanIfNames.add(lpIfName)
+                }
+
+                for (la in lp.linkAddresses) {
+                    val addr = la.address as? Inet4Address ?: continue
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                    val host = addr.hostAddress ?: continue
+                    if (priority <= 1) {
+                        upstreamLanIps.add(host)
+                    }
+                    putCandidate(host, priority, isHotspot = false)
                 }
             }
         }
-        return list
+
+        // 2. 补充枚举 NetworkInterface：未在 ConnectivityManager 上行 Wi-Fi/以太网中登记的 wlan*/ap*/swlan* 均为热点 AP
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (nif.isLoopback || !nif.isUp) return@forEach
+                val ifName = nif.name.orEmpty().lowercase(java.util.Locale.ROOT)
+                if (isVpnOrDummyInterface(ifName)) return@forEach
+
+                nif.inetAddresses.toList().filterIsInstance<Inet4Address>().forEach { addr ->
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress) return@forEach
+                    val host = addr.hostAddress ?: return@forEach
+
+                    val isExplicitTethering = isTetheringInterfaceName(ifName)
+                    val isUnregisteredSoftAp = ifName.startsWith("wlan") &&
+                        !upstreamLanIps.contains(host) &&
+                        !upstreamLanIfNames.contains(ifName)
+
+                    val hotspot = isExplicitTethering || isUnregisteredSoftAp
+                    val priority = when {
+                        hotspot -> 10
+                        ifName == "wlan0" || ifName.startsWith("eth") -> 0
+                        ifName.startsWith("wlan") -> 1
+                        ifName.startsWith("rmnet") || ifName.startsWith("ccmni") ||
+                            ifName.startsWith("pdp") || ifName.startsWith("wwan") ||
+                            ifName.startsWith("seth_lte") -> 2
+                        else -> 3
+                    }
+                    putCandidate(host, priority, hotspot)
+                }
+            }
+        } catch (_: Exception) {}
+
+        return bestByIp.values.sortedBy { it.priority }
+    }
+
+    fun getLocalIpAddresses(): List<String> {
+        return collectRankedLocalIps().map { it.ip }
+    }
+
+    fun getPrimaryQrIpAddress(): String {
+        return collectRankedLocalIps().firstOrNull { !it.isHotspot }?.ip ?: "127.0.0.1"
     }
 
     fun getSavedPeers(): List<PeerInfo> {

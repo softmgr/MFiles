@@ -2230,45 +2230,97 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    func getLocalIPAddresses() -> [String] {
-        var en0Ips: [String] = []
-        var otherIps: [String] = []
+    private struct RankedIPv4Endpoint {
+        let ip: String
+        let priority: Int
+        let isHotspot: Bool
+    }
+
+    private func collectRankedIPv4Endpoints() -> [RankedIPv4Endpoint] {
+        var bestByIp: [String: RankedIPv4Endpoint] = [:]
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
             for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
                 let flags = Int32(ptr.pointee.ifa_flags)
-                if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
-                   ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
-                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    getnameinfo(ptr.pointee.ifa_addr, socklen_t(ptr.pointee.ifa_addr.pointee.sa_len),
-                                &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-                    let ipStr = String(cString: host)
-                    let ifName = String(cString: ptr.pointee.ifa_name)
-                    if ifName == "en0" {
-                        en0Ips.append(ipStr)
-                    } else {
-                        otherIps.append(ipStr)
+                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                      let sa = ptr.pointee.ifa_addr,
+                      sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let res = getnameinfo(
+                    sa,
+                    socklen_t(sa.pointee.sa_len),
+                    &host,
+                    socklen_t(host.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                guard res == 0 else { continue }
+                let ipStr = String(cString: host)
+                if ipStr.isEmpty || ipStr.hasPrefix("127.") || ipStr.hasPrefix("169.254.") { continue }
+
+                let ifName = String(cString: ptr.pointee.ifa_name).lowercased()
+                // 跳过 AWDL / 点对点 / VPN 隧道接口
+                if ifName.hasPrefix("awdl") || ifName.hasPrefix("llw") || ifName.hasPrefix("p2p") ||
+                   ifName.hasPrefix("utun") || ifName.hasPrefix("ipsec") || ifName.hasPrefix("ppp") {
+                    continue
+                }
+
+                // Darwin/XNU 个人热点固定使用 bridge*（如 bridge100）虚拟网桥
+                let hotspot = ifName.hasPrefix("bridge")
+                let priority: Int
+                if hotspot {
+                    priority = 10
+                } else if ifName == "en0" {
+                    priority = 0 // Wi-Fi 主网卡最高优先级
+                } else if ifName.hasPrefix("en") {
+                    priority = 1 // 有线以太网 / 外接网卡
+                } else if ifName.hasPrefix("pdp_ip") {
+                    priority = 2 // 蜂窝移动数据次之
+                } else {
+                    priority = 3
+                }
+
+                let candidate = RankedIPv4Endpoint(ip: ipStr, priority: priority, isHotspot: hotspot)
+                if let existing = bestByIp[ipStr] {
+                    if candidate.priority < existing.priority {
+                        bestByIp[ipStr] = candidate
                     }
+                } else {
+                    bestByIp[ipStr] = candidate
                 }
             }
             freeifaddrs(ifaddr)
         }
-        return en0Ips + otherIps
+
+        return bestByIp.values.sorted {
+            if $0.priority != $1.priority { return $0.priority < $1.priority }
+            return $0.ip < $1.ip
+        }
+    }
+
+    func getLocalIPAddresses() -> [String] {
+        return collectRankedIPv4Endpoints().map { $0.ip }
+    }
+
+    func getPrimaryQrIPv4Address() -> String {
+        return collectRankedIPv4Endpoints().first(where: { !$0.isHotspot })?.ip ?? "127.0.0.1"
     }
 
     /// 检测当前是否存在可用的本地局域网/Wi-Fi IPv4 接口（纯数据流量或断网时返回 false）
     func hasActiveLanInterface() -> Bool {
-        return !getLocalIPAddresses().isEmpty
+        return collectRankedIPv4Endpoints().contains { $0.priority <= 1 || $0.isHotspot }
     }
 
     func refreshLocalNetworkInfoIfNeeded() {
         let ips = getLocalIPAddresses()
         let joined = ips.isEmpty ? "未连接 Wi-Fi" : ips.joined(separator: " / ")
-        let primaryIp = ips.first ?? "127.0.0.1"
+        let primaryIp = getPrimaryQrIPv4Address()
         let currentName = deviceName
         let port = listenPort
         let key = "\(primaryIp):\(port):\(currentName)"
-   
+
         DispatchQueue.main.async {
             if self.localIpDisplay != joined {
                 self.localIpDisplay = joined

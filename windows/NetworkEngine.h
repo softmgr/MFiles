@@ -65,6 +65,7 @@ public:
     std::vector<PeerInfo> GetConnectedPeers() const;
     std::vector<DiscoveredDevice> GetDiscoveredDevices() const;
     std::vector<std::string> GetLocalIPv4s() const;
+    std::string GetPrimaryQrIPv4() const;
     LocalIdentity GetIdentity() const { return identity_; }
 
     void AppendLog(const std::wstring& msg);
