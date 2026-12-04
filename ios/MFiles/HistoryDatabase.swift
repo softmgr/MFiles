@@ -5,20 +5,48 @@ import MachO
 
 enum AppGroupLocator {
     static let defaultGroupId = "group.com.mfiles.transfer"
+    private static let cacheLock = NSLock()
+    private static var cachedContainerURL: URL?
 
     static func sharedContainerURL() -> URL? {
+        cacheLock.lock()
+        if let cached = cachedContainerURL {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let fm = FileManager.default
         for groupId in candidateGroupIds() {
-            if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
-                if !fm.fileExists(atPath: url.path) {
-                    try? fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-                }
-                if fm.isWritableFile(atPath: url.path) {
-                    return url
-                }
+            guard !groupId.isEmpty,
+                  let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupId) else {
+                continue
+            }
+            if verifyContainerWritable(url) {
+                cacheLock.lock()
+                cachedContainerURL = url
+                cacheLock.unlock()
+                return url
             }
         }
         return nil
+    }
+
+    /// 通过实际创建 ShareInbox 子目录并写入/删除探针文件验证沙盒权限（避开 isWritableFile 在 .appex 中的 POSIX access 误判）
+    private static func verifyContainerWritable(_ containerUrl: URL) -> Bool {
+        let fm = FileManager.default
+        let inboxDir = containerUrl.appendingPathComponent("ShareInbox", isDirectory: true)
+        do {
+            if !fm.fileExists(atPath: inboxDir.path) {
+                try fm.createDirectory(at: inboxDir, withIntermediateDirectories: true, attributes: nil)
+            }
+            let probe = inboxDir.appendingPathComponent(".probe_\(UUID().uuidString)")
+            try Data([0x01]).write(to: probe, options: .atomic)
+            try? fm.removeItem(at: probe)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func hasEmbeddedGroupEntitlement() -> Bool {
@@ -33,14 +61,35 @@ enum AppGroupLocator {
 
     private static func candidateGroupIds() -> [String] {
         var ids: [String] = []
-        if let embedded = readEmbeddedAppGroups() {
-            for g in embedded where !ids.contains(g) {
-                ids.append(g)
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !ids.contains(trimmed) {
+                ids.append(trimmed)
             }
         }
-        if !ids.contains(defaultGroupId) {
-            ids.append(defaultGroupId)
+
+        if let embedded = readEmbeddedAppGroups() {
+            for g in embedded {
+                appendUnique(g)
+            }
         }
+
+        // 从 Bundle Identifier 推导 SideStore Team ID（先剥离 .ShareExtension 后缀）
+        if var bundleId = Bundle.main.bundleIdentifier {
+            if bundleId.hasSuffix(".ShareExtension") {
+                bundleId = String(bundleId.dropLast(".ShareExtension".count))
+            }
+            let basePrefix = "com.mfiles.transfer."
+            if bundleId.hasPrefix(basePrefix) {
+                let teamSuffix = String(bundleId.dropFirst(basePrefix.count))
+                if !teamSuffix.isEmpty && !teamSuffix.contains(".") {
+                    appendUnique("\(defaultGroupId).\(teamSuffix)")
+                    appendUnique("\(teamSuffix).\(defaultGroupId)")
+                }
+            }
+        }
+
+        appendUnique(defaultGroupId)
         return ids
     }
 
@@ -64,22 +113,53 @@ enum AppGroupLocator {
               fileData.count >= 32 else {
             return nil
         }
-        // MH_MAGIC_64 (0xfeedfacf)
-        guard readUInt32LE(fileData, at: 0) == 0xfeedfacf else { return nil }
-        let ncmds = Int(readUInt32LE(fileData, at: 16))
-        var offset = 32
 
-        for _ in 0..<ncmds {
-            guard offset + 8 <= fileData.count else { break }
+        var sliceOffset = 0
+        var sliceSize = fileData.count
+        let topMagicBE = readUInt32BE(fileData, at: 0)
+        if topMagicBE == 0xcafebabe { // FAT_MAGIC
+            let nfat = Int(readUInt32BE(fileData, at: 4))
+            var foundArm64 = false
+            for i in 0..<min(nfat, 16) {
+                let archBase = 8 + i * 20
+                guard archBase + 20 <= fileData.count else { break }
+                let cpuType = readUInt32BE(fileData, at: archBase)
+                let off = Int(readUInt32BE(fileData, at: archBase + 8))
+                let sz = Int(readUInt32BE(fileData, at: archBase + 12))
+                if off > 0, sz > 32, off + sz <= fileData.count {
+                    if cpuType == 0x0100000c { // CPU_TYPE_ARM64
+                        sliceOffset = off
+                        sliceSize = sz
+                        foundArm64 = true
+                        break
+                    } else if !foundArm64 {
+                        sliceOffset = off
+                        sliceSize = sz
+                    }
+                }
+            }
+        }
+
+        // MH_MAGIC_64 (0xfeedfacf)
+        guard sliceOffset + 32 <= fileData.count,
+              readUInt32LE(fileData, at: sliceOffset) == 0xfeedfacf else {
+            return nil
+        }
+        let ncmds = Int(readUInt32LE(fileData, at: sliceOffset + 16))
+        var offset = sliceOffset + 32
+        let sliceEnd = min(fileData.count, sliceOffset + sliceSize)
+
+        for _ in 0..<min(ncmds, 256) {
+            guard offset + 8 <= sliceEnd else { break }
             let cmd = readUInt32LE(fileData, at: offset)
             let cmdSize = Int(readUInt32LE(fileData, at: offset + 4))
-            guard cmdSize >= 8, offset + cmdSize <= fileData.count else { break }
+            guard cmdSize >= 8, offset + cmdSize <= sliceEnd else { break }
 
             // LC_CODE_SIGNATURE (0x1d)
             if cmd == 0x1d && cmdSize >= 16 {
-                let dataOff = Int(readUInt32LE(fileData, at: offset + 8))
+                let dataOff = sliceOffset + Int(readUInt32LE(fileData, at: offset + 8))
                 let dataSize = Int(readUInt32LE(fileData, at: offset + 12))
-                guard dataOff >= 0, dataSize >= 12, dataOff + dataSize <= fileData.count else { break }
+                guard dataOff >= sliceOffset, dataSize >= 12, dataOff + dataSize <= sliceEnd else { break }
                 let sigBlob = fileData.subdata(in: dataOff..<(dataOff + dataSize))
 
                 // CSMAGIC_EMBEDDED_SIGNATURE (0xfade0cc0)
