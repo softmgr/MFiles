@@ -4152,9 +4152,22 @@ class MainActivity : ComponentActivity() {
         }
         val names = peers.map { "${it.name} (${it.ip})" }.toTypedArray()
         val checked = BooleanArray(peers.size) { false }
-        val dlg = AlertDialog.Builder(this)
+
+        lateinit var dlg: AlertDialog
+        val updateConfirmButtonState = {
+            val hasSelection = checked.any { it }
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                isEnabled = hasSelection
+                alpha = if (hasSelection) 1.0f else 0.45f
+            }
+        }
+
+        dlg = AlertDialog.Builder(this)
             .setTitle("选择接收设备（当前连接 ${peers.size} 台）")
-            .setMultiChoiceItems(names, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+                updateConfirmButtonState()
+            }
             .setNeutralButton("反选", null)
             .setPositiveButton("确认发送") { _, _ ->
                 val selected = peers.filterIndexed { idx, _ -> checked[idx] }.map { it.deviceId }
@@ -4162,13 +4175,16 @@ class MainActivity : ComponentActivity() {
             }
             .setNegativeButton("取消", null)
             .create()
+
         dlg.setOnShowListener {
+            updateConfirmButtonState()
             dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
                 val lv = dlg.listView
                 for (i in checked.indices) {
                     checked[i] = !checked[i]
                     lv.setItemChecked(i, checked[i])
                 }
+                updateConfirmButtonState()
             }
         }
         dlg.show()
