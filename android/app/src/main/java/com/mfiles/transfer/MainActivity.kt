@@ -4151,9 +4151,9 @@ class MainActivity : ComponentActivity() {
             return
         }
         val names = peers.map { "${it.name} (${it.ip})" }.toTypedArray()
-        val checked = BooleanArray(peers.size) { true }
+        val checked = BooleanArray(peers.size) { false }
         val dlg = AlertDialog.Builder(this)
-            .setTitle("选择要发送的设备（当前连接 ${peers.size} 台）")
+            .setTitle("选择接收设备（当前连接 ${peers.size} 台）")
             .setMultiChoiceItems(names, checked) { _, which, isChecked -> checked[which] = isChecked }
             .setNeutralButton("反选", null)
             .setPositiveButton("确认发送") { _, _ ->

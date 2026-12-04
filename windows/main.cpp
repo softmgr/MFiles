@@ -2462,6 +2462,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         HWND hActive = GetActiveWindow();
         if (g_hConnectWnd && IsWindow(g_hConnectWnd) && hActive == g_hConnectWnd) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+                HWND hFocus = GetFocus();
+                HWND hEditCode = GetDlgItem(g_hConnectWnd, IDC_EDIT_CODE);
+                HWND hBtnConn  = GetDlgItem(g_hConnectWnd, IDC_BTN_CONNECT);
+                if (hFocus == hEditCode) {
+                    if (hBtnConn && IsWindowEnabled(hBtnConn)) {
+                        SendMessageW(g_hConnectWnd, WM_COMMAND,
+                            MAKEWPARAM(IDC_BTN_CONNECT, BN_CLICKED),
+                            reinterpret_cast<LPARAM>(hBtnConn));
+                    }
+                    continue;
+                }
+            }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
+                if (g_qrZoomed) {
+                    ToggleQrZoom(g_hConnectWnd, false);
+                }
+                PostMessageW(g_hMainWnd, WM_COMMAND, IDM_SEND_FILES, 0);
+                continue;
+            }
             if (msg.message == WM_KEYDOWN && msg.wParam == 'V') {
                 bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;

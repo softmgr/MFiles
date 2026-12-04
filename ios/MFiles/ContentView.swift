@@ -607,7 +607,7 @@ private struct HomeTabView: View {
         }
         uiState.pendingUrls = urls
         uiState.pendingClip = clip
-        uiState.selectedTargetIds = Set(active.map { $0.deviceId })
+        uiState.selectedTargetIds = []
         uiState.showTargetSheet = true
     }
 
@@ -1596,8 +1596,9 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $uiState.showTargetSheet) {
+            let connectedList = mgr.connectedPeers()
             NavigationView {
-                List(mgr.connectedPeers()) { peer in
+                List(connectedList) { peer in
                     Button {
                         if uiState.selectedTargetIds.contains(peer.deviceId) {
                             uiState.selectedTargetIds.remove(peer.deviceId)
@@ -1614,20 +1615,28 @@ struct ContentView: View {
                         }
                     }
                 }
-                .navigationTitle("选择接收设备")
+                .navigationTitle("选择接收设备（当前连接 \(connectedList.count) 台）")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") {
                             let leftover = uiState.pendingUrls
                             uiState.pendingUrls = []
                             uiState.pendingClip = nil
+                            uiState.selectedTargetIds = []
                             uiState.showTargetSheet = false
                             StorageManager.shared.cleanupTempFileUrls(leftover)
                         }
                     }
+                    ToolbarItem(placement: .principal) {
+                        Text("选择接收设备（当前连接 \(connectedList.count) 台）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
                     ToolbarItemGroup(placement: .confirmationAction) {
                         Button("反选") {
-                            let allIds = Set(mgr.connectedPeers().map { $0.deviceId })
+                            let allIds = Set(connectedList.map { $0.deviceId })
                             uiState.selectedTargetIds = allIds.subtracting(uiState.selectedTargetIds)
                         }
                         Button("确认发送") {
@@ -1636,6 +1645,7 @@ struct ContentView: View {
                             let clipToSend = uiState.pendingClip
                             uiState.pendingUrls = []
                             uiState.pendingClip = nil
+                            uiState.selectedTargetIds = []
                             uiState.showTargetSheet = false
                             guard !ids.isEmpty else {
                                 StorageManager.shared.cleanupTempFileUrls(urlsToSend)
@@ -1644,10 +1654,12 @@ struct ContentView: View {
                             if !urlsToSend.isEmpty { mgr.sendFiles(urls: urlsToSend, targetIds: ids) }
                             if let c = clipToSend { mgr.sendClipboard(text: c, targetIds: ids) }
                         }
+                        .disabled(uiState.selectedTargetIds.isEmpty)
                     }
                 }
             }
             .onDisappear {
+                uiState.selectedTargetIds = []
                 if !uiState.pendingUrls.isEmpty {
                     let leftover = uiState.pendingUrls
                     uiState.pendingUrls = []

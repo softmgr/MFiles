@@ -712,7 +712,7 @@ private:
             MoveWindow(hList_, pad, listY, w - pad * 2, listH, TRUE);
             int c0 = ScaleDpi(152, dpi_);
             int c1 = ScaleDpi(56, dpi_);
-            int c2 = ScaleDpi(180, dpi_);
+            int c2 = ScaleDpi(252, dpi_);
             int c3 = (std::max)(ScaleDpi(180, dpi_), (w - pad * 2) - c0 - c1 - c2 - ScaleDpi(24, dpi_));
             ListView_SetColumnWidth(hList_, 0, c0);
             ListView_SetColumnWidth(hList_, 1, c1);
@@ -1240,7 +1240,7 @@ private:
             ListView_InsertColumn(hList_, 1, &col);
 
             col.pszText = const_cast<LPWSTR>(L"\u5BF9\u7AEF\u8BBE\u5907"); // 对端设备
-            col.cx = ScaleDpi(180, dpi_);
+            col.cx = ScaleDpi(252, dpi_);
             ListView_InsertColumn(hList_, 2, &col);
 
             col.pszText = const_cast<LPWSTR>(L"\u5185\u5BB9"); // 内容
