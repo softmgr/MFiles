@@ -447,8 +447,23 @@ private final class FileManagerRowCell: UITableViewCell {
     private let parentPathLabel = UILabel()
     private let moreButton = UIButton(type: .system)
 
+    private static let checkedCircleImage: UIImage? = {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+        return UIImage(systemName: "checkmark.circle.fill", withConfiguration: cfg)
+    }()
+
+    private static let uncheckedCircleImage: UIImage? = {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+        return UIImage(systemName: "circle", withConfiguration: cfg)
+    }()
+
     private var currentVisualIndex: Int = 0
     var onMoreTapped: ((CGRect) -> Void)?
+
+    func updateCheckbox(isChecked: Bool) {
+        checkImageView.image = isChecked ? Self.checkedCircleImage : Self.uncheckedCircleImage
+        checkImageView.tintColor = isChecked ? .systemBlue : .secondaryLabel
+    }
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -619,10 +634,7 @@ private final class FileManagerRowCell: UITableViewCell {
 
         checkImageView.isHidden = !isMultiSelect
         if isMultiSelect {
-            let sym = isChecked ? "checkmark.circle.fill" : "circle"
-            let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
-            checkImageView.image = UIImage(systemName: sym, withConfiguration: cfg)
-            checkImageView.tintColor = isChecked ? .systemBlue : .secondaryLabel
+            updateCheckbox(isChecked: isChecked)
         }
 
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
@@ -651,10 +663,7 @@ private final class FileManagerRowCell: UITableViewCell {
 
         checkImageView.isHidden = !isMultiSelect
         if isMultiSelect {
-            let sym = isChecked ? "checkmark.circle.fill" : "circle"
-            let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
-            checkImageView.image = UIImage(systemName: sym, withConfiguration: cfg)
-            checkImageView.tintColor = isChecked ? .systemBlue : .secondaryLabel
+            updateCheckbox(isChecked: isChecked)
         }
 
         let info = AppFileStorageService.sfSymbolInfo(isDirectory: item.isDirectory, fileName: item.name)
@@ -763,8 +772,9 @@ private struct FileListTableView: UIViewRepresentable {
                 || lastFiles != parent.files
                 || lastTrash != parent.trashItems
                 || lastMultiSelect != parent.isMultiSelect
-                || lastSelected != parent.selectedPaths
                 || lastEmptyMsg != parent.emptyMessage
+
+            let selectionChanged = !dataChanged && (lastSelected != parent.selectedPaths)
 
             let scrollChanged = (lastScrollTrigger != parent.scrollTopTrigger)
             let scrollAnimatedChanged = (lastScrollAnimatedTrigger != parent.scrollTopAnimatedTrigger)
@@ -788,6 +798,20 @@ private struct FileListTableView: UIViewRepresentable {
                     tv.backgroundView = emptyLabel
                 } else {
                     tv.backgroundView = nil
+                }
+            } else if selectionChanged {
+                for indexPath in tv.indexPathsForVisibleRows ?? [] {
+                    guard let cell = tv.cellForRow(at: indexPath) as? FileManagerRowCell else { continue }
+                    let row = indexPath.row
+                    if !parent.isTrashMode {
+                        if parent.showParentRow && row == 0 { continue }
+                        let fileIdx = row - (parent.showParentRow ? 1 : 0)
+                        guard fileIdx >= 0, fileIdx < parent.files.count else { continue }
+                        cell.updateCheckbox(isChecked: parent.selectedPaths.contains(parent.files[fileIdx].id))
+                    } else {
+                        guard row >= 0, row < parent.trashItems.count else { continue }
+                        cell.updateCheckbox(isChecked: parent.selectedPaths.contains(parent.trashItems[row].trashId))
+                    }
                 }
             }
 
@@ -858,11 +882,19 @@ private struct FileListTableView: UIViewRepresentable {
                 }
                 let fileIdx = row - (parent.showParentRow ? 1 : 0)
                 guard fileIdx >= 0, fileIdx < parent.files.count else { return }
-                parent.onTapFileRow(parent.files[fileIdx])
+                let item = parent.files[fileIdx]
+                if parent.isMultiSelect, let cell = tableView.cellForRow(at: indexPath) as? FileManagerRowCell {
+                    cell.updateCheckbox(isChecked: !parent.selectedPaths.contains(item.id))
+                }
+                parent.onTapFileRow(item)
             } else {
                 guard row >= 0, row < parent.trashItems.count else { return }
+                let item = parent.trashItems[row]
+                if parent.isMultiSelect, let cell = tableView.cellForRow(at: indexPath) as? FileManagerRowCell {
+                    cell.updateCheckbox(isChecked: !parent.selectedPaths.contains(item.trashId))
+                }
                 let rect = (tableView.cellForRow(at: indexPath) as? FileManagerRowCell)?.globalCardRect() ?? .zero
-                parent.onTapTrashRow(parent.trashItems[row], rect)
+                parent.onTapTrashRow(item, rect)
             }
         }
 
@@ -896,8 +928,7 @@ private struct FileListTableView: UIViewRepresentable {
 
 // 点击浮动操作工具栏外部的空白/其他区域时自动收起工具栏
 private final class OutsideToolbarTouchRecognizer: UIGestureRecognizer {
-    var isActive: Bool = false
-    var excludedGlobalRect: CGRect = .zero
+    weak var targetView: UIView?
     var onOutsideTouch: (() -> Void)?
 
     override init(target: Any?, action: Selector?) {
@@ -910,16 +941,14 @@ private final class OutsideToolbarTouchRecognizer: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
-        guard isActive, let touch = touches.first else {
+        guard let touch = touches.first, let view = targetView, view.window != nil, !view.isHidden else {
             state = .failed
             return
         }
-        let globalPt = touch.location(in: nil)
-        if !excludedGlobalRect.isEmpty && excludedGlobalRect.contains(globalPt) {
-            state = .failed
-            return
+        let pt = touch.location(in: view)
+        if !view.bounds.contains(pt) {
+            onOutsideTouch?()
         }
-        onOutsideTouch?()
         state = .failed
     }
 
@@ -928,47 +957,184 @@ private final class OutsideToolbarTouchRecognizer: UIGestureRecognizer {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
 }
 
-private struct OutsideToolbarDismissBridge: UIViewRepresentable {
-    var isActive: Bool
-    var toolbarGlobalRect: CGRect
-    var onDismiss: () -> Void
+private struct FloatingActionToolbarRepresentable: UIViewRepresentable {
+    var items: [(String, Bool, () -> Void)]
+    var dismissOnOutsideTap: Bool = false
+    var onOutsideTap: (() -> Void)? = nil
 
-    func makeUIView(context: Context) -> HostView {
-        let v = HostView()
-        v.isUserInteractionEnabled = false
-        v.backgroundColor = .clear
-        v.updateState(isActive: isActive, rect: toolbarGlobalRect, onDismiss: onDismiss)
+    func makeUIView(context: Context) -> NativeFloatingToolbarView {
+        let v = NativeFloatingToolbarView()
+        v.configure(items: items, dismissOnOutsideTap: dismissOnOutsideTap, onOutsideTap: onOutsideTap)
         return v
     }
 
-    func updateUIView(_ uiView: HostView, context: Context) {
-        uiView.updateState(isActive: isActive, rect: toolbarGlobalRect, onDismiss: onDismiss)
+    func updateUIView(_ uiView: NativeFloatingToolbarView, context: Context) {
+        uiView.configure(items: items, dismissOnOutsideTap: dismissOnOutsideTap, onOutsideTap: onOutsideTap)
     }
 
-    final class HostView: UIView {
-        private let recognizer = OutsideToolbarTouchRecognizer(target: nil, action: nil)
+    final class NativeFloatingToolbarView: UIView {
+        private let stackView = UIStackView()
+        private var actions: [() -> Void] = []
+        private var itemSpecs: [(String, Bool)] = []
+        private var separators: [UIView] = []
+        private var buttons: [UIButton] = []
+
+        private var dismissOnOutsideTap = false
+        private var onOutsideTap: (() -> Void)?
+        private var outsideRecognizer: OutsideToolbarTouchRecognizer?
         private weak var attachedWindow: UIWindow?
 
-        func updateState(isActive: Bool, rect: CGRect, onDismiss: @escaping () -> Void) {
-            recognizer.isActive = isActive
-            recognizer.excludedGlobalRect = rect
-            recognizer.onOutsideTouch = onDismiss
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.cornerRadius = 12
+            layer.borderWidth = 1.0
+            layer.shadowOffset = CGSize(width: 0, height: 4)
+            layer.shadowRadius = 12
+
+            stackView.axis = .horizontal
+            stackView.alignment = .center
+            stackView.distribution = .fill
+            stackView.spacing = 0
+            stackView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(stackView)
+
+            NSLayoutConstraint.activate([
+                stackView.topAnchor.constraint(equalTo: topAnchor),
+                stackView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                stackView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                stackView.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+            applyTheme()
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            removeOutsideMonitor()
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if let prev = attachedWindow, prev !== window {
-                prev.removeGestureRecognizer(recognizer)
-                attachedWindow = nil
+            syncOutsideMonitor()
+        }
+
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            applyTheme()
+        }
+
+        private func applyTheme() {
+            let isDark = (traitCollection.userInterfaceStyle == .dark)
+            backgroundColor = isDark
+                ? UIColor(red: 0.17, green: 0.17, blue: 0.19, alpha: 1.0)
+                : UIColor.white
+            layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.22) : UIColor.black.withAlphaComponent(0.14)).cgColor
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = isDark ? 0.55 : 0.24
+
+            let sepColor = isDark ? UIColor.white.withAlphaComponent(0.16) : UIColor.black.withAlphaComponent(0.12)
+            for sep in separators {
+                sep.backgroundColor = sepColor
             }
-            if let win = window, attachedWindow !== win {
-                win.addGestureRecognizer(recognizer)
-                attachedWindow = win
+            for (idx, btn) in buttons.enumerated() where idx < itemSpecs.count {
+                let spec = itemSpecs[idx]
+                let color: UIColor = spec.1 ? .systemRed : (spec.0 == "取消" ? .secondaryLabel : .systemBlue)
+                btn.setTitleColor(color, for: .normal)
             }
         }
 
-        deinit {
-            attachedWindow?.removeGestureRecognizer(recognizer)
+        private func syncOutsideMonitor() {
+            guard dismissOnOutsideTap, let win = window else {
+                removeOutsideMonitor()
+                return
+            }
+            if let existing = outsideRecognizer {
+                if existing.view !== win {
+                    existing.view?.removeGestureRecognizer(existing)
+                    win.addGestureRecognizer(existing)
+                    attachedWindow = win
+                }
+                return
+            }
+            let gr = OutsideToolbarTouchRecognizer(target: nil, action: nil)
+            gr.targetView = self
+            gr.onOutsideTouch = { [weak self] in
+                self?.onOutsideTap?()
+            }
+            win.addGestureRecognizer(gr)
+            outsideRecognizer = gr
+            attachedWindow = win
+        }
+
+        private func removeOutsideMonitor() {
+            if let gr = outsideRecognizer {
+                gr.view?.removeGestureRecognizer(gr)
+                outsideRecognizer = nil
+            }
+            attachedWindow = nil
+        }
+
+        func configure(items: [(String, Bool, () -> Void)], dismissOnOutsideTap: Bool, onOutsideTap: (() -> Void)?) {
+            self.actions = items.map { $0.2 }
+            self.dismissOnOutsideTap = dismissOnOutsideTap
+            self.onOutsideTap = onOutsideTap
+            syncOutsideMonitor()
+
+            let newSpecs = items.map { ($0.0, $0.1) }
+            let isSame = (newSpecs.count == itemSpecs.count) && !zip(newSpecs, itemSpecs).contains { $0.0 != $1.0 || $0.1 != $1.1 }
+            if isSame {
+                return
+            }
+            itemSpecs = newSpecs
+
+            for v in stackView.arrangedSubviews {
+                stackView.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            separators.removeAll()
+            buttons.removeAll()
+
+            var constraintsToActivate: [NSLayoutConstraint] = []
+            for (idx, entry) in items.enumerated() {
+                let btn = UIButton(type: .system)
+                btn.tag = idx
+                btn.setTitle(entry.0, for: .normal)
+                btn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+                btn.titleLabel?.lineBreakMode = .byClipping
+                btn.titleLabel?.adjustsFontSizeToFitWidth = true
+                btn.titleLabel?.minimumScaleFactor = 0.82
+                btn.translatesAutoresizingMaskIntoConstraints = false
+                btn.addTarget(self, action: #selector(handleButtonTap(_:)), for: .touchUpInside)
+
+                stackView.addArrangedSubview(btn)
+                buttons.append(btn)
+
+                constraintsToActivate.append(btn.topAnchor.constraint(equalTo: stackView.topAnchor))
+                constraintsToActivate.append(btn.bottomAnchor.constraint(equalTo: stackView.bottomAnchor))
+                if let firstBtn = buttons.first, firstBtn !== btn {
+                    constraintsToActivate.append(btn.widthAnchor.constraint(equalTo: firstBtn.widthAnchor))
+                }
+
+                if idx < items.count - 1 {
+                    let sep = UIView()
+                    sep.isUserInteractionEnabled = false
+                    sep.translatesAutoresizingMaskIntoConstraints = false
+                    stackView.addArrangedSubview(sep)
+                    separators.append(sep)
+                    constraintsToActivate.append(sep.widthAnchor.constraint(equalToConstant: 1.0))
+                    constraintsToActivate.append(sep.heightAnchor.constraint(equalToConstant: 18.0))
+                }
+            }
+            NSLayoutConstraint.activate(constraintsToActivate)
+            applyTheme()
+        }
+
+        @objc private func handleButtonTap(_ sender: UIButton) {
+            let idx = sender.tag
+            guard idx >= 0, idx < actions.count else { return }
+            actions[idx]()
         }
     }
 }
@@ -1419,26 +1585,6 @@ struct FileManagerTabView: View {
         }()
 
         ZStack(alignment: .top) {
-            OutsideToolbarDismissBridge(
-                isActive: hasSingleActionBar,
-                toolbarGlobalRect: activeToolbarGlobalRect,
-                onDismiss: {
-                    if let f = singleActionFile {
-                        lastDismissedSingleFileId = f.id
-                        lastDismissedSingleTrashId = nil
-                        lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
-                    } else if let t = singleActionTrash {
-                        lastDismissedSingleTrashId = t.trashId
-                        lastDismissedSingleFileId = nil
-                        lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
-                    }
-                    singleActionFile = nil
-                    singleActionTrash = nil
-                    activeToolbarGlobalRect = .zero
-                }
-            )
-            .frame(width: 0, height: 0)
-
             VStack(alignment: .leading, spacing: 10) {
                 // 标题栏：文件管理 + 清空回收站（文件模式下不可见占位，确保与“回收站”和“传输历史”Y 轴对齐）
                 HStack {
@@ -1896,51 +2042,23 @@ struct FileManagerTabView: View {
 
     @ViewBuilder
     private func floatingActionToolbar(items: [(String, Bool, () -> Void)], trackGlobalFrame: Bool = false) -> some View {
-        let isDark = (colorScheme == .dark)
-        HStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.offset) { idx, entry in
-                Button(action: entry.2) {
-                    Text(entry.0)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .foregroundColor(entry.1 ? .red : (entry.0 == "取消" ? .secondary : .accentColor))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+        FloatingActionToolbarRepresentable(
+            items: items,
+            dismissOnOutsideTap: trackGlobalFrame,
+            onOutsideTap: {
+                if let f = singleActionFile {
+                    lastDismissedSingleFileId = f.id
+                    lastDismissedSingleTrashId = nil
+                    lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
+                } else if let t = singleActionTrash {
+                    lastDismissedSingleTrashId = t.trashId
+                    lastDismissedSingleFileId = nil
+                    lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
                 }
-                .buttonStyle(PlainButtonStyle())
-
-                if idx < items.count - 1 {
-                    Divider().frame(height: 18)
-                }
-            }
-        }
-        .background(isDark ? Color(red: 0.17, green: 0.17, blue: 0.19) : Color.white)
-        .cornerRadius(12)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 1.0)
-        )
-        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.24), radius: 12, x: 0, y: 4)
-        .background(
-            GeometryReader { geo in
-                let rect = geo.frame(in: .global)
-                Color.clear
-                    .onAppear {
-                        if trackGlobalFrame && self.activeToolbarGlobalRect != rect {
-                            DispatchQueue.main.async {
-                                self.activeToolbarGlobalRect = rect
-                            }
-                        }
-                    }
-                    .onChange(of: rect) { newRect in
-                        if trackGlobalFrame && self.activeToolbarGlobalRect != newRect {
-                            DispatchQueue.main.async {
-                                self.activeToolbarGlobalRect = newRect
-                            }
-                        }
-                    }
+                singleActionFile = nil
+                singleActionTrash = nil
             }
         )
+        .frame(height: 44)
     }
 }

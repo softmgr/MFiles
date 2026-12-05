@@ -92,6 +92,7 @@ final class TransferManager: ObservableObject {
         let fd: Int32
         let nwConn: NWConnection?
         var info: PeerInfo
+        let connectedAt = Date()
         let sendLock = NSLock()
         let recvLock = NSLock()
         let nwRecvLock = NSLock()
@@ -128,6 +129,8 @@ final class TransferManager: ObservableObject {
     private var discoveryMap: [String: DiscoveryEntry] = [:]
     private let discoveryLock = NSLock()
     private var connectingEndpoints: Set<String> = []
+    private var autoReconnectCooldownUntil: [String: Date] = [:]
+    private var shortDisconnectStreak: [String: Int] = [:]
     private var listenFd: Int32 = -1
     private var udpFd: Int32 = -1
     private var running = false
@@ -323,6 +326,20 @@ final class TransferManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.onAppEnteredBackground()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleResumeFromInactive()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleResumeFromInactive()
         }
 
         DispatchQueue.global(qos: .background).async {
@@ -734,7 +751,7 @@ final class TransferManager: ObservableObject {
                 self.discoveryLock.unlock()
                 self.refreshDeviceListsUI()
 
-                if UserDefaults.standard.string(forKey: self.lastActivePeerIdKey) == devId {
+                if !self.isScreenLocked && UserDefaults.standard.string(forKey: self.lastActivePeerIdKey) == devId {
                     self.reconnectLastPeerIfNeeded()
                 }
 
@@ -1051,7 +1068,28 @@ final class TransferManager: ObservableObject {
         guard !cleanIp.isEmpty else { return }
         let endpointKey = "\(cleanIp):\(resolvedPort)"
 
+        if isAutoReconnect && isScreenLocked {
+            return
+        }
+
+        let matchedPeerIds = savedPeers.filter { $0.ip == cleanIp }.map { $0.deviceId }
         sessionsLock.lock()
+        if !isAutoReconnect || isFreshPair {
+            for pid in matchedPeerIds {
+                autoReconnectCooldownUntil.removeValue(forKey: pid)
+                shortDisconnectStreak[pid] = 0
+            }
+        } else {
+            let now = Date()
+            if matchedPeerIds.contains(where: { (autoReconnectCooldownUntil[$0] ?? .distantPast) > now }) {
+                sessionsLock.unlock()
+                return
+            }
+            if sessions.values.contains(where: { $0.alive && $0.info.ip == cleanIp }) {
+                sessionsLock.unlock()
+                return
+            }
+        }
         if connectingEndpoints.contains(endpointKey) {
             sessionsLock.unlock()
             return
@@ -1067,6 +1105,10 @@ final class TransferManager: ObservableObject {
             }
 
             if isAutoReconnect {
+                self.sessionsLock.lock()
+                let alreadyUp = self.sessions.values.contains(where: { $0.alive && $0.info.ip == cleanIp })
+                self.sessionsLock.unlock()
+                if alreadyUp { return }
                 self.log("正在自动重连上次设备 \(cleanIp) ...")
             } else {
                 self.log("正在连接 \(cleanIp) ...")
@@ -1328,13 +1370,15 @@ final class TransferManager: ObservableObject {
     }
 
     func reconnectLastPeerIfNeeded() {
+        guard !isScreenLocked, !isInBackgroundSuspended else { return }
         guard let lastId = UserDefaults.standard.string(forKey: lastActivePeerIdKey),
               !lastId.isEmpty else { return }
 
         sessionsLock.lock()
         let alreadyConnected = (sessions[lastId]?.alive == true)
+        let cooldownUntil = autoReconnectCooldownUntil[lastId] ?? .distantPast
         sessionsLock.unlock()
-        if alreadyConnected { return }
+        if alreadyConnected || Date() < cooldownUntil { return }
 
         guard let peer = savedPeers.first(where: { $0.deviceId == lastId }) else { return }
 
@@ -1348,6 +1392,21 @@ final class TransferManager: ObservableObject {
         let targetIp = liveDisc?.device.ip ?? peer.ip
         let targetPort = (liveDisc?.device.port ?? peer.port) > 0 ? (liveDisc?.device.port ?? peer.port) : Constants.DEFAULT_PORT
         guard !targetIp.isEmpty else { return }
+
+        // 双端同时发现彼此上线时错开 350ms 发起出站连接，避免同时双向拨号覆盖会话
+        if identity.deviceId > lastId {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self, !self.isScreenLocked, !self.isInBackgroundSuspended else { return }
+                self.sessionsLock.lock()
+                let up = (self.sessions[lastId]?.alive == true)
+                let cd = self.autoReconnectCooldownUntil[lastId] ?? .distantPast
+                self.sessionsLock.unlock()
+                guard !up, Date() >= cd else { return }
+                self.connectToPeer(ip: targetIp, port: targetPort, pairCode: peer.pairCode, isAutoReconnect: true, isFreshPair: false)
+            }
+            return
+        }
+
         connectToPeer(ip: targetIp, port: targetPort, pairCode: peer.pairCode, isAutoReconnect: true, isFreshPair: false)
     }
 
@@ -1356,6 +1415,9 @@ final class TransferManager: ObservableObject {
         if isManualScanning {
             DispatchQueue.main.async { completion?() }
             return
+        }
+        if isInBackgroundSuspended && UIApplication.shared.applicationState == .active {
+            onAppBecameActive()
         }
         refreshLocalNetworkInfoIfNeeded()
         guard hasActiveLanInterface() else {
@@ -1373,10 +1435,13 @@ final class TransferManager: ObservableObject {
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else {
-                DispatchQueue.main.async { completion?() }
-                return
+            defer {
+                DispatchQueue.main.async {
+                    self?.isManualScanning = false
+                    completion?()
+                }
             }
+            guard let self = self else { return }
 
             if self.udpFd < 0 && self.running && !self.isInBackgroundSuspended {
                 self.startUdpDiscovery()
@@ -1411,13 +1476,18 @@ final class TransferManager: ObservableObject {
             let respondedIds = Set(self.discoveryMap.filter { $0.value.lastSeen >= scanStart }.keys)
             self.discoveryLock.unlock()
 
-            // 3. 对未收到 UDP 应答且期间无 TCP 数据包的已连接设备执行快速 TCP 连通性校验
+            // 3. 仅对建连超过 4 秒且本次扫描期间无任何 UDP/TCP 响应的会话执行快速 TCP 连通性校验，避免干扰刚上线的对端
+            let now = Date()
             self.sessionsLock.lock()
             let remainingSessions = Array(self.sessions.values)
+            let activeDialing = self.connectingEndpoints
             self.sessionsLock.unlock()
             for s in remainingSessions where s.alive {
                 if self.isTransferring { continue }
-                if s.lastRecv >= scanStart || respondedIds.contains(s.info.deviceId) {
+                if s.lastRecv >= scanStart ||
+                    respondedIds.contains(s.info.deviceId) ||
+                    now.timeIntervalSince(s.connectedAt) < 4.0 ||
+                    activeDialing.contains(where: { $0.hasPrefix("\(s.info.ip):") }) {
                     continue
                 }
                 let probePort = s.info.port > 0 ? s.info.port : Constants.DEFAULT_PORT
@@ -1431,11 +1501,6 @@ final class TransferManager: ObservableObject {
 
             self.lastDiscoveryBroadcastTime = Date()
             self.refreshDeviceListsUI()
-
-            DispatchQueue.main.async {
-                self.isManualScanning = false
-                completion?()
-            }
         }
     }
 
@@ -1716,6 +1781,9 @@ final class TransferManager: ObservableObject {
 
         // 记录最近成功连接的设备 ID，用于后台切回前台时自动重连
         UserDefaults.standard.set(session.info.deviceId, forKey: lastActivePeerIdKey)
+        let handshakeDoneAt = Date()
+        session.lastRecv = handshakeDoneAt
+        session.lastSend = handshakeDoneAt
 
         sessionsLock.lock()
         if let old = sessions[session.info.deviceId] {
@@ -2009,6 +2077,23 @@ final class TransferManager: ObservableObject {
         closeSessionTransport(session)
         if isSuperseded {
             return
+        }
+
+        // 若非主动断开且连接建立后不足 10 秒即被动断开（例如对端 iOS 锁屏挂起），启用指数退避冷却防止循环闪断
+        let devId = session.info.deviceId
+        if !devId.isEmpty {
+            let aliveDuration = Date().timeIntervalSince(session.connectedAt)
+            sessionsLock.lock()
+            if isLocalGraceful || peerGracefulDisconnect || peerUnpaired || aliveDuration >= 10.0 {
+                shortDisconnectStreak[devId] = 0
+                autoReconnectCooldownUntil.removeValue(forKey: devId)
+            } else if wasActive {
+                let streak = min((shortDisconnectStreak[devId] ?? 0) + 1, 4)
+                shortDisconnectStreak[devId] = streak
+                let backoffSec = min(60.0, 15.0 * Double(streak))
+                autoReconnectCooldownUntil[devId] = Date().addingTimeInterval(backoffSec)
+            }
+            sessionsLock.unlock()
         }
    
         discoveryLock.lock()

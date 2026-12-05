@@ -721,6 +721,7 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
         private weak var attachedScrollView: UIScrollView?
         private var offsetObs: NSKeyValueObservation?
         private var armedForRelease = false
+        private var wasDragging = false
         private var lastReportedState = 0
 
         deinit {
@@ -784,10 +785,13 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                     guard let self = self else { return }
                     let topY = -scrollView.adjustedContentInset.top
                     let pullDist = topY - scrollView.contentOffset.y
+                    let dragging = scrollView.isDragging
 
-                    if scrollView.isDragging {
+                    if dragging {
                         if pullDist >= 54.0 {
                             self.armedForRelease = true
+                            self.reportState(2)
+                        } else if pullDist >= 42.0 && self.armedForRelease {
                             self.reportState(2)
                         } else if pullDist > 12.0 {
                             self.armedForRelease = false
@@ -798,13 +802,16 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                         }
                     } else {
                         self.reportState(0)
-                        if self.armedForRelease {
+                        if self.wasDragging && self.armedForRelease {
                             self.armedForRelease = false
                             DispatchQueue.main.async {
                                 self.coordinator?.onPullReleaseTrigger()
                             }
+                        } else {
+                            self.armedForRelease = false
                         }
                     }
+                    self.wasDragging = dragging
                 }
             }
         }
@@ -1231,6 +1238,23 @@ private struct HomeTabView: View {
                 }
             }
 
+            if mgr.isManualScanning {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在扫描局域网设备...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 2)
+            } else if pullPromptState > 0 {
+                Text(pullPromptState == 2 ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 2)
+            }
+
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1249,24 +1273,7 @@ private struct HomeTabView: View {
                             mgr.triggerManualLanScan()
                         }
                     )
-                    .frame(height: 0)
-
-                    if mgr.isManualScanning {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("正在扫描局域网设备...")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 4)
-                    } else if pullPromptState > 0 {
-                        Text(pullPromptState == 2 ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 4)
-                    }
+                    .frame(width: 0, height: 0)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("同层局域网设备（点击填入）：")
