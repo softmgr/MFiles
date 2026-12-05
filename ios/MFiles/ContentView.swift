@@ -718,28 +718,33 @@ private final class HomePullRefreshController: ObservableObject {
     weak var headerView: UIView?
     weak var statusLabel: UILabel?
 
-    let headerHeight: CGFloat = 36.0
+    let headerHeight: CGFloat = 40.0
     let holdHeight: CGFloat = 40.0
 
     var isHoldingRefresh = false
     var lastScanningState = false
     var holdFallbackWorkItem: DispatchWorkItem?
 
+    /// 提示栏自身高度为 40pt（自然中心在 y = 20pt），平移 (offset - 40) * 0.5 后，中心始终严格位于当前下拉总高度 offset * 0.5 处
+    private func centeredHeaderTransform(forTotalPullOffset offset: CGFloat) -> CGAffineTransform {
+        return CGAffineTransform(translationX: 0, y: (offset - headerHeight) * 0.5)
+    }
+
     func updateFollowOffset(_ offset: CGFloat, text: String?) {
         guard let hv = headerView else { return }
         let clamped = max(0, offset)
         if clamped <= 0.5 && !isHoldingRefresh {
             hv.isHidden = true
-            hv.alpha = 0
-            hv.transform = CGAffineTransform(translationX: 0, y: -headerHeight * 0.5)
+            hv.alpha = 1.0
+            hv.transform = centeredHeaderTransform(forTotalPullOffset: 0)
             return
         }
         if let t = text, statusLabel?.text != t {
             statusLabel?.text = t
         }
         hv.isHidden = false
-        hv.alpha = min(max((clamped - 4.0) / 22.0, 0.0), 1.0)
-        hv.transform = CGAffineTransform(translationX: 0, y: (clamped - headerHeight) * 0.5)
+        hv.alpha = min(max(clamped / 24.0, 0.0), 1.0)
+        hv.transform = centeredHeaderTransform(forTotalPullOffset: clamped)
     }
 
     func beginHoldOnRelease(releaseOffset: CGFloat, baseTop: CGFloat) {
@@ -755,17 +760,17 @@ private final class HomePullRefreshController: ObservableObject {
             statusLabel?.text = "正在扫描局域网设备..."
             hv.isHidden = false
             hv.alpha = 1.0
-            hv.transform = CGAffineTransform(translationX: 0, y: (releaseOffset - headerHeight) * 0.5)
+            hv.transform = centeredHeaderTransform(forTotalPullOffset: releaseOffset)
         }
 
-        // 在同一 CoreAnimation 事务中同步驱动列表与刷新提示栏回弹至 40pt 驻留位，保证节拍完全一致
+        // 在同一 CoreAnimation 事务中同步驱动列表与刷新提示栏回弹至 40pt 驻留位，提示栏中心同步移至 20pt（40pt 的上下正居中）
         UIView.animate(
             withDuration: 0.20,
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
             animations: {
                 self.scrollView?.transform = CGAffineTransform(translationX: 0, y: self.holdHeight)
-                self.headerView?.transform = CGAffineTransform(translationX: 0, y: (self.holdHeight - self.headerHeight) * 0.5)
+                self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: self.holdHeight)
                 self.headerView?.alpha = 1.0
             }
         )
@@ -788,15 +793,14 @@ private final class HomePullRefreshController: ObservableObject {
             headerView?.isHidden = true
             return
         }
-        // 保持“正在扫描局域网设备...”文字，随列表一起平滑向上卷入顶部后再隐藏
+        // 保持“正在扫描局域网设备...”完全不透明，随列表从 40pt -> 0pt 同步上移并整体卷入顶部裁剪区后再隐藏
         UIView.animate(
             withDuration: 0.24,
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
             animations: {
                 sv.transform = .identity
-                self.headerView?.transform = CGAffineTransform(translationX: 0, y: -self.headerHeight * 0.5)
-                self.headerView?.alpha = 0.0
+                self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: 0)
             },
             completion: { finished in
                 guard finished || !self.isHoldingRefresh else { return }
@@ -817,14 +821,15 @@ private final class HomePullRefreshController: ObservableObject {
             if !isHoldingRefresh {
                 isHoldingRefresh = true
                 headerView?.isHidden = false
+                headerView?.alpha = 1.0
+                headerView?.transform = centeredHeaderTransform(forTotalPullOffset: 0)
                 UIView.animate(
                     withDuration: 0.20,
                     delay: 0,
                     options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
                     animations: {
                         self.scrollView?.transform = CGAffineTransform(translationX: 0, y: self.holdHeight)
-                        self.headerView?.transform = CGAffineTransform(translationX: 0, y: (self.holdHeight - self.headerHeight) * 0.5)
-                        self.headerView?.alpha = 1.0
+                        self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: self.holdHeight)
                     }
                 )
             }
@@ -1467,7 +1472,7 @@ private struct HomeTabView: View {
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
             ZStack(alignment: .top) {
                 HomePullRefreshHeaderView(controller: pullRefreshController)
-                    .frame(height: 36)
+                    .frame(height: 40)
                     .allowsHitTesting(false)
 
                 ScrollView {
