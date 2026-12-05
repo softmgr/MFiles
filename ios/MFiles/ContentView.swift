@@ -715,63 +715,51 @@ private struct NativeMainTabContainer: UIViewControllerRepresentable {
 
 private final class HomePullRefreshController: ObservableObject {
     weak var scrollView: UIScrollView?
-    weak var headerView: UIView?
+    weak var innerContentView: UIView?
     weak var statusLabel: UILabel?
 
     let headerHeight: CGFloat = 40.0
-    let holdHeight: CGFloat = 40.0
-
     var isHoldingRefresh = false
     var lastScanningState = false
     var holdFallbackWorkItem: DispatchWorkItem?
 
-    /// 提示栏自身高度为 40pt（自然中心在 y = 20pt），平移 (offset - 40) * 0.5 后，中心始终严格位于当前下拉总高度 offset * 0.5 处
-    private func centeredHeaderTransform(forTotalPullOffset offset: CGFloat) -> CGAffineTransform {
-        return CGAffineTransform(translationX: 0, y: (offset - headerHeight) * 0.5)
-    }
-
-    func updateFollowOffset(_ offset: CGFloat, text: String?) {
-        guard let hv = headerView else { return }
-        let clamped = max(0, offset)
-        if clamped <= 0.5 && !isHoldingRefresh {
-            hv.isHidden = true
-            hv.alpha = 1.0
-            hv.transform = centeredHeaderTransform(forTotalPullOffset: 0)
-            return
-        }
+    /// 刷新头部位于 ScrollView 内容区 [-40, 0] 处（自然中心在 y = -20pt）。
+    /// 当向下拉动总高度为 D 时，可视下拉空白区为 [-D, 0]，其正中心在 y = -D * 0.5。
+    /// 给 innerContentView 设置垂直偏移 -(D - 40) * 0.5，即可让提示文字在任意下拉高度 D 下都严格处于整个下拉总高度的上下正居中位置！
+    func updatePullPosition(pullDistance D: CGFloat, text: String?) {
+        let clamped = max(0, D)
         if let t = text, statusLabel?.text != t {
             statusLabel?.text = t
         }
-        hv.isHidden = false
-        hv.alpha = min(max(clamped / 24.0, 0.0), 1.0)
-        hv.transform = centeredHeaderTransform(forTotalPullOffset: clamped)
+        guard let content = innerContentView else { return }
+        content.alpha = min(max(clamped / 22.0, 0.0), 1.0)
+        // 当 D == 40 时偏移为 0（恰好居中）；当 D > 40 时上移 (D - 40) * 0.5 居中于整个下拉区间；当 D < 40 时微调居中
+        let shiftY = -(clamped - headerHeight) * 0.5
+        content.transform = CGAffineTransform(translationX: 0, y: shiftY)
     }
 
-    func beginHoldOnRelease(releaseOffset: CGFloat, baseTop: CGFloat) {
+    func beginHoldOnRelease(baseTop: CGFloat) {
         isHoldingRefresh = true
         holdFallbackWorkItem?.cancel()
         holdFallbackWorkItem = nil
 
-        if let sv = scrollView {
-            sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: baseTop), animated: false)
-            sv.transform = CGAffineTransform(translationX: 0, y: releaseOffset)
-        }
-        if let hv = headerView {
-            statusLabel?.text = "正在扫描局域网设备..."
-            hv.isHidden = false
-            hv.alpha = 1.0
-            hv.transform = centeredHeaderTransform(forTotalPullOffset: releaseOffset)
-        }
+        statusLabel?.text = "正在扫描局域网设备..."
+        guard let sv = scrollView else { return }
 
-        // 在同一 CoreAnimation 事务中同步驱动列表与刷新提示栏回弹至 40pt 驻留位，提示栏中心同步移至 20pt（40pt 的上下正居中）
+        // 使用 UIScrollView 原生 contentInset.top = 40pt 留出顶部刷新驻留区，让系统弹性滚动平滑回弹至 -40pt
+        var inset = sv.contentInset
+        inset.top = headerHeight
+        sv.contentInset = inset
+
+        let targetOffsetY = baseTop - headerHeight
         UIView.animate(
-            withDuration: 0.20,
+            withDuration: 0.22,
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
             animations: {
-                self.scrollView?.transform = CGAffineTransform(translationX: 0, y: self.holdHeight)
-                self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: self.holdHeight)
-                self.headerView?.alpha = 1.0
+                sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: targetOffsetY)
+                self.innerContentView?.transform = .identity
+                self.innerContentView?.alpha = 1.0
             }
         )
 
@@ -790,23 +778,29 @@ private final class HomePullRefreshController: ObservableObject {
         holdFallbackWorkItem = nil
         guard let sv = scrollView else {
             isHoldingRefresh = false
-            headerView?.isHidden = true
             return
         }
-        // 保持“正在扫描局域网设备...”完全不透明，随列表从 40pt -> 0pt 同步上移并整体卷入顶部裁剪区后再隐藏
+        let baseTop = -(sv.adjustedContentInset.top - sv.contentInset.top)
+        // 保持“正在扫描局域网设备...”完全可见，与 UIScrollView 内容一起从 -40pt 平滑向上卷入顶部归位
         UIView.animate(
-            withDuration: 0.24,
+            withDuration: 0.25,
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
             animations: {
-                sv.transform = .identity
-                self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: 0)
+                var inset = sv.contentInset
+                inset.top = 0
+                sv.contentInset = inset
+                if sv.contentOffset.y < baseTop {
+                    sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: baseTop)
+                }
+                self.innerContentView?.transform = CGAffineTransform(translationX: 0, y: self.headerHeight * 0.5)
+                self.innerContentView?.alpha = 0.0
             },
-            completion: { finished in
-                guard finished || !self.isHoldingRefresh else { return }
+            completion: { _ in
                 self.isHoldingRefresh = false
-                self.headerView?.isHidden = true
                 self.statusLabel?.text = "继续下拉扫描局域网设备"
+                self.innerContentView?.transform = .identity
+                self.innerContentView?.alpha = 1.0
             }
         )
     }
@@ -818,18 +812,20 @@ private final class HomePullRefreshController: ObservableObject {
             holdFallbackWorkItem?.cancel()
             holdFallbackWorkItem = nil
             statusLabel?.text = "正在扫描局域网设备..."
-            if !isHoldingRefresh {
+            if !isHoldingRefresh, let sv = scrollView {
                 isHoldingRefresh = true
-                headerView?.isHidden = false
-                headerView?.alpha = 1.0
-                headerView?.transform = centeredHeaderTransform(forTotalPullOffset: 0)
+                let baseTop = -(sv.adjustedContentInset.top - sv.contentInset.top)
+                var inset = sv.contentInset
+                inset.top = headerHeight
+                sv.contentInset = inset
                 UIView.animate(
-                    withDuration: 0.20,
+                    withDuration: 0.22,
                     delay: 0,
                     options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
                     animations: {
-                        self.scrollView?.transform = CGAffineTransform(translationX: 0, y: self.holdHeight)
-                        self.headerView?.transform = self.centeredHeaderTransform(forTotalPullOffset: self.holdHeight)
+                        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: baseTop - self.headerHeight)
+                        self.innerContentView?.transform = .identity
+                        self.innerContentView?.alpha = 1.0
                     }
                 )
             }
@@ -846,23 +842,25 @@ private struct HomePullRefreshHeaderView: UIViewRepresentable {
         let v = HeaderContainerView()
         v.isUserInteractionEnabled = false
         v.backgroundColor = .clear
-        v.isHidden = true
-        v.alpha = 0
-        controller.headerView = v
+        controller.innerContentView = v.innerContent
         controller.statusLabel = v.statusLabel
         return v
     }
 
     func updateUIView(_ uiView: HeaderContainerView, context: Context) {
-        controller.headerView = uiView
+        controller.innerContentView = uiView.innerContent
         controller.statusLabel = uiView.statusLabel
     }
 
     final class HeaderContainerView: UIView {
+        let innerContent = UIView()
         let statusLabel = UILabel()
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+            innerContent.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(innerContent)
+
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.color = .secondaryLabel
             spinner.hidesWhenStopped = false
@@ -877,11 +875,15 @@ private struct HomePullRefreshHeaderView: UIViewRepresentable {
             stack.alignment = .center
             stack.spacing = 8
             stack.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(stack)
+            innerContent.addSubview(stack)
 
             NSLayoutConstraint.activate([
-                stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-                stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+                innerContent.topAnchor.constraint(equalTo: topAnchor),
+                innerContent.bottomAnchor.constraint(equalTo: bottomAnchor),
+                innerContent.leadingAnchor.constraint(equalTo: leadingAnchor),
+                innerContent.trailingAnchor.constraint(equalTo: trailingAnchor),
+                stack.centerXAnchor.constraint(equalTo: innerContent.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: innerContent.centerYAnchor)
             ])
         }
 
@@ -951,7 +953,11 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             if window == nil {
                 offsetObs?.invalidate()
                 offsetObs = nil
-                attachedScrollView?.transform = .identity
+                if let sv = attachedScrollView, sv.contentInset.top != 0 {
+                    var inset = sv.contentInset
+                    inset.top = 0
+                    sv.contentInset = inset
+                }
                 attachedScrollView = nil
                 controller?.isHoldingRefresh = false
             } else {
@@ -1000,8 +1006,12 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                 offsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
                     guard let self = self, let ctrl = self.controller else { return }
                     let dragging = scrollView.isDragging
+                    let baseTop = -(scrollView.adjustedContentInset.top - scrollView.contentInset.top)
+                    let pullDist = max(0, baseTop - scrollView.contentOffset.y)
 
                     if ctrl.isHoldingRefresh {
+                        // 刷新驻留期间，若用户继续往下拽或松手回弹，文字依然动态居中于当前总下拉高度
+                        ctrl.updatePullPosition(pullDistance: max(pullDist, ctrl.headerHeight), text: "正在扫描局域网设备...")
                         self.wasDragging = dragging
                         return
                     }
@@ -1009,37 +1019,30 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                     guard self.canPullRefresh else {
                         self.armedForRelease = false
                         self.wasDragging = dragging
-                        ctrl.updateFollowOffset(0, text: nil)
+                        ctrl.updatePullPosition(pullDistance: 0, text: nil)
                         return
                     }
-
-                    let baseTop = -scrollView.adjustedContentInset.top
-                    let pullDist = max(0, baseTop - scrollView.contentOffset.y)
 
                     if dragging {
                         if pullDist >= 54.0 {
                             self.armedForRelease = true
-                            ctrl.updateFollowOffset(pullDist, text: "释放立即扫描局域网设备")
+                            ctrl.updatePullPosition(pullDistance: pullDist, text: "释放立即扫描局域网设备")
                         } else if pullDist >= 42.0 && self.armedForRelease {
-                            ctrl.updateFollowOffset(pullDist, text: "释放立即扫描局域网设备")
-                        } else if pullDist > 4.0 {
-                            self.armedForRelease = false
-                            ctrl.updateFollowOffset(pullDist, text: "继续下拉扫描局域网设备")
+                            ctrl.updatePullPosition(pullDistance: pullDist, text: "释放立即扫描局域网设备")
                         } else {
                             self.armedForRelease = false
-                            ctrl.updateFollowOffset(pullDist, text: "继续下拉扫描局域网设备")
+                            ctrl.updatePullPosition(pullDistance: pullDist, text: "继续下拉扫描局域网设备")
                         }
                     } else {
                         if self.wasDragging && self.armedForRelease {
                             self.armedForRelease = false
-                            let releaseOffset = max(pullDist, ctrl.holdHeight)
-                            ctrl.beginHoldOnRelease(releaseOffset: releaseOffset, baseTop: baseTop)
+                            ctrl.beginHoldOnRelease(baseTop: baseTop)
                             DispatchQueue.main.async {
                                 self.coordinator?.onPullReleaseTrigger()
                             }
                         } else {
                             self.armedForRelease = false
-                            ctrl.updateFollowOffset(pullDist, text: pullDist > 4.0 ? "继续下拉扫描局域网设备" : nil)
+                            ctrl.updatePullPosition(pullDistance: pullDist, text: pullDist > 2.0 ? "继续下拉扫描局域网设备" : nil)
                         }
                     }
                     self.wasDragging = dragging
@@ -1470,24 +1473,24 @@ private struct HomeTabView: View {
             }
 
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
-            ZStack(alignment: .top) {
-                HomePullRefreshHeaderView(controller: pullRefreshController)
-                    .frame(height: 40)
-                    .allowsHitTesting(false)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HomePullRefreshHeaderView(controller: pullRefreshController)
+                        .frame(height: 40)
+                        .padding(.top, -52)
+                        .allowsHitTesting(false)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HomeScrollViewHelperBridge(
-                            controller: pullRefreshController,
-                            scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
-                            isScanning: mgr.isManualScanning,
-                            canPullRefresh: !mgr.isManualScanning && mgr.hasActiveLanInterface(),
-                            onPullReleaseTrigger: {
-                                guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
-                                mgr.triggerManualLanScan()
-                            }
-                        )
-                        .frame(width: 0, height: 0)
+                    HomeScrollViewHelperBridge(
+                        controller: pullRefreshController,
+                        scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
+                        isScanning: mgr.isManualScanning,
+                        canPullRefresh: !mgr.isManualScanning && mgr.hasActiveLanInterface(),
+                        onPullReleaseTrigger: {
+                            guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
+                            mgr.triggerManualLanScan()
+                        }
+                    )
+                    .frame(width: 0, height: 0)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("同层局域网设备（点击填入）：")
@@ -1608,10 +1611,8 @@ private struct HomeTabView: View {
                         .cornerRadius(8)
                     }
                 }
-                    .padding(.bottom, mgr.isTransferring ? 116 : 12)
-                }
+                .padding(.bottom, mgr.isTransferring ? 116 : 12)
             }
-            .clipped()
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
