@@ -252,6 +252,28 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var lastSameTabTapUptime: TimeInterval = 0
     private weak var customTabBarPanRecognizer: UIPanGestureRecognizer?
     private weak var tabBarBoundsWatcherRecognizer: UIPanGestureRecognizer?
+    private var appearedTabIndex: Int = -1
+
+    private func syncChildAppearance(to newIndex: Int) {
+        guard newIndex >= 0, newIndex < pageVCs.count, appearedTabIndex != newIndex else { return }
+        let oldIndex = appearedTabIndex
+        appearedTabIndex = newIndex
+        if oldIndex >= 0, oldIndex < pageVCs.count {
+            let oldVC = pageVCs[oldIndex]
+            oldVC.beginAppearanceTransition(false, animated: false)
+            oldVC.endAppearanceTransition()
+        }
+        let newVC = pageVCs[newIndex]
+        newVC.beginAppearanceTransition(true, animated: false)
+        newVC.endAppearanceTransition()
+        newVC.view.setNeedsLayout()
+        newVC.view.layoutIfNeeded()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncChildAppearance(to: currentTab)
+    }
 
     func isTabBarGestureActive() -> Bool {
         if isTabBarPanning { return true }
@@ -379,29 +401,34 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             if abs(vc.additionalSafeAreaInsets.bottom - bottomInset) > 0.5 {
                 vc.additionalSafeAreaInsets.bottom = bottomInset
             }
+            if vc.view.transform != .identity {
+                vc.view.transform = .identity
+            }
             vc.view.bounds = CGRect(origin: .zero, size: size)
-            vc.view.center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
         }
         applyPageTransforms(offsetPx: currentPresentationOffset())
     }
 
     private func currentPresentationOffset() -> CGFloat {
+        let w = pagesContainerView.bounds.width
         if activeSlideAnimator?.isRunning == true,
+           w > 0,
            currentTab >= 0,
            currentTab < pageVCs.count,
            let pres = pageVCs[currentTab].view.layer.presentation() {
-            return pres.affineTransform().tx
+            return pres.position.x - w * 0.5
         }
         return currentVisualOffset
     }
 
     private func applyPageTransforms(offsetPx: CGFloat) {
         currentVisualOffset = offsetPx
-        let w = pagesContainerView.bounds.width
-        guard w > 0 else { return }
+        let size = pagesContainerView.bounds.size
+        let w = size.width
+        guard w > 0, size.height > 0 else { return }
         for (i, vc) in pageVCs.enumerated() {
             let tx = CGFloat(i - currentTab) * w + offsetPx
-            vc.view.transform = CGAffineTransform(translationX: tx, y: 0)
+            vc.view.center = CGPoint(x: w * 0.5 + tx, y: size.height * 0.5)
         }
     }
 
@@ -419,6 +446,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         let oldTab = currentTab
         let startVisualOffset = liveOffset + CGFloat(clamped - oldTab) * w
         currentTab = clamped
+        syncChildAppearance(to: clamped)
 
         if selectedIndex != clamped {
             selectedIndex = clamped

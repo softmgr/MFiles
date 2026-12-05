@@ -1665,6 +1665,7 @@ struct FileManagerTabView: View {
                             .foregroundColor(.primary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainButtonStyle())
 
@@ -1676,6 +1677,7 @@ struct FileManagerTabView: View {
                             .foregroundColor(.primary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainButtonStyle())
 
@@ -1687,6 +1689,7 @@ struct FileManagerTabView: View {
                             .foregroundColor(.primary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainButtonStyle())
                 }

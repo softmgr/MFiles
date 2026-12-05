@@ -142,6 +142,11 @@ class MainActivity : ComponentActivity() {
     private var openSwipeLayout: SwipeRevealLayout? = null
     private var isSwipingPeerRow = false
     private var pendingRefreshAfterSwipe = false
+    private var isMainScrollDragging = false
+    private var pendingRefreshAfterScroll = false
+    private var lastRenderedPeers: List<PeerInfo>? = null
+    private var lastRenderedDiscovered: List<DiscoveredDevice>? = null
+    private var lastRenderedNightMode: Boolean? = null
     private var torchEnabled = false
     private var activeCameraDevice: CameraDevice? = null
     private var activeCaptureSession: CameraCaptureSession? = null
@@ -1312,6 +1317,15 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        private fun setMainScrollDragging(dragging: Boolean) {
+            if (isMainScrollDragging == dragging) return
+            isMainScrollDragging = dragging
+            if (!dragging && pendingRefreshAfterScroll) {
+                pendingRefreshAfterScroll = false
+                post { refreshAll() }
+            }
+        }
+
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -1319,6 +1333,7 @@ class MainActivity : ComponentActivity() {
                     downY = ev.rawY
                     hasDown = true
                     isPulling = false
+                    setMainScrollDragging(true)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (!hasDown) {
@@ -1355,6 +1370,7 @@ class MainActivity : ComponentActivity() {
                     downY = ev.rawY
                     hasDown = true
                     isPulling = false
+                    setMainScrollDragging(true)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (!hasDown) {
@@ -1392,6 +1408,7 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_UP -> {
                     hasDown = false
+                    setMainScrollDragging(false)
                     if (isPulling) {
                         finishPull(ev.rawY, commit = true)
                         return true
@@ -1399,6 +1416,7 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     hasDown = false
+                    setMainScrollDragging(false)
                     if (isPulling) {
                         finishPull(ev.rawY, commit = false)
                         return true
@@ -2845,6 +2863,8 @@ class MainActivity : ComponentActivity() {
 
         val screenRoot = FrameLayout(this).apply {
             setBackgroundColor(if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
 
         pagePager = PageSwipeContainer(this).apply {
@@ -4302,6 +4322,10 @@ class MainActivity : ComponentActivity() {
             pendingRefreshAfterSwipe = true
             return
         }
+        if (isMainScrollDragging) {
+            pendingRefreshAfterScroll = true
+            return
+        }
 
         val night = isNightMode()
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
@@ -4341,6 +4365,12 @@ class MainActivity : ComponentActivity() {
         btnScan.alpha = 1.0f
 
         refreshDiscovered()
+
+        if (lastRenderedPeers == savedPeers && lastRenderedNightMode == night && peersContainer.childCount > 0) {
+            return
+        }
+        lastRenderedPeers = savedPeers
+        lastRenderedNightMode = night
 
         openSwipeLayout = null
         if (swipedOpenPeerId != null && savedPeers.none { it.deviceId == swipedOpenPeerId }) {
@@ -4578,11 +4608,16 @@ class MainActivity : ComponentActivity() {
     private fun refreshDiscovered() {
         val svc = service ?: return
         val night = isNightMode()
+        val list = svc.getDiscoveredDevices()
+        if (lastRenderedDiscovered == list && lastRenderedNightMode == night && discoveredContainer.childCount > 0) {
+            return
+        }
+        lastRenderedDiscovered = list
+
         val cardBgColor = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
         val accentColor = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
 
         discoveredContainer.removeAllViews()
-        val list = svc.getDiscoveredDevices()
         if (list.isEmpty()) {
             discoveredContainer.addView(TextView(this).apply {
                 text = "暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）"
