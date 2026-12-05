@@ -720,6 +720,7 @@ private struct HomeTabView: View {
     @ObservedObject var mgr = TransferManager.shared
     @ObservedObject private var storage = StorageManager.shared
     @ObservedObject private var uiState = MainTabUIState.shared
+    @State private var pullPromptState: Int = 0
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
@@ -951,12 +952,12 @@ private struct HomeTabView: View {
                     .cornerRadius(8)
                     .disabled(isInputsLocked)
                     .background(
-                        GeometryReader { geo -> Color in
+                        GeometryReader { geo in
                             let rect = geo.frame(in: .global)
                             DispatchQueue.main.async {
                                 uiState.connectButtonGlobalFrame = rect
                             }
-                            return Color.clear
+                            Color.clear
                         }
                     )
                 }
@@ -1634,12 +1635,12 @@ private struct SettingsTabView: View {
                             .foregroundColor(.white)
                             .cornerRadius(8)
                             .background(
-                                GeometryReader { geo -> Color in
+                                GeometryReader { geo in
                                     let rect = geo.frame(in: .global)
                                     DispatchQueue.main.async {
                                         uiState.savePortButtonGlobalFrame = rect
                                     }
-                                    return Color.clear
+                                    Color.clear
                                 }
                             )
                         }
