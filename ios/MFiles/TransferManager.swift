@@ -132,7 +132,6 @@ final class TransferManager: ObservableObject {
     private var autoReconnectCooldownUntil: [String: Date] = [:]
     private var shortDisconnectStreak: [String: Int] = [:]
     private var pairedDeviceIdsSnapshot: Set<String> = []
-    private var savedPeersSnapshot: [PeerInfo] = []
 
     private func getPairedDeviceIdsSnapshot() -> Set<String> {
         sessionsLock.lock()
@@ -143,19 +142,6 @@ final class TransferManager: ObservableObject {
     private func setPairedDeviceIdsSnapshot(_ ids: Set<String>) {
         sessionsLock.lock()
         pairedDeviceIdsSnapshot = ids
-        sessionsLock.unlock()
-    }
-
-    private func getSavedPeersSnapshot() -> [PeerInfo] {
-        sessionsLock.lock()
-        defer { sessionsLock.unlock() }
-        return savedPeersSnapshot
-    }
-
-    private func syncSavedPeersSnapshot(_ list: [PeerInfo]) {
-        sessionsLock.lock()
-        savedPeersSnapshot = list
-        pairedDeviceIdsSnapshot = Set(list.map { $0.deviceId })
         sessionsLock.unlock()
     }
 
@@ -541,112 +527,32 @@ final class TransferManager: ObservableObject {
     }
 
     private func getDiscoveryTargetAddresses() -> [in_addr] {
-        var seenNetOrder = Set<UInt32>()
         var addrs: [in_addr] = []
-
-        func appendUnique(_ addr: in_addr) {
-            if addr.s_addr != 0 && seenNetOrder.insert(addr.s_addr).inserted {
-                addrs.append(addr)
-            }
-        }
-
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
             for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
                 let flags = Int32(ptr.pointee.ifa_flags)
-                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, (flags & IFF_BROADCAST) != 0,
-                      ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET),
-                      let dst = ptr.pointee.ifa_dstaddr else { continue }
-                let ifName = String(cString: ptr.pointee.ifa_name).lowercased()
-                if ifName.hasPrefix("pdp_ip") || ifName.hasPrefix("utun") ||
-                   ifName.hasPrefix("ipsec") || ifName.hasPrefix("ppp") ||
-                   ifName.hasPrefix("awdl") || ifName.hasPrefix("llw") {
-                    continue
+                if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0 && (flags & IFF_BROADCAST) != 0,
+                   ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+                   let dst = ptr.pointee.ifa_dstaddr {
+                    let sin = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    addrs.append(sin.sin_addr)
                 }
-                let sin = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                appendUnique(sin.sin_addr)
             }
             freeifaddrs(ifaddr)
         }
         var globalBcast = in_addr()
         globalBcast.s_addr = INADDR_BROADCAST
-        appendUnique(globalBcast)
+        addrs.append(globalBcast)
 
-        // 同时向已配对设备的历史 IP 发送单播探测，确保跨路由或关闭广播转发的对端能立即收到上线包
-        for p in getSavedPeersSnapshot() {
+        // 同时向已配对设备的历史 IP 发送单播探测，确保跨路由对端能立即收到上线包
+        for p in savedPeers {
             var ia = in_addr()
-            if !p.ip.isEmpty, inet_pton(AF_INET, p.ip, &ia) == 1 {
-                appendUnique(ia)
+            if inet_pton(AF_INET, p.ip, &ia) == 1 {
+                addrs.append(ia)
             }
         }
         return addrs
-    }
-
-    private func sendDiscoveryBroadcastOnce() {
-        guard udpFd >= 0 else { return }
-        let localPort = self.listenPort
-        var pkt = Data("MFDP".utf8)
-        pkt.append(UInt8((localPort >> 8) & 0xFF))
-        pkt.append(UInt8(localPort & 0xFF))
-        let idB = Data(self.identity.deviceId.utf8)
-        let nmB = Data(self.deviceName.utf8)
-        pkt.append(UInt8(idB.count)); pkt.append(idB)
-        pkt.append(UInt8(nmB.count)); pkt.append(nmB)
-        pkt.append(0x00)
-        appendPairedIdsExtension(to: &pkt)
-
-        let primaryLanIp = getPrimaryQrIPv4Address()
-        var lanIfIdx: UInt32 = (primaryLanIp != "127.0.0.1") ? findInterfaceIndexForIp(primaryLanIp) : 0
-        if lanIfIdx > 0 {
-            _ = setsockopt(udpFd, IPPROTO_IP, IP_BOUND_IF, &lanIfIdx, socklen_t(MemoryLayout<UInt32>.size))
-        }
-        defer {
-            if lanIfIdx > 0 {
-                var zeroIf: UInt32 = 0
-                _ = setsockopt(udpFd, IPPROTO_IP, IP_BOUND_IF, &zeroIf, socklen_t(MemoryLayout<UInt32>.size))
-            }
-        }
-
-        for bAddr in self.getDiscoveryTargetAddresses() {
-            var bcast = sockaddr_in()
-            bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            bcast.sin_family = sa_family_t(AF_INET)
-            bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
-            bcast.sin_addr = bAddr
-            pkt.withUnsafeBytes { raw in
-                withUnsafePointer(to: &bcast) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
-            }
-        }
-
-        // 若已配对设备缓存有跨路由 NAT 映射端口，额外向该端口补发单播探测
-        let peersSnapshot = getSavedPeersSnapshot()
-        discoveryLock.lock()
-        var extraTargets: [(String, UInt16)] = []
-        for p in peersSnapshot where !p.ip.isEmpty {
-            if let entry = discoveryMap[p.deviceId], entry.udpPort > 0, entry.udpPort != Constants.DISCOVERY_UDP_PORT {
-                extraTargets.append((p.ip, entry.udpPort))
-            }
-        }
-        discoveryLock.unlock()
-
-        for (ip, uPort) in extraTargets {
-            var dst = sockaddr_in()
-            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            dst.sin_family = sa_family_t(AF_INET)
-            dst.sin_port = uPort.bigEndian
-            guard inet_pton(AF_INET, ip, &dst.sin_addr) == 1 else { continue }
-            pkt.withUnsafeBytes { raw in
-                withUnsafePointer(to: &dst) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
-            }
-        }
     }
 
     private func appendPairedIdsExtension(to pkt: inout Data) {
@@ -683,6 +589,35 @@ final class TransferManager: ObservableObject {
                 self.refreshDeviceListsUI()
             }
             log("检测到设备 \(deviceName) 已重置或解除配对，已自动清除本机配对记录")
+        }
+    }
+
+    private func sendDiscoveryBroadcastOnce() {
+        guard udpFd >= 0 else { return }
+        let localPort = self.listenPort
+        var pkt = Data("MFDP".utf8)
+        pkt.append(UInt8((localPort >> 8) & 0xFF))
+        pkt.append(UInt8(localPort & 0xFF))
+        let idB = Data(self.identity.deviceId.utf8)
+        let nmB = Data(self.deviceName.utf8)
+        pkt.append(UInt8(idB.count)); pkt.append(idB)
+        pkt.append(UInt8(nmB.count)); pkt.append(nmB)
+        pkt.append(0x00)
+        appendPairedIdsExtension(to: &pkt)
+
+        for bAddr in self.getDiscoveryTargetAddresses() {
+            var bcast = sockaddr_in()
+            bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            bcast.sin_family = sa_family_t(AF_INET)
+            bcast.sin_port = Constants.DISCOVERY_UDP_PORT.bigEndian
+            bcast.sin_addr = bAddr
+            pkt.withUnsafeBytes { raw in
+                withUnsafePointer(to: &bcast) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = sendto(self.udpFd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
         }
     }
 
@@ -1631,63 +1566,21 @@ final class TransferManager: ObservableObject {
             let remainingSessions = Array(self.sessions.values)
             let activeDialing = self.connectingEndpoints
             self.sessionsLock.unlock()
-            var aliveSessionIds = Set<String>()
             for s in remainingSessions where s.alive {
-                if self.isTransferring {
-                    aliveSessionIds.insert(s.info.deviceId)
-                    continue
-                }
+                if self.isTransferring { continue }
                 if s.lastRecv >= scanStart ||
                     respondedIds.contains(s.info.deviceId) ||
                     now.timeIntervalSince(s.connectedAt) < 4.0 ||
                     activeDialing.contains(where: { $0.hasPrefix("\(s.info.ip):") }) {
-                    aliveSessionIds.insert(s.info.deviceId)
                     continue
                 }
                 let probePort = s.info.port > 0 ? s.info.port : Constants.DEFAULT_PORT
-                let ifIdx = self.findInterfaceIndexForIp(s.info.ip)
-                let probe = self.connectWithTimeout(ip: s.info.ip, port: probePort, timeoutSec: 1, bindWifiIfIndex: ifIdx)
+                let probe = self.connectWithTimeout(ip: s.info.ip, port: probePort, timeoutSec: 1)
                 if probe.fd >= 0 {
                     Darwin.close(probe.fd)
-                    aliveSessionIds.insert(s.info.deviceId)
                 } else {
                     self.dropDeadSession(s.info.deviceId, reason: "设备已离线")
                 }
-            }
-
-            // 4. 对未连接且未在本次扫描中回复 UDP 的已配对设备并行执行快速 TCP 端口探测（兼容防火墙屏蔽 UDP 场景）
-            let unconnectedSavedPeers = self.getSavedPeersSnapshot().filter { peer in
-                !peer.ip.isEmpty &&
-                !aliveSessionIds.contains(peer.deviceId) &&
-                !respondedIds.contains(peer.deviceId)
-            }
-            if !unconnectedSavedPeers.isEmpty {
-                let probeGroup = DispatchGroup()
-                for peer in unconnectedSavedPeers {
-                    probeGroup.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        defer { probeGroup.leave() }
-                        let probePort = peer.port > 0 ? peer.port : Constants.DEFAULT_PORT
-                        let ifIdx = self.findInterfaceIndexForIp(peer.ip)
-                        let probe = self.connectWithTimeout(ip: peer.ip, port: probePort, timeoutSec: 1, bindWifiIfIndex: ifIdx)
-                        if probe.fd >= 0 {
-                            Darwin.close(probe.fd)
-                            self.discoveryLock.lock()
-                            let prevUdpPort = self.discoveryMap[peer.deviceId]?.udpPort ?? Constants.DISCOVERY_UDP_PORT
-                            self.discoveryMap[peer.deviceId] = DiscoveryEntry(
-                                device: DiscoveredDevice(deviceId: peer.deviceId, name: peer.name, ip: peer.ip, port: probePort),
-                                lastSeen: Date(),
-                                udpPort: prevUdpPort
-                            )
-                            self.discoveryLock.unlock()
-                        } else {
-                            self.discoveryLock.lock()
-                            self.discoveryMap.removeValue(forKey: peer.deviceId)
-                            self.discoveryLock.unlock()
-                        }
-                    }
-                }
-                _ = probeGroup.wait(timeout: .now() + 1.2)
             }
 
             self.lastDiscoveryBroadcastTime = Date()
@@ -2849,7 +2742,7 @@ final class TransferManager: ObservableObject {
                 list[i].onlineInLan = false
             }
             savedPeers = list
-            syncSavedPeersSnapshot(list)
+            setPairedDeviceIdsSnapshot(Set(list.map { $0.deviceId }))
         }
         if let arr = UserDefaults.standard.array(forKey: unpairedPeerIdsKey) as? [String] {
             unpairedPeerIds = Set(arr)
@@ -2891,7 +2784,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func persistSavedPeers(_ list: [PeerInfo]) {
-        syncSavedPeersSnapshot(list)
+        setPairedDeviceIdsSnapshot(Set(list.map { $0.deviceId }))
         // 写入磁盘时始终把 connected 存为 false，避免下次冷启动读出假连接状态
         let sanitized = list.map {
             PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false, onlineInLan: false)
@@ -2921,14 +2814,11 @@ final class TransferManager: ObservableObject {
                updated.pairCode.isEmpty && !existing.pairCode.isEmpty {
                 updated.pairCode = existing.pairCode
             }
+            var nextIds = self.getPairedDeviceIdsSnapshot()
+            nextIds.insert(peer.deviceId)
+            self.setPairedDeviceIdsSnapshot(nextIds)
             self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
             // 最近连接的设备插入首位
-            self.savedPeers.insert(updated, at: 0)
-            if self.savedPeers.count > Constants.MAX_SAVED_PEERS {
-                self.savedPeers.removeLast(self.savedPeers.count - Constants.MAX_SAVED_PEERS)
-            }
-            self.persistSavedPeers(self.savedPeers)
-            self.refreshDeviceListsUI()
             self.savedPeers.insert(updated, at: 0)
             if self.savedPeers.count > Constants.MAX_SAVED_PEERS {
                 self.savedPeers.removeLast(self.savedPeers.count - Constants.MAX_SAVED_PEERS)
