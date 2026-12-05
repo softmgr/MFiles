@@ -551,6 +551,7 @@ class TransferService : Service() {
                     write(idBytes.size); write(idBytes)
                     write(nameBytes.size); write(nameBytes)
                     write(0x00)
+                    appendPairedIdsExtension(this)
                 }.toByteArray()
                 for (bAddr in getAllBroadcastAddresses()) {
                     try {
@@ -578,6 +579,35 @@ class TransferService : Service() {
                 vibrator.vibrate(45L)
             }
         } catch (_: Exception) {}
+    }
+
+    private fun appendPairedIdsExtension(out: ByteArrayOutputStream) {
+        val ids = getSavedPeers().map { it.deviceId }.filter { it.isNotEmpty() }.take(20)
+        out.write(0x01)
+        out.write(ids.size)
+        for (pid in ids) {
+            val b = pid.toByteArray(Charsets.UTF_8)
+            val len = minOf(b.size, 255)
+            out.write(len)
+            out.write(b, 0, len)
+        }
+    }
+
+    private fun invalidateStalePairingFromRemote(deviceId: String, deviceName: String) {
+        val wasPaired = getSavedPeers().any { it.deviceId == deviceId }
+        val activeSess = sessions.remove(deviceId)
+        if (sessions.isEmpty()) {
+            cancelHeartbeatAlarm()
+        }
+        if (activeSess != null) {
+            closeSession(activeSess)
+        }
+        if (wasPaired) {
+            removePeerLocally(deviceId)
+            log("检测到设备 $deviceName 已重置或解除配对，已自动清除本机配对记录")
+            onPeersUpdated?.invoke()
+            onDiscoveryUpdated?.invoke()
+        }
     }
 
     private fun getAllBroadcastAddresses(): List<InetAddress> {
@@ -629,7 +659,7 @@ class TransferService : Service() {
                     broadcast = true
                     bind(InetSocketAddress(Constants.DISCOVERY_UDP_PORT))
                 }
-                val buf = ByteArray(512)
+                val buf = ByteArray(1024)
                 while (running.get()) {
                     val pkt = DatagramPacket(buf, buf.size)
                     udpSocket?.receive(pkt) ?: break
@@ -670,7 +700,33 @@ class TransferService : Service() {
                         val nameLen = buf[pos++].toInt() and 0xFF
                         if (pos + nameLen > pkt.length) continue
                         val devName = String(buf, pos, nameLen, Charsets.UTF_8); pos += nameLen
-                        val isReply = if (pos < pkt.length) (buf[pos].toInt() and 0xFF) else 0
+                        val isReply = if (pos < pkt.length) (buf[pos++].toInt() and 0xFF) else 0
+
+                        var remoteHasPairedList = false
+                        val remotePairedIds = HashSet<String>()
+                        if (pos + 2 <= pkt.length && (buf[pos].toInt() and 0xFF) == 0x01) {
+                            pos++
+                            val count = buf[pos++].toInt() and 0xFF
+                            var parsedAll = true
+                            for (i in 0 until count) {
+                                if (pos >= pkt.length) {
+                                    parsedAll = false
+                                    break
+                                }
+                                val itemLen = buf[pos++].toInt() and 0xFF
+                                if (pos + itemLen > pkt.length) {
+                                    parsedAll = false
+                                    break
+                                }
+                                val pid = String(buf, pos, itemLen, Charsets.UTF_8)
+                                if (pid.isNotEmpty()) remotePairedIds.add(pid)
+                                pos += itemLen
+                            }
+                            if (parsedAll) {
+                                remoteHasPairedList = true
+                            }
+                        }
+
                         if (devId != identity.deviceId) {
                             val prev = discovered[devId]
                             discovered[devId] = DiscoveredDevice(
@@ -692,11 +748,16 @@ class TransferService : Service() {
                                         write(idB.size); write(idB)
                                         write(nmB.size); write(nmB)
                                         write(0x01)
+                                        appendPairedIdsExtension(this)
                                     }.toByteArray()
                                     udpSocket?.send(DatagramPacket(reply, reply.size, pkt.address, senderUdpPort))
                                 } catch (_: Exception) {}
                             }
-                            if (isPeerUnpaired(devId)) {
+                            if (remoteHasPairedList &&
+                                getSavedPeers().any { it.deviceId == devId } &&
+                                !remotePairedIds.contains(identity.deviceId)) {
+                                invalidateStalePairingFromRemote(devId, devName)
+                            } else if (isPeerUnpaired(devId)) {
                                 val nowMs = System.currentTimeMillis()
                                 val lastPush = lastUnpairPushMs[devId] ?: 0L
                                 if (nowMs - lastPush > 10_000L) {
@@ -778,6 +839,7 @@ class TransferService : Service() {
                             write(idBytes.size); write(idBytes)
                             write(nameBytes.size); write(nameBytes)
                             write(0x00)
+                            appendPairedIdsExtension(this)
                         }.toByteArray()
                         for (bAddr in getAllBroadcastAddresses()) {
                             try {
@@ -827,6 +889,10 @@ class TransferService : Service() {
             rawInput.substring(colonIdx + 1).toIntOrNull()?.let { if (it in 1..65535) resolvedPort = it }
         }
         if (cleanIp.isEmpty()) return
+        if (!isFreshPair && getSavedPeers().none { it.ip == cleanIp }) {
+            log("拒绝连接：未在已配对设备列表中找到 $cleanIp")
+            return
+        }
         val endpointKey = "$cleanIp:$resolvedPort"
         if (!connectingEndpoints.add(endpointKey)) return
 
@@ -934,6 +1000,7 @@ class TransferService : Service() {
                 write(idBytes.size); write(idBytes)
                 write(nameBytes.size); write(nameBytes)
                 write(0x00)
+                appendPairedIdsExtension(this)
             }.toByteArray()
             for (bAddr in getAllBroadcastAddresses()) {
                 try {
@@ -1119,11 +1186,8 @@ class TransferService : Service() {
             val pPort = ((ack[pos].toInt() and 0xFF) shl 8) or (ack[pos + 1].toInt() and 0xFF); pos += 2
 
             if (status == 0x02) {
-                removePeerLocally(pId)
-                log("对方已解除配对：$pNm")
                 closeSession(tempSess)
-                onPeersUpdated?.invoke()
-                onDiscoveryUpdated?.invoke()
+                invalidateStalePairingFromRemote(pId, pNm)
                 return
             }
             if (status != 0x00) {
@@ -1199,24 +1263,33 @@ class TransferService : Service() {
             }
 
             val wasUnpaired = isPeerUnpaired(pId)
-            val ackStatus = when {
-                wasUnpaired && peerMode == 0x01 -> {
-                    clearPeerUnpaired(pId)
+            val saved = getSavedPeers().find { it.deviceId == pId }
+            val isPairedLocally = (saved != null) && !wasUnpaired
+            val ackStatus = if (peerMode == 0x01) {
+                // 重连模式必须双方均保留有有效配对记录，否则拒绝连接并通知对端作废旧配对信息
+                if (!isPairedLocally) {
+                    if (wasUnpaired) clearPeerUnpaired(pId)
                     0x02
+                } else {
+                    0x00
                 }
-                else -> {
-                    val saved = getSavedPeers().find { it.deviceId == pId }
-                    val ok = (recvCode == identity.pairCode) || (saved != null && !wasUnpaired)
-                    if (!ok) 0x01 else {
-                        if (wasUnpaired) clearPeerUnpaired(pId)
-                        0x00
-                    }
+            } else {
+                // 首次配对模式（peerMode == 0x00）必须核验本机当前 6 位配对码
+                if (recvCode != identity.pairCode) {
+                    0x01
+                } else {
+                    if (wasUnpaired) clearPeerUnpaired(pId)
+                    0x00
                 }
             }
 
             sendAck(ackStatus)
             if (ackStatus != 0) {
-                if (ackStatus == 0x01) log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
+                if (ackStatus == 0x01) {
+                    log("拒绝了来自 $remoteIp 的未授权连接（配对码错误）")
+                } else if (ackStatus == 0x02) {
+                    log("拒绝了来自 $remoteIp 的重连请求（本机无有效配对记录）")
+                }
                 closeSession(tempSess); return
             }
             val saved = getSavedPeers().find { it.deviceId == pId }
