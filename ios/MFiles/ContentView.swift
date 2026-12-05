@@ -829,7 +829,9 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             }
             lastReportedState = state
             lastReportedOffset = clampedOffset
-            coordinator?.onPullMetricsChange(state, clampedOffset, animated)
+            DispatchQueue.main.async { [weak self] in
+                self?.coordinator?.onPullMetricsChange(state, clampedOffset, animated)
+            }
         }
 
         private func collapseRefreshHold() {
@@ -1596,6 +1598,15 @@ private struct HomeTabView: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
+        .onChange(of: mgr.isManualScanning) { scanning in
+            if !scanning {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    pullPromptState = 0
+                    pullOffset = 0
+                    lastRefreshLabel = "继续下拉扫描局域网设备"
+                }
+            }
+        }
     }
 }
 
