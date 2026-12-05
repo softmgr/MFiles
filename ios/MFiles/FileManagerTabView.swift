@@ -539,15 +539,26 @@ private final class FileManagerRowCell: UITableViewCell {
             iconImageView.widthAnchor.constraint(equalToConstant: 22),
             iconImageView.heightAnchor.constraint(equalToConstant: 22),
 
-            moreButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -4),
-            moreButton.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: 36),
-            moreButton.heightAnchor.constraint(equalToConstant: 38),
+            moreButton.topAnchor.constraint(equalTo: cardView.topAnchor),
+            moreButton.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+            moreButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            moreButton.widthAnchor.constraint(equalToConstant: 46),
 
             mainHStack.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
             mainHStack.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
             mainHStack.centerYAnchor.constraint(equalTo: cardView.centerYAnchor)
         ])
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !moreButton.isHidden && moreButton.alpha > 0.01 {
+            let ptInCard = convert(point, to: cardView)
+            if ptInCard.y >= 0 && ptInCard.y <= cardView.bounds.height &&
+               ptInCard.x >= moreButton.frame.minX && ptInCard.x <= cardView.bounds.width {
+                return moreButton
+            }
+        }
+        return super.hitTest(point, with: event)
     }
 
     @objc private func handleMoreClick() {

@@ -2506,7 +2506,11 @@ class MainActivity : ComponentActivity() {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         background = makeRoundedBg(rowBg, borderColor, 8)
-                        setPadding(dp(12), dp(9), dp(8), dp(9))
+                        if (fmMultiSelect) {
+                            setPadding(dp(12), dp(9), dp(12), dp(9))
+                        } else {
+                            setPadding(dp(12), 0, 0, 0)
+                        }
                         isClickable = true
                         isLongClickable = true
                         layoutParams = LinearLayout.LayoutParams(
@@ -2564,6 +2568,9 @@ class MainActivity : ComponentActivity() {
 
                     val infoCol = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
+                        if (!fmMultiSelect) {
+                            setPadding(0, dp(9), 0, dp(9))
+                        }
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                             rightMargin = dp(6)
                         }
@@ -2597,7 +2604,8 @@ class MainActivity : ComponentActivity() {
                             setTextColor(secondaryText)
                             includeFontPadding = false
                             gravity = Gravity.CENTER
-                            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                            setPadding(dp(6), 0, dp(10), 0)
+                            layoutParams = LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.MATCH_PARENT)
                             setOnClickListener {
                                 val now = SystemClock.uptimeMillis()
                                 val isSameItemVisible = (fmActionSingleFile?.file?.absolutePath == item.file.absolutePath) &&
@@ -4464,13 +4472,14 @@ class MainActivity : ComponentActivity() {
                         Gravity.END or Gravity.CENTER_VERTICAL
                     )
                     setOnClickListener {
+                        swipedOpenPeerId = null
+                        swipedOpenSide = 0
+                        openSwipeLayout = null
+                        swipeWrapper.closeSwipe(true)
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("确认删除配对")
                             .setMessage("确定要删除已配对设备“${p.name}”吗？删除后下次连接需要重新输入6位配对码。")
                             .setPositiveButton("删除") { _, _ ->
-                                swipedOpenPeerId = null
-                                swipedOpenSide = 0
-                                openSwipeLayout = null
                                 svc.forgetPeer(p.deviceId)
                             }
                             .setNegativeButton("取消", null)

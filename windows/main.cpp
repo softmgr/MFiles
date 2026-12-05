@@ -812,18 +812,21 @@ namespace {
     constexpr int IDC_BTN_RECONN    = 507;
     constexpr int IDC_BTN_DISCONN   = 508;
     constexpr int IDC_BTN_DELPEER   = 509;
-    constexpr int IDC_LOG_EDIT      = 510;
-    constexpr int IDC_QR_PIC        = 511;
-    constexpr int IDC_INFO_IP       = 512;
-    constexpr int IDC_INFO_CODE     = 513;
-    constexpr int IDC_QR_ZOOM_TITLE = 514;
-    constexpr int IDC_LBL_CODE      = 515;
-    constexpr int IDC_INFO_HINT     = 516;
-    constexpr int IDC_PEER_SPLITTER = 517;
-    constexpr int IDC_LBL_LOG       = 518;
+    constexpr int IDC_BTN_MOVE_UP   = 510;
+    constexpr int IDC_BTN_MOVE_DOWN = 511;
+    constexpr int IDC_QR_PIC        = 512;
+    constexpr int IDC_INFO_IP       = 513;
+    constexpr int IDC_INFO_CODE     = 514;
+    constexpr int IDC_QR_ZOOM_TITLE = 515;
+    constexpr int IDC_LBL_CODE      = 516;
+    constexpr int IDC_INFO_HINT     = 517;
+    constexpr int IDC_PEER_SPLITTER = 518;
+    constexpr int IDC_LBL_LOG       = 519;
+    constexpr int IDC_LOG_EDIT      = 520;
+
     HFONT g_hConnFont = nullptr;
 
-    constexpr int kConnectMinClientW = 558;
+    constexpr int kConnectMinClientW = 592;
     constexpr int kConnectMinClientH = 626;
 
     std::vector<DiscoveredDevice> g_uiDiscovered;
@@ -846,17 +849,22 @@ namespace {
 
     void UpdatePeerActionButtons(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
-        HWND hPeers = GetDlgItem(hwnd, IDC_PEER_LIST);
+        HWND hPeers   = GetDlgItem(hwnd, IDC_PEER_LIST);
         HWND hBtnConn = GetDlgItem(hwnd, IDC_BTN_RECONN);
         HWND hBtnDisc = GetDlgItem(hwnd, IDC_BTN_DISCONN);
         HWND hBtnDel  = GetDlgItem(hwnd, IDC_BTN_DELPEER);
+        HWND hBtnUp   = GetDlgItem(hwnd, IDC_BTN_MOVE_UP);
+        HWND hBtnDown = GetDlgItem(hwnd, IDC_BTN_MOVE_DOWN);
         if (!hPeers || !hBtnConn || !hBtnDisc || !hBtnDel) return;
 
+        int total = static_cast<int>(g_uiMergedPeers.size());
         int sel = static_cast<int>(SendMessageW(hPeers, LB_GETCURSEL, 0, 0));
-        if (sel < 0 || sel >= static_cast<int>(g_uiMergedPeers.size())) {
+        if (sel < 0 || sel >= total) {
             EnableWindow(hBtnConn, FALSE);
             EnableWindow(hBtnDisc, FALSE);
             EnableWindow(hBtnDel,  FALSE);
+            if (hBtnUp)   EnableWindow(hBtnUp,   FALSE);
+            if (hBtnDown) EnableWindow(hBtnDown, FALSE);
             return;
         }
 
@@ -864,6 +872,8 @@ namespace {
         EnableWindow(hBtnConn, isConnected ? FALSE : TRUE);
         EnableWindow(hBtnDisc, isConnected ? TRUE : FALSE);
         EnableWindow(hBtnDel,  TRUE);
+        if (hBtnUp)   EnableWindow(hBtnUp,   (sel > 0) ? TRUE : FALSE);
+        if (hBtnDown) EnableWindow(hBtnDown, (sel + 1 < total) ? TRUE : FALSE);
     }
 
     int CalcClampedPeerExtraPx(int clientH, UINT dpi) {
@@ -923,7 +933,7 @@ namespace {
         if (hLblLog) ShowWindow(hLblLog, (!g_qrZoomed && lblLogY + lblLogH <= ch - margin) ? SW_SHOW : SW_HIDE);
         if (hLogEdit) ShowWindow(hLogEdit, (!g_qrZoomed && logH >= DpiScale(16, dpi)) ? SW_SHOW : SW_HIDE);
 
-        HDWP hdwp = BeginDeferWindowPos(15);
+        HDWP hdwp = BeginDeferWindowPos(17);
         if (hdwp) {
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_IP), nullptr, infoX, DpiScale(18, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_INFO_CODE), nullptr, infoX, DpiScale(48, dpi), infoW, DpiScale(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
@@ -938,6 +948,8 @@ namespace {
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_RECONN), nullptr, DpiScale(14, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_DISCONN), nullptr, DpiScale(140, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
             hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_DELPEER), nullptr, DpiScale(266, dpi), btnY, DpiScale(116, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_MOVE_UP), nullptr, DpiScale(392, dpi), btnY, DpiScale(88, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, GetDlgItem(hwnd, IDC_BTN_MOVE_DOWN), nullptr, DpiScale(490, dpi), btnY, DpiScale(88, dpi), btnH, SWP_NOZORDER | SWP_NOACTIVATE);
             hdwp = DeferWindowPos(hdwp, hLblLog, nullptr, margin, lblLogY, DpiScale(350, dpi), lblLogH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             hdwp = DeferWindowPos(hdwp, hLogEdit, nullptr, margin, logY, fullW, std::max(1, logH), SWP_NOZORDER | SWP_NOACTIVATE);
             EndDeferWindowPos(hdwp);
@@ -945,7 +957,8 @@ namespace {
 
         const int refreshIds[] = {
             IDC_INFO_IP, IDC_INFO_CODE, IDC_INFO_HINT, IDC_LBL_CODE, IDC_EDIT_CODE,
-            IDC_BTN_CONNECT, IDC_PEER_SPLITTER, IDC_BTN_RECONN, IDC_BTN_DISCONN, IDC_BTN_DELPEER, IDC_LBL_LOG
+            IDC_BTN_CONNECT, IDC_PEER_SPLITTER, IDC_BTN_RECONN, IDC_BTN_DISCONN, IDC_BTN_DELPEER,
+            IDC_BTN_MOVE_UP, IDC_BTN_MOVE_DOWN, IDC_LBL_LOG
         };
         for (int cid : refreshIds) {
             if (HWND hCtrl = GetDlgItem(hwnd, cid)) {
@@ -1432,6 +1445,12 @@ namespace {
             CreateWindowExW(0, L"BUTTON", L"删除配对", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 DpiScale(266, dpi), DpiScale(428, dpi), DpiScale(116, dpi), DpiScale(28, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELPEER), g_hInst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"上移", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                DpiScale(392, dpi), DpiScale(428, dpi), DpiScale(88, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_MOVE_UP), g_hInst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"下移", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                DpiScale(490, dpi), DpiScale(428, dpi), DpiScale(88, dpi), DpiScale(28, dpi),
+                hwnd, reinterpret_cast<HMENU>(IDC_BTN_MOVE_DOWN), g_hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC", L"运行与收发日志（最新消息在首行）：", WS_CHILD | WS_VISIBLE,
                 DpiScale(14, dpi), DpiScale(468, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
@@ -1660,6 +1679,22 @@ namespace {
                     std::wstring confirmMsg = L"确定要解除并删除与 “" + Utf8ToWide(p.name) + L"” 的配对吗？\n删除后双方均会解除配对，下次连接需重新输入6位配对码。";
                     if (ShowForegroundMessageBox(hwnd, confirmMsg, L"传送门 确认删除", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                         NetworkEngine::Instance().UnpairPeer(p.deviceId);
+                        RefreshConnectWindowLists(hwnd);
+                    }
+                }
+            } else if (id == IDC_BTN_MOVE_UP) {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
+                if (sel > 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
+                    const std::string devId = g_uiMergedPeers[sel].info.deviceId;
+                    if (AppConfig::Instance().MoveSavedPeerUp(devId)) {
+                        RefreshConnectWindowLists(hwnd);
+                    }
+                }
+            } else if (id == IDC_BTN_MOVE_DOWN) {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel + 1 < static_cast<int>(g_uiMergedPeers.size())) {
+                    const std::string devId = g_uiMergedPeers[sel].info.deviceId;
+                    if (AppConfig::Instance().MoveSavedPeerDown(devId)) {
                         RefreshConnectWindowLists(hwnd);
                     }
                 }

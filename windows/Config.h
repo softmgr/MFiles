@@ -29,6 +29,8 @@ public:
     bool FindSavedPeer(const std::string& deviceId, PeerInfo& outPeer) const;
     void UpsertSavedPeer(const PeerInfo& peer);
     void RemoveSavedPeer(const std::string& deviceId);
+    bool MoveSavedPeerUp(const std::string& deviceId);
+    bool MoveSavedPeerDown(const std::string& deviceId);
     bool IsPeerUnpaired(const std::string& deviceId) const;
     void MarkPeerUnpaired(const std::string& deviceId);
     void ClearPeerUnpaired(const std::string& deviceId);

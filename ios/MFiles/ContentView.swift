@@ -2323,7 +2323,12 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
             coord.parent.onMoveDown()
         }
         view.onDeleteTapped = {
-            coord.parent.onDelete()
+            if coord.parent.openedPeerId == coord.parent.peer.deviceId {
+                coord.parent.openedPeerId = nil
+            }
+            DispatchQueue.main.async {
+                coord.parent.onDelete()
+            }
         }
         view.configure(rootView: makeForegroundView(container: view))
         return view

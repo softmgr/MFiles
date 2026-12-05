@@ -287,6 +287,32 @@ void AppConfig::RemoveSavedPeer(const std::string& deviceId) {
     Save();
 }
 
+bool AppConfig::MoveSavedPeerUp(const std::string& deviceId) {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
+    for (size_t i = 1; i < savedPeers_.size(); ++i) {
+        if (savedPeers_[i].deviceId == cid) {
+            std::swap(savedPeers_[i - 1], savedPeers_[i]);
+            Save();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AppConfig::MoveSavedPeerDown(const std::string& deviceId) {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
+    std::string cid = TrimCfgStr(deviceId);
+    for (size_t i = 0; i + 1 < savedPeers_.size(); ++i) {
+        if (savedPeers_[i].deviceId == cid) {
+            std::swap(savedPeers_[i], savedPeers_[i + 1]);
+            Save();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool AppConfig::IsPeerUnpaired(const std::string& deviceId) const {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMutex);
     std::string cid = TrimCfgStr(deviceId);
