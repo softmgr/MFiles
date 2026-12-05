@@ -1113,14 +1113,9 @@ struct FileManagerTabView: View {
     @State private var lastDismissedSingleFileId: String?
     @State private var lastDismissedSingleTrashId: String?
     @State private var lastDismissedTimestamp: TimeInterval = 0
-    private final class RectBox {
-        var rect: CGRect = .zero
-    }
-
     @State private var singleActionRowGlobalRect: CGRect = .zero
-    @State private var containerRectBox = RectBox()
-    @State private var toolbarRectBox = RectBox()
-    @State private var appearReloadWorkItem: DispatchWorkItem?
+    @State private var containerGlobalRect: CGRect = .zero
+    @State private var activeToolbarGlobalRect: CGRect = .zero
 
     @State private var pendingSendFiles: [URL]?
     @State private var toastMessage: String?
@@ -1280,7 +1275,7 @@ struct FileManagerTabView: View {
         singleActionTrash = nil
         lastDismissedSingleFileId = nil
         lastDismissedSingleTrashId = nil
-        toolbarRectBox.rect = .zero
+        activeToolbarGlobalRect = .zero
     }
 
     private func promptRename(item: ManagedFileItem) {
@@ -1426,7 +1421,7 @@ struct FileManagerTabView: View {
         ZStack(alignment: .top) {
             OutsideToolbarDismissBridge(
                 isActive: hasSingleActionBar,
-                toolbarGlobalRect: toolbarRectBox.rect,
+                toolbarGlobalRect: activeToolbarGlobalRect,
                 onDismiss: {
                     if let f = singleActionFile {
                         lastDismissedSingleFileId = f.id
@@ -1439,7 +1434,7 @@ struct FileManagerTabView: View {
                     }
                     singleActionFile = nil
                     singleActionTrash = nil
-                    toolbarRectBox.rect = .zero
+                    activeToolbarGlobalRect = .zero
                 }
             )
             .frame(width: 0, height: 0)
@@ -1575,7 +1570,7 @@ struct FileManagerTabView: View {
                             }
                         } else if singleActionFile != nil {
                             singleActionFile = nil
-                            toolbarRectBox.rect = .zero
+                            activeToolbarGlobalRect = .zero
                         } else {
                             if item.isDirectory {
                                 navigateToDirectory(item.url)
@@ -1589,7 +1584,7 @@ struct FileManagerTabView: View {
                         gen.impactOccurred()
                         if !isMultiSelect {
                             singleActionFile = nil
-                            toolbarRectBox.rect = .zero
+                            activeToolbarGlobalRect = .zero
                             isMultiSelect = true
                             selectedPaths.removeAll()
                         }
@@ -1602,7 +1597,7 @@ struct FileManagerTabView: View {
                         lastDismissedSingleTrashId = nil
                         if singleActionFile?.id == item.id || justDismissedSame {
                             singleActionFile = nil
-                            toolbarRectBox.rect = .zero
+                            activeToolbarGlobalRect = .zero
                         } else {
                             singleActionRowGlobalRect = rowGlobalRect
                             singleActionFile = item
@@ -1622,7 +1617,7 @@ struct FileManagerTabView: View {
                             lastDismissedSingleTrashId = nil
                             if singleActionTrash?.trashId == item.trashId || justDismissedSame {
                                 singleActionTrash = nil
-                                toolbarRectBox.rect = .zero
+                                activeToolbarGlobalRect = .zero
                             } else {
                                 singleActionRowGlobalRect = rowGlobalRect
                                 singleActionTrash = item
@@ -1634,7 +1629,7 @@ struct FileManagerTabView: View {
                         gen.impactOccurred()
                         if !isMultiSelect {
                             singleActionTrash = nil
-                            toolbarRectBox.rect = .zero
+                            activeToolbarGlobalRect = .zero
                             isMultiSelect = true
                             selectedPaths.removeAll()
                         }
@@ -1643,7 +1638,7 @@ struct FileManagerTabView: View {
                     onScrollHideToolbar: {
                         singleActionFile = nil
                         singleActionTrash = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                     }
                 )
             }
@@ -1705,26 +1700,25 @@ struct FileManagerTabView: View {
                 }
             } else if !isTrashMode, let target = singleActionFile {
                 let toolbarHeight: CGFloat = 44
-                let cRect = containerRectBox.rect
-                let containerH = cRect.height > 0 ? cRect.height : UIScreen.main.bounds.height
+                let containerH = containerGlobalRect.height > 0 ? containerGlobalRect.height : UIScreen.main.bounds.height
                 let bottomLimit = max(120, containerH - 64 - toolbarHeight)
-                let relMaxY = singleActionRowGlobalRect.maxY - cRect.minY
+                let relMaxY = singleActionRowGlobalRect.maxY - containerGlobalRect.minY
                 let topOffset = min(max(relMaxY + 4, 80), bottomLimit)
 
                 floatingActionToolbar(items: [
                     ("共享", false, {
                         singleActionFile = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         shareItemsViaSystemSheet([target])
                     }),
                     ("重命名", false, {
                         singleActionFile = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         promptRename(item: target)
                     }),
                     ("删除", true, {
                         singleActionFile = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         DispatchQueue.global(qos: .userInitiated).async {
                             let n = AppFileStorageService.shared.moveToTrash([target])
                             DispatchQueue.main.async {
@@ -1736,12 +1730,12 @@ struct FileManagerTabView: View {
                     }),
                     ("传送", false, {
                         singleActionFile = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         triggerSendItems([target])
                     }),
                     ("取消", false, {
                         singleActionFile = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                     })
                 ], trackGlobalFrame: true)
                 .padding(.horizontal, 6)
@@ -1774,26 +1768,25 @@ struct FileManagerTabView: View {
                 }
             } else if isTrashMode, let target = singleActionTrash {
                 let toolbarHeight: CGFloat = 44
-                let cRect = containerRectBox.rect
-                let containerH = cRect.height > 0 ? cRect.height : UIScreen.main.bounds.height
+                let containerH = containerGlobalRect.height > 0 ? containerGlobalRect.height : UIScreen.main.bounds.height
                 let bottomLimit = max(120, containerH - 64 - toolbarHeight)
-                let relMaxY = singleActionRowGlobalRect.maxY - cRect.minY
+                let relMaxY = singleActionRowGlobalRect.maxY - containerGlobalRect.minY
                 let topOffset = min(max(relMaxY + 4, 80), bottomLimit)
 
                 floatingActionToolbar(items: [
                     ("还原", false, {
                         singleActionTrash = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         performRestore([target])
                     }),
                     ("删除", true, {
                         singleActionTrash = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                         confirmPermanentDelete([target])
                     }),
                     ("取消", false, {
                         singleActionTrash = nil
-                        toolbarRectBox.rect = .zero
+                        activeToolbarGlobalRect = .zero
                     })
                 ], trackGlobalFrame: true)
                 .padding(.horizontal, 6)
@@ -1844,22 +1837,29 @@ struct FileManagerTabView: View {
             }
         }
         .background(
-            GeometryReader { geo -> Color in
-                containerRectBox.rect = geo.frame(in: .global)
-                return Color.clear
+            GeometryReader { geo in
+                let rect = geo.frame(in: .global)
+                Color.clear
+                    .onAppear {
+                        if self.containerGlobalRect != rect {
+                            DispatchQueue.main.async {
+                                self.containerGlobalRect = rect
+                            }
+                        }
+                    }
+                    .onChange(of: rect) { newRect in
+                        if self.containerGlobalRect != newRect {
+                            DispatchQueue.main.async {
+                                self.containerGlobalRect = newRect
+                            }
+                        }
+                    }
             }
         )
         .onAppear {
-            appearReloadWorkItem?.cancel()
-            let task = DispatchWorkItem {
-                self.reloadData()
-            }
-            appearReloadWorkItem = task
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: task)
+            reloadData()
         }
         .onDisappear {
-            appearReloadWorkItem?.cancel()
-            appearReloadWorkItem = nil
             saveFileManagerPrefs()
             if isMultiSelect || singleActionFile != nil || singleActionTrash != nil {
                 exitMultiSelect()
@@ -1923,11 +1923,23 @@ struct FileManagerTabView: View {
         )
         .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.24), radius: 12, x: 0, y: 4)
         .background(
-            GeometryReader { geo -> Color in
-                if trackGlobalFrame {
-                    toolbarRectBox.rect = geo.frame(in: .global)
-                }
-                return Color.clear
+            GeometryReader { geo in
+                let rect = geo.frame(in: .global)
+                Color.clear
+                    .onAppear {
+                        if trackGlobalFrame && self.activeToolbarGlobalRect != rect {
+                            DispatchQueue.main.async {
+                                self.activeToolbarGlobalRect = rect
+                            }
+                        }
+                    }
+                    .onChange(of: rect) { newRect in
+                        if trackGlobalFrame && self.activeToolbarGlobalRect != newRect {
+                            DispatchQueue.main.async {
+                                self.activeToolbarGlobalRect = newRect
+                            }
+                        }
+                    }
             }
         )
     }

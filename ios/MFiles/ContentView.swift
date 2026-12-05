@@ -213,6 +213,7 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
     }
 }
 
+// MARK: - 原生 UITabBarController + 可随时打断的跟手左右滑动切页引擎
 private final class AboveTabBarPanGestureRecognizer: UIPanGestureRecognizer {
     weak var excludedBottomBar: UIView?
 
@@ -234,19 +235,21 @@ private final class AboveTabBarPanGestureRecognizer: UIPanGestureRecognizer {
 }
 
 private final class NativeMainTabBarController: UITabBarController, UITabBarControllerDelegate, UIGestureRecognizerDelegate {
-    private var interactiveTransition: UIPercentDrivenInteractiveTransition?
+    private let pagesContainerView = UIView()
+    private var pageVCs: [UIViewController] = []
+    private(set) var currentTab: Int = 0
+    private var currentVisualOffset: CGFloat = 0
+    private var activeSlideAnimator: UIViewPropertyAnimator?
+
     private var isInteractivePanning = false
-    private var panDirectionRight = true
+    private var panBaseOffset: CGFloat = 0
     private var panStartIdx = 0
-    private var isAnimatingTransition = false
+
     private var isTabBarPanning = false
     private var tabBarPanOutOfBounds = false
     private var tabBarPanStartIdx = 0
-    private var pendingTabBarTargetIndex: Int?
-    private var lastTabBarSwitchUptime: TimeInterval = 0
     private var lastSameTabTapIndex: Int = -1
     private var lastSameTabTapUptime: TimeInterval = 0
-    private var transitionWatchdogWorkItem: DispatchWorkItem?
     private weak var customTabBarPanRecognizer: UIPanGestureRecognizer?
     private weak var tabBarBoundsWatcherRecognizer: UIPanGestureRecognizer?
 
@@ -260,28 +263,8 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         return false
     }
 
-    private func scheduleTransitionWatchdog() {
-        transitionWatchdogWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if self.isAnimatingTransition && !self.isInteractivePanning {
-                self.isAnimatingTransition = false
-                self.ensureSelectedViewAttached()
-            }
-        }
-        transitionWatchdogWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40, execute: item)
-    }
-
-    private func ensureSelectedViewAttached() {
-        guard let selectedVC = selectedViewController, let selView = selectedVC.view else { return }
-        selView.transform = .identity
-        selView.isHidden = false
-        selView.alpha = 1.0
-        if selView.window == nil, let transitionView = view.subviews.first(where: { $0 !== tabBar }) {
-            selView.frame = transitionView.bounds
-            transitionView.addSubview(selView)
-        }
+    var isTransitioningTab: Bool {
+        return isInteractivePanning || (activeSlideAnimator?.isRunning == true)
     }
 
     private lazy var tabInputDismissRecognizer: TabContentInputDismissRecognizer = {
@@ -291,10 +274,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         }
         return gr
     }()
-
-    var isTransitioningTab: Bool {
-        return isInteractivePanning || isAnimatingTransition
-    }
 
     private lazy var pagePanRecognizer: AboveTabBarPanGestureRecognizer = {
         let gr = AboveTabBarPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
@@ -317,40 +296,45 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         super.viewDidLoad()
         delegate = self
 
+        pagesContainerView.backgroundColor = .systemBackground
+        pagesContainerView.clipsToBounds = true
+        view.addSubview(pagesContainerView)
+
         let homeVC = UIHostingController(rootView: HomeTabView())
-        homeVC.tabBarItem = UITabBarItem(
-            title: "主页",
-            image: UIImage(systemName: "house"),
-            selectedImage: UIImage(systemName: "house.fill")
-        )
-        homeVC.tabBarItem.tag = 0
-
         let filesVC = UIHostingController(rootView: FilesTabView())
-        filesVC.tabBarItem = UITabBarItem(
-            title: "文件",
-            image: UIImage(systemName: "folder"),
-            selectedImage: UIImage(systemName: "folder.fill")
-        )
-        filesVC.tabBarItem.tag = 1
-
         let historyVC = UIHostingController(rootView: HistoryTabView())
-        historyVC.tabBarItem = UITabBarItem(
-            title: "历史",
-            image: UIImage(systemName: "clock.arrow.circlepath"),
-            selectedImage: UIImage(systemName: "clock.arrow.circlepath")
-        )
-        historyVC.tabBarItem.tag = 2
-
         let settingsVC = UIHostingController(rootView: SettingsTabView())
-        settingsVC.tabBarItem = UITabBarItem(
-            title: "设置",
-            image: UIImage(systemName: "gearshape"),
-            selectedImage: UIImage(systemName: "gearshape.fill")
-        )
-        settingsVC.tabBarItem.tag = 3
+        pageVCs = [homeVC, filesVC, historyVC, settingsVC]
 
-        viewControllers = [homeVC, filesVC, historyVC, settingsVC]
-        selectedIndex = MainTabUIState.shared.selectedTab
+        for vc in pageVCs {
+            addChild(vc)
+            vc.view.backgroundColor = .clear
+            pagesContainerView.addSubview(vc.view)
+            vc.didMove(toParent: self)
+        }
+
+        let tabSpecs: [(String, String, String, Int)] = [
+            ("主页", "house", "house.fill", 0),
+            ("文件", "folder", "folder.fill", 1),
+            ("历史", "clock.arrow.circlepath", "clock.arrow.circlepath", 2),
+            ("设置", "gearshape", "gearshape.fill", 3)
+        ]
+        viewControllers = tabSpecs.map { title, img, selImg, tag in
+            let dummy = UIViewController()
+            dummy.view.backgroundColor = .clear
+            dummy.view.isUserInteractionEnabled = false
+            dummy.tabBarItem = UITabBarItem(
+                title: title,
+                image: UIImage(systemName: img),
+                selectedImage: UIImage(systemName: selImg)
+            )
+            dummy.tabBarItem.tag = tag
+            return dummy
+        }
+
+        let initialTab = min(max(MainTabUIState.shared.selectedTab, 0), pageVCs.count - 1)
+        currentTab = initialTab
+        selectedIndex = initialTab
 
         pagePanRecognizer.excludedBottomBar = tabBar
         view.addGestureRecognizer(pagePanRecognizer)
@@ -374,9 +358,95 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         }
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if pagesContainerView.superview === view {
+            view.insertSubview(pagesContainerView, belowSubview: tabBar)
+        }
+        pagesContainerView.frame = view.bounds
+        let size = pagesContainerView.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        let bottomInset = max(0, view.bounds.height - tabBar.frame.minY - view.safeAreaInsets.bottom)
+        for vc in pageVCs {
+            if abs(vc.additionalSafeAreaInsets.bottom - bottomInset) > 0.5 {
+                vc.additionalSafeAreaInsets.bottom = bottomInset
+            }
+            vc.view.bounds = CGRect(origin: .zero, size: size)
+            vc.view.center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        }
+        applyPageTransforms(offsetPx: currentPresentationOffset())
+    }
+
+    private func currentPresentationOffset() -> CGFloat {
+        if activeSlideAnimator?.isRunning == true,
+           currentTab >= 0,
+           currentTab < pageVCs.count,
+           let pres = pageVCs[currentTab].view.layer.presentation() {
+            return pres.affineTransform().tx
+        }
+        return currentVisualOffset
+    }
+
+    private func applyPageTransforms(offsetPx: CGFloat) {
+        currentVisualOffset = offsetPx
+        let w = pagesContainerView.bounds.width
+        guard w > 0 else { return }
+        for (i, vc) in pageVCs.enumerated() {
+            let tx = CGFloat(i - currentTab) * w + offsetPx
+            vc.view.transform = CGAffineTransform(translationX: tx, y: 0)
+        }
+    }
+
+    func switchToPage(_ targetIndex: Int, animated: Bool = true) {
+        let count = pageVCs.count
+        guard count > 0 else { return }
+        let clamped = min(max(targetIndex, 0), count - 1)
+        let w = pagesContainerView.bounds.width
+
+        // 读取当前屏幕真实渲染位置并立即打断未完成的旧动画，实现反向滑动瞬间跟手衔接
+        let liveOffset = currentPresentationOffset()
+        activeSlideAnimator?.stopAnimation(true)
+        activeSlideAnimator = nil
+
+        let oldTab = currentTab
+        let startVisualOffset = liveOffset + CGFloat(clamped - oldTab) * w
+        currentTab = clamped
+
+        if selectedIndex != clamped {
+            selectedIndex = clamped
+        }
+        if MainTabUIState.shared.selectedTab != clamped {
+            MainTabUIState.shared.selectedTab = clamped
+        }
+        MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+
+        if !animated || w <= 0 {
+            applyPageTransforms(offsetPx: 0)
+            return
+        }
+
+        applyPageTransforms(offsetPx: startVisualOffset)
+        let animator = UIViewPropertyAnimator(duration: 0.22, curve: .easeOut) { [weak self] in
+            self?.applyPageTransforms(offsetPx: 0)
+        }
+        animator.addCompletion { [weak self] pos in
+            guard let self = self else { return }
+            if pos == .end {
+                self.currentVisualOffset = 0
+                self.activeSlideAnimator = nil
+            }
+        }
+        activeSlideAnimator = animator
+        animator.startAnimation()
+    }
+
     func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
         let targetIdx = viewController.tabBarItem.tag
-        if targetIdx == tabBarController.selectedIndex {
+        if tabBarPanOutOfBounds {
+            return false
+        }
+        if targetIdx == currentTab {
             let now = ProcessInfo.processInfo.systemUptime
             if lastSameTabTapIndex == targetIdx && (now - lastSameTabTapUptime) <= 0.20 {
                 lastSameTabTapIndex = -1
@@ -391,79 +461,17 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         if isInteractivePanning {
             return false
         }
-        if isAnimatingTransition {
-            pendingTabBarTargetIndex = targetIdx
-            return false
-        }
-        pendingTabBarTargetIndex = nil
         lastSameTabTapIndex = -1
         lastSameTabTapUptime = 0
+        switchToPage(targetIdx, animated: true)
         return true
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         let idx = tabBarController.selectedIndex
-        if MainTabUIState.shared.selectedTab != idx {
-            MainTabUIState.shared.selectedTab = idx
+        if idx != currentTab && !tabBarPanOutOfBounds {
+            switchToPage(idx, animated: true)
         }
-        MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
-        ensureSelectedViewAttached()
-        DispatchQueue.main.async {
-            self.ensureSelectedViewAttached()
-        }
-    }
-
-    func tabBarController(
-        _ tabBarController: UITabBarController,
-        animationControllerForTransitionFrom fromVC: UIViewController,
-        to toVC: UIViewController
-    ) -> UIViewControllerAnimatedTransitioning? {
-        guard let vcs = viewControllers,
-              let fromIdx = vcs.firstIndex(of: fromVC),
-              let toIdx = vcs.firstIndex(of: toVC),
-              fromIdx != toIdx else {
-            return nil
-        }
-        let interactive = isInteractivePanning
-        isAnimatingTransition = true
-        scheduleTransitionWatchdog()
-        let anim = SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: interactive)
-        anim.tabBarController = tabBarController
-        anim.fromViewController = fromVC
-        anim.toViewController = toVC
-        anim.onTransitionFinished = { [weak self] completed in
-            guard let self = self else { return }
-            self.transitionWatchdogWorkItem?.cancel()
-            self.transitionWatchdogWorkItem = nil
-            self.isAnimatingTransition = false
-            if interactive {
-                let expectedIdx = completed ? toIdx : fromIdx
-                if self.selectedIndex != expectedIdx {
-                    self.selectedIndex = expectedIdx
-                }
-                if MainTabUIState.shared.selectedTab != expectedIdx {
-                    MainTabUIState.shared.selectedTab = expectedIdx
-                }
-            }
-            self.ensureSelectedViewAttached()
-
-            if let pending = self.pendingTabBarTargetIndex {
-                self.pendingTabBarTargetIndex = nil
-                let count = self.viewControllers?.count ?? 4
-                if pending >= 0 && pending < count && pending != self.selectedIndex && !self.tabBarPanOutOfBounds {
-                    self.selectedIndex = pending
-                    MainTabUIState.shared.selectedTab = pending
-                }
-            }
-        }
-        return anim
-    }
-
-    func tabBarController(
-        _ tabBarController: UITabBarController,
-        interactionControllerFor animationController: UIViewControllerAnimatedTransitioning
-    ) -> UIViewControllerInteractiveTransitioning? {
-        return isInteractivePanning ? interactiveTransition : nil
     }
 
     private func isPointInsideSwipeCard(_ pointInRoot: CGPoint) -> Bool {
@@ -486,7 +494,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         guard abs(v.x) > abs(v.y) * 1.35 else { return false }
 
         if pan === pagePanRecognizer {
-            guard !isAnimatingTransition, !isTabBarGestureActive() else { return false }
+            guard !isTabBarGestureActive() else { return false }
             let uiState = MainTabUIState.shared
             if uiState.isSwipingPeerRow || uiState.swipedPeerId != nil {
                 return false
@@ -496,9 +504,9 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             if loc.y >= tabBarTopY || isPointInsideSwipeCard(loc) {
                 return false
             }
-            let count = viewControllers?.count ?? 4
-            if selectedIndex == 0 && v.x > 0 { return false }
-            if selectedIndex == count - 1 && v.x < 0 { return false }
+            let count = pageVCs.count
+            if currentTab == 0 && v.x > 0 && currentPresentationOffset() >= 0 { return false }
+            if currentTab == count - 1 && v.x < 0 && currentPresentationOffset() <= 0 { return false }
         }
         return true
     }
@@ -511,99 +519,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             return true
         }
         return false
-    }
-
-    @objc private func handleSystemTabBarBoundsWatch(_ gr: UIPanGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            isTabBarPanning = true
-            tabBarPanOutOfBounds = false
-            pendingTabBarTargetIndex = nil
-            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
-        case .changed:
-            let pt = gr.location(in: tabBar)
-            if !tabBarPanOutOfBounds && (pt.y < 0 || pt.y > tabBar.bounds.height) {
-                tabBarPanOutOfBounds = true
-                isTabBarPanning = false
-                pendingTabBarTargetIndex = nil
-                for sysGr in tabBar.gestureRecognizers ?? [] where sysGr !== gr {
-                    if sysGr.state == .began || sysGr.state == .changed {
-                        sysGr.isEnabled = false
-                        sysGr.isEnabled = true
-                    }
-                }
-                ensureSelectedViewAttached()
-            }
-        case .ended, .cancelled, .failed:
-            isTabBarPanning = false
-            tabBarPanOutOfBounds = false
-            ensureSelectedViewAttached()
-        default:
-            break
-        }
-    }
-
-    @objc private func handleTabBarPan(_ gr: UIPanGestureRecognizer) {
-        let count = viewControllers?.count ?? 4
-        guard count > 0, tabBar.bounds.width > 0 else { return }
-        switch gr.state {
-        case .began:
-            isTabBarPanning = true
-            tabBarPanOutOfBounds = false
-            pendingTabBarTargetIndex = nil
-            lastTabBarSwitchUptime = 0
-            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
-            tabBarPanStartIdx = selectedIndex
-        case .changed:
-            guard isTabBarPanning, !tabBarPanOutOfBounds else { return }
-            let pt = gr.location(in: tabBar)
-            // 手指滑出导航栏区域（进入上方空白区域或下方越界）后，立即停止响应导航栏滑动手势
-            if pt.y < 0 || pt.y > tabBar.bounds.height {
-                isTabBarPanning = false
-                tabBarPanOutOfBounds = true
-                pendingTabBarTargetIndex = nil
-                ensureSelectedViewAttached()
-                return
-            }
-            let slotW = tabBar.bounds.width / CGFloat(count)
-            let rawIdx = min(max(Int(pt.x / slotW), 0), count - 1)
-            // 增加边界滞回缓冲区，防止手指在“主页”与“文件”交界处快速来回晃动时高频重复切页
-            let targetIdx: Int
-            if rawIdx != selectedIndex {
-                let slotCenter = (CGFloat(rawIdx) + 0.5) * slotW
-                targetIdx = (abs(pt.x - slotCenter) <= slotW * 0.40) ? rawIdx : selectedIndex
-            } else {
-                targetIdx = selectedIndex
-            }
-            let now = ProcessInfo.processInfo.systemUptime
-            if targetIdx != selectedIndex {
-                if isAnimatingTransition {
-                    pendingTabBarTargetIndex = targetIdx
-                } else if (now - lastTabBarSwitchUptime) >= 0.09 {
-                    lastTabBarSwitchUptime = now
-                    pendingTabBarTargetIndex = nil
-                    selectedIndex = targetIdx
-                    MainTabUIState.shared.selectedTab = targetIdx
-                }
-            }
-        case .ended, .cancelled, .failed:
-            let wasOutOfBounds = tabBarPanOutOfBounds
-            isTabBarPanning = false
-            tabBarPanOutOfBounds = false
-            if !wasOutOfBounds && gr.state == .ended && selectedIndex == tabBarPanStartIdx && !isAnimatingTransition {
-                let dx = gr.translation(in: tabBar).x
-                if abs(dx) > 24 {
-                    let next = dx < 0 ? min(selectedIndex + 1, count - 1) : max(selectedIndex - 1, 0)
-                    if next != selectedIndex {
-                        selectedIndex = next
-                        MainTabUIState.shared.selectedTab = next
-                    }
-                }
-            }
-            ensureSelectedViewAttached()
-        default:
-            break
-        }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -619,6 +534,81 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         return false
     }
 
+    @objc private func handleSystemTabBarBoundsWatch(_ gr: UIPanGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            isTabBarPanning = true
+            tabBarPanOutOfBounds = false
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+        case .changed:
+            let pt = gr.location(in: tabBar)
+            if !tabBarPanOutOfBounds && (pt.y < 0 || pt.y > tabBar.bounds.height) {
+                tabBarPanOutOfBounds = true
+                isTabBarPanning = false
+                for sysGr in tabBar.gestureRecognizers ?? [] where sysGr !== gr {
+                    if sysGr.state == .began || sysGr.state == .changed {
+                        sysGr.isEnabled = false
+                        sysGr.isEnabled = true
+                    }
+                }
+            }
+        case .ended, .cancelled, .failed:
+            isTabBarPanning = false
+            tabBarPanOutOfBounds = false
+        default:
+            break
+        }
+    }
+
+    @objc private func handleTabBarPan(_ gr: UIPanGestureRecognizer) {
+        let count = pageVCs.count
+        guard count > 0, tabBar.bounds.width > 0 else { return }
+        switch gr.state {
+        case .began:
+            isTabBarPanning = true
+            tabBarPanOutOfBounds = false
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+            tabBarPanStartIdx = currentTab
+        case .changed:
+            guard isTabBarPanning, !tabBarPanOutOfBounds else { return }
+            let pt = gr.location(in: tabBar)
+            // 手指滑出导航栏区域（进入上方空白区域或下方越界）后，立即停止响应导航栏滑动手势
+            if pt.y < 0 || pt.y > tabBar.bounds.height {
+                isTabBarPanning = false
+                tabBarPanOutOfBounds = true
+                return
+            }
+            let slotW = tabBar.bounds.width / CGFloat(count)
+            let rawIdx = min(max(Int(pt.x / slotW), 0), count - 1)
+            // 仅在分割线极窄边界处保留 6% 防抖死区，手指滑入相邻按钮立即打断旧动画并切向新方向
+            let targetIdx: Int
+            if rawIdx != currentTab {
+                let slotCenter = (CGFloat(rawIdx) + 0.5) * slotW
+                targetIdx = (abs(pt.x - slotCenter) <= slotW * 0.44) ? rawIdx : currentTab
+            } else {
+                targetIdx = currentTab
+            }
+            if targetIdx != currentTab {
+                switchToPage(targetIdx, animated: true)
+            }
+        case .ended, .cancelled, .failed:
+            let wasOutOfBounds = tabBarPanOutOfBounds
+            isTabBarPanning = false
+            tabBarPanOutOfBounds = false
+            if !wasOutOfBounds && gr.state == .ended && currentTab == tabBarPanStartIdx {
+                let dx = gr.translation(in: tabBar).x
+                if abs(dx) > 24 {
+                    let next = dx < 0 ? min(currentTab + 1, count - 1) : max(currentTab - 1, 0)
+                    if next != currentTab {
+                        switchToPage(next, animated: true)
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+
     @objc private func handleScrollDismissPan(_ gr: UIPanGestureRecognizer) {
         if gr.state == .began {
             MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
@@ -626,69 +616,46 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     }
 
     @objc private func handlePagePan(_ gr: UIPanGestureRecognizer) {
-        let width = max(view.bounds.width, 1)
+        let width = max(pagesContainerView.bounds.width, 1)
         let tx = gr.translation(in: view).x
         let vx = gr.velocity(in: view).x
-        let count = viewControllers?.count ?? 4
+        let count = pageVCs.count
 
         switch gr.state {
         case .began:
-            let movingRight = (tx < 0) || (tx == 0 && vx < 0)
-            let targetIdx = movingRight ? selectedIndex + 1 : selectedIndex - 1
-            guard targetIdx >= 0 && targetIdx < count else { return }
-
-            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
-            panStartIdx = selectedIndex
-            panDirectionRight = movingRight
+            let liveOffset = currentPresentationOffset()
+            activeSlideAnimator?.stopAnimation(true)
+            activeSlideAnimator = nil
+            panBaseOffset = liveOffset
+            panStartIdx = currentTab
             isInteractivePanning = true
-            isAnimatingTransition = true
-
-            let driver = UIPercentDrivenInteractiveTransition()
-            driver.completionCurve = .easeOut
-            interactiveTransition = driver
-            selectedIndex = targetIdx
+            MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
 
         case .changed:
-            guard isInteractivePanning, let driver = interactiveTransition else { return }
-            let rawProgress = panDirectionRight ? (-tx / width) : (tx / width)
-            let clamped = min(max(rawProgress, 0.001), 0.999)
-            driver.update(clamped)
+            guard isInteractivePanning else { return }
+            let raw = panBaseOffset + tx
+            let atLeftEdge = (currentTab == 0 && raw > 0)
+            let atRightEdge = (currentTab == count - 1 && raw < 0)
+            let adjusted = (atLeftEdge || atRightEdge) ? raw * 0.28 : raw
+            applyPageTransforms(offsetPx: adjusted)
 
         case .ended, .cancelled:
-            guard isInteractivePanning, let driver = interactiveTransition else {
-                isInteractivePanning = false
-                isAnimatingTransition = false
-                return
-            }
-            // 统一按屏幕宽度百分率判定：滑动超过 25% 屏幕宽度，或滑动超过 12% 且速度 >= 1.6 倍屏宽/秒
-            let isDirectionMatched = panDirectionRight ? (tx < 0) : (tx > 0)
-            let distanceRatio = abs(tx) / width
-            let directionalVelocity = panDirectionRight ? -vx : vx
-            let velocityRatio = directionalVelocity / width
-            let shouldFinish = (gr.state == .ended) && isDirectionMatched && (
-                distanceRatio >= 0.25 || (distanceRatio >= 0.12 && velocityRatio >= 1.6)
-            )
-            let expectedIdx = shouldFinish ? selectedIndex : panStartIdx
-
-            driver.completionSpeed = 1.0
-            if shouldFinish {
-                driver.finish()
-            } else {
-                driver.cancel()
-            }
-
+            guard isInteractivePanning else { return }
             isInteractivePanning = false
-            interactiveTransition = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                guard self.isAnimatingTransition else { return }
-                self.isAnimatingTransition = false
-                if self.selectedIndex != expectedIdx {
-                    self.selectedIndex = expectedIdx
-                }
-                if MainTabUIState.shared.selectedTab != expectedIdx {
-                    MainTabUIState.shared.selectedTab = expectedIdx
-                }
+            let offset = currentVisualOffset
+            let distanceRatio = abs(offset) / width
+            let velocityRatio = abs(vx) / width
+            let targetIdx: Int
+            if gr.state == .cancelled {
+                targetIdx = currentTab
+            } else if offset < 0 && (distanceRatio >= 0.25 || (distanceRatio >= 0.12 && velocityRatio >= 1.6)) {
+                targetIdx = min(currentTab + 1, count - 1)
+            } else if offset > 0 && (distanceRatio >= 0.25 || (distanceRatio >= 0.12 && velocityRatio >= 1.6)) {
+                targetIdx = max(currentTab - 1, 0)
+            } else {
+                targetIdx = panStartIdx
             }
+            switchToPage(targetIdx, animated: true)
 
         default:
             break
@@ -705,8 +672,8 @@ private struct NativeMainTabContainer: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: NativeMainTabBarController, context: Context) {
         guard !uiViewController.isTransitioningTab, !uiViewController.isTabBarGestureActive() else { return }
-        if uiViewController.selectedIndex != selectedTab {
-            uiViewController.selectedIndex = selectedTab
+        if uiViewController.currentTab != selectedTab {
+            uiViewController.switchToPage(selectedTab, animated: true)
         }
     }
 }
