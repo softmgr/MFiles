@@ -733,7 +733,7 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     var scrollToTopTick: Int
     var isScanning: Bool
     var canPullRefresh: Bool
-    var onPullMetricsChange: (Int, CGFloat) -> Void // (state: 0/1/2, pullOffsetPx)
+    var onPullMetricsChange: (Int, CGFloat, Bool) -> Void // (state: 0/1/2, pullOffsetPx, animated)
     var onPullReleaseTrigger: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -761,11 +761,11 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject {
-        var onPullMetricsChange: (Int, CGFloat) -> Void
+        var onPullMetricsChange: (Int, CGFloat, Bool) -> Void
         var onPullReleaseTrigger: () -> Void
         var lastScrollTick: Int = 0
 
-        init(onPullMetricsChange: @escaping (Int, CGFloat) -> Void, onPullReleaseTrigger: @escaping () -> Void) {
+        init(onPullMetricsChange: @escaping (Int, CGFloat, Bool) -> Void, onPullReleaseTrigger: @escaping () -> Void) {
             self.onPullMetricsChange = onPullMetricsChange
             self.onPullReleaseTrigger = onPullReleaseTrigger
         }
@@ -779,18 +779,21 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
         private var offsetObs: NSKeyValueObservation?
         private var armedForRelease = false
         private var wasDragging = false
-        private var isHoldingRefreshInset = false
+        private var isHoldingRefresh = false
         private var lastScanningState = false
         private var lastReportedState = 0
         private var lastReportedOffset: CGFloat = 0
+        private var holdFallbackWorkItem: DispatchWorkItem?
 
         deinit {
+            holdFallbackWorkItem?.cancel()
             offsetObs?.invalidate()
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil {
+                holdFallbackWorkItem?.cancel()
                 offsetObs?.invalidate()
                 offsetObs = nil
                 attachedScrollView = nil
@@ -819,14 +822,39 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             return nil
         }
 
-        private func reportMetrics(state: Int, offset: CGFloat) {
+        private func reportMetrics(state: Int, offset: CGFloat, animated: Bool = false) {
             let clampedOffset = max(0, offset)
-            if lastReportedState == state && abs(lastReportedOffset - clampedOffset) < 0.5 {
+            if !animated && lastReportedState == state && abs(lastReportedOffset - clampedOffset) < 0.5 {
                 return
             }
             lastReportedState = state
             lastReportedOffset = clampedOffset
-            coordinator?.onPullMetricsChange(state, clampedOffset)
+            coordinator?.onPullMetricsChange(state, clampedOffset, animated)
+        }
+
+        private func collapseRefreshHold() {
+            holdFallbackWorkItem?.cancel()
+            holdFallbackWorkItem = nil
+            armedForRelease = false
+            guard let sv = attachedScrollView else {
+                isHoldingRefresh = false
+                reportMetrics(state: 0, offset: 0, animated: true)
+                return
+            }
+            reportMetrics(state: 0, offset: 0, animated: true)
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
+                animations: {
+                    sv.transform = .identity
+                },
+                completion: { _ in
+                    self.isHoldingRefresh = false
+                    self.lastReportedState = 0
+                    self.lastReportedOffset = 0
+                }
+            )
         }
 
         func syncScanningState(_ scanning: Bool) {
@@ -835,32 +863,23 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             guard let sv = attachedScrollView else { return }
 
             if scanning {
-                if !isHoldingRefreshInset {
-                    isHoldingRefreshInset = true
-                    if abs(sv.contentInset.top - 40.0) > 0.5 {
-                        sv.contentInset.top = 40.0
-                    }
-                    if sv.contentOffset.y > -40.0 && !sv.isDragging {
-                        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: -40.0), animated: true)
-                    }
+                holdFallbackWorkItem?.cancel()
+                holdFallbackWorkItem = nil
+                if !isHoldingRefresh {
+                    isHoldingRefresh = true
+                    UIView.animate(
+                        withDuration: 0.20,
+                        delay: 0,
+                        options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
+                        animations: {
+                            sv.transform = CGAffineTransform(translationX: 0, y: 40.0)
+                        }
+                    )
                 }
-                reportMetrics(state: 0, offset: 40.0)
+                reportMetrics(state: 0, offset: 40.0, animated: false)
             } else if prev && !scanning {
-                // 扫描完成后平滑收回顶部驻留空间并归位列表
-                armedForRelease = false
-                if sv.contentOffset.y < 0 {
-                    UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .beginFromCurrentState], animations: {
-                        sv.contentInset.top = 0
-                        sv.contentOffset.y = 0
-                    }, completion: { _ in
-                        self.isHoldingRefreshInset = false
-                        self.reportMetrics(state: 0, offset: 0)
-                    })
-                } else {
-                    sv.contentInset.top = 0
-                    isHoldingRefreshInset = false
-                    reportMetrics(state: 0, offset: 0)
-                }
+                // 扫描完全结束后，再将保留的 40pt 高度平滑回弹至顶部
+                collapseRefreshHold()
             }
         }
 
@@ -885,9 +904,7 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                     guard let self = self else { return }
                     let dragging = scrollView.isDragging
 
-                    if self.isHoldingRefreshInset {
-                        let visibleGap = max(0, -scrollView.contentOffset.y)
-                        self.reportMetrics(state: 0, offset: visibleGap)
+                    if self.isHoldingRefresh {
                         self.wasDragging = dragging
                         return
                     }
@@ -895,42 +912,62 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
                     guard self.canPullRefresh else {
                         self.armedForRelease = false
                         self.wasDragging = dragging
-                        self.reportMetrics(state: 0, offset: 0)
+                        self.reportMetrics(state: 0, offset: 0, animated: false)
                         return
                     }
 
-                    let baseTop = -(scrollView.adjustedContentInset.top - scrollView.contentInset.top)
+                    let baseTop = -scrollView.adjustedContentInset.top
                     let pullDist = max(0, baseTop - scrollView.contentOffset.y)
 
                     if dragging {
                         if pullDist >= 54.0 {
                             self.armedForRelease = true
-                            self.reportMetrics(state: 2, offset: pullDist)
+                            self.reportMetrics(state: 2, offset: pullDist, animated: false)
                         } else if pullDist >= 42.0 && self.armedForRelease {
-                            self.reportMetrics(state: 2, offset: pullDist)
+                            self.reportMetrics(state: 2, offset: pullDist, animated: false)
                         } else if pullDist > 6.0 {
                             self.armedForRelease = false
-                            self.reportMetrics(state: 1, offset: pullDist)
+                            self.reportMetrics(state: 1, offset: pullDist, animated: false)
                         } else {
                             self.armedForRelease = false
-                            self.reportMetrics(state: 0, offset: pullDist)
+                            self.reportMetrics(state: 0, offset: pullDist, animated: false)
                         }
                     } else {
                         if self.wasDragging && self.armedForRelease {
                             self.armedForRelease = false
-                            self.isHoldingRefreshInset = true
-                            scrollView.contentInset.top = 40.0
-                            if scrollView.contentOffset.y > -40.0 {
-                                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: -40.0), animated: true)
+                            self.isHoldingRefresh = true
+
+                            // 停止 UIScrollView 惯性直接弹回顶部，无缝接管当前下拉高度并平滑回弹至 40pt 刷新驻留位
+                            let releaseOffset = max(pullDist, 40.0)
+                            scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: baseTop), animated: false)
+                            scrollView.transform = CGAffineTransform(translationX: 0, y: releaseOffset)
+                            UIView.animate(
+                                withDuration: 0.20,
+                                delay: 0,
+                                options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
+                                animations: {
+                                    scrollView.transform = CGAffineTransform(translationX: 0, y: 40.0)
+                                }
+                            )
+                            self.reportMetrics(state: 0, offset: 40.0, animated: true)
+
+                            self.holdFallbackWorkItem?.cancel()
+                            let fallback = DispatchWorkItem { [weak self] in
+                                guard let self = self else { return }
+                                if self.isHoldingRefresh && !self.lastScanningState {
+                                    self.collapseRefreshHold()
+                                }
                             }
-                            self.reportMetrics(state: 0, offset: 40.0)
+                            self.holdFallbackWorkItem = fallback
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: fallback)
+
                             DispatchQueue.main.async {
                                 self.coordinator?.onPullReleaseTrigger()
                             }
                         } else {
                             self.armedForRelease = false
                             let state = (pullDist > 6.0) ? 1 : 0
-                            self.reportMetrics(state: state, offset: pullDist)
+                            self.reportMetrics(state: state, offset: pullDist, animated: false)
                         }
                     }
                     self.wasDragging = dragging
@@ -1012,6 +1049,7 @@ private struct HomeTabView: View {
     @ObservedObject private var uiState = MainTabUIState.shared
     @State private var pullPromptState: Int = 0
     @State private var pullOffset: CGFloat = 0
+    @State private var lastRefreshLabel: String = "继续下拉扫描局域网设备"
 
     private var activeConnectedPeers: [PeerInfo] {
         mgr.savedPeers.filter { $0.connected }
@@ -1364,12 +1402,18 @@ private struct HomeTabView: View {
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
             ZStack(alignment: .top) {
                 let effectivePullOffset = mgr.isManualScanning ? max(pullOffset, 40.0) : pullOffset
-                let showRefreshHeader = mgr.isManualScanning || (pullPromptState > 0 && effectivePullOffset > 4.0)
+                let showRefreshHeader = mgr.isManualScanning || effectivePullOffset > 1.0
                 let refreshText: String = {
                     if mgr.isManualScanning {
                         return "正在扫描局域网设备..."
                     }
-                    return (pullPromptState == 2) ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备"
+                    if pullPromptState == 2 {
+                        return "释放立即扫描局域网设备"
+                    }
+                    if pullPromptState == 1 {
+                        return "继续下拉扫描局域网设备"
+                    }
+                    return lastRefreshLabel
                 }()
                 let refreshAlpha = mgr.isManualScanning
                     ? 1.0
@@ -1396,15 +1440,30 @@ private struct HomeTabView: View {
                             scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
                             isScanning: mgr.isManualScanning,
                             canPullRefresh: !mgr.isManualScanning && mgr.hasActiveLanInterface(),
-                            onPullMetricsChange: { state, offset in
-                                if pullPromptState != state {
-                                    pullPromptState = state
+                            onPullMetricsChange: { state, offset, animated in
+                                let applyUpdate = {
+                                    if pullPromptState != state {
+                                        pullPromptState = state
+                                    }
+                                    if state == 2 {
+                                        lastRefreshLabel = "释放立即扫描局域网设备"
+                                    } else if state == 1 {
+                                        lastRefreshLabel = "继续下拉扫描局域网设备"
+                                    }
+                                    if abs(pullOffset - offset) >= 0.5 || offset == 0 {
+                                        pullOffset = offset
+                                    }
                                 }
-                                if abs(pullOffset - offset) >= 0.5 {
-                                    pullOffset = offset
+                                if animated {
+                                    withAnimation(.easeOut(duration: 0.22)) {
+                                        applyUpdate()
+                                    }
+                                } else {
+                                    applyUpdate()
                                 }
                             },
                             onPullReleaseTrigger: {
+                                lastRefreshLabel = "正在扫描局域网设备..."
                                 pullPromptState = 0
                                 guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
                                 mgr.triggerManualLanScan()
