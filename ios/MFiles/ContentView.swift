@@ -135,6 +135,9 @@ private final class TabContentInputDismissRecognizer: UIGestureRecognizer {
 private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimatedTransitioning {
     let isMovingRight: Bool
     let isInteractive: Bool
+    weak var tabBarController: UITabBarController?
+    weak var fromViewController: UIViewController?
+    weak var toViewController: UIViewController?
     var onTransitionFinished: ((Bool) -> Void)?
 
     init(isMovingRight: Bool, isInteractive: Bool) {
@@ -159,10 +162,13 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
         let offset = isMovingRight ? width : -width
 
         UIView.performWithoutAnimation {
+            fromView.transform = .identity
+            toView.transform = .identity
             fromView.frame = container.bounds
             toView.frame = container.bounds
-            container.addSubview(toView)
-            // 先完成目标页静态布局，再施加整页平移变换，防止内部按钮/文本在切换时各自飞动
+            if toView.superview !== container {
+                container.addSubview(toView)
+            }
             toView.setNeedsLayout()
             toView.layoutIfNeeded()
             toView.transform = CGAffineTransform(translationX: offset, y: 0)
@@ -178,12 +184,29 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
             let cancelled = transitionContext.transitionWasCancelled
             fromView.transform = .identity
             toView.transform = .identity
+
+            let currentSelected = self.tabBarController?.selectedViewController
             if cancelled {
-                toView.removeFromSuperview()
+                if let toVC = self.toViewController, currentSelected !== toVC {
+                    toView.removeFromSuperview()
+                }
             } else {
-                fromView.removeFromSuperview()
+                if let fromVC = self.fromViewController, currentSelected !== fromVC {
+                    fromView.removeFromSuperview()
+                }
             }
+
             transitionContext.completeTransition(!cancelled)
+
+            if let activeView = self.tabBarController?.selectedViewController?.view {
+                activeView.transform = .identity
+                activeView.isHidden = false
+                activeView.alpha = 1.0
+                if activeView.superview == nil {
+                    activeView.frame = container.bounds
+                    container.addSubview(activeView)
+                }
+            }
             self.onTransitionFinished?(!cancelled)
         })
     }
@@ -195,9 +218,31 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var panDirectionRight = true
     private var panStartIdx = 0
     private var isAnimatingTransition = false
+    private var isTabBarPanning = false
     private var tabBarPanStartIdx = 0
     private var lastSameTabTapIndex: Int = -1
     private var lastSameTabTapUptime: TimeInterval = 0
+
+    private func isTabBarGestureActive() -> Bool {
+        if isTabBarPanning { return true }
+        for gr in tabBar.gestureRecognizers ?? [] {
+            if gr.state == .began || gr.state == .changed {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func ensureSelectedViewAttached() {
+        guard let selectedVC = selectedViewController, let selView = selectedVC.view else { return }
+        selView.transform = .identity
+        selView.isHidden = false
+        selView.alpha = 1.0
+        if selView.superview == nil, let transitionView = view.subviews.first(where: { $0 !== tabBar }) {
+            selView.frame = transitionView.bounds
+            transitionView.addSubview(selView)
+        }
+    }
 
     private lazy var tabInputDismissRecognizer: TabContentInputDismissRecognizer = {
         let gr = TabContentInputDismissRecognizer(target: nil, action: nil)
@@ -294,7 +339,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             }
             return true
         }
-        if isAnimatingTransition {
+        if isInteractivePanning {
             return false
         }
         lastSameTabTapIndex = -1
@@ -308,6 +353,10 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             MainTabUIState.shared.selectedTab = idx
         }
         MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
+        ensureSelectedViewAttached()
+        DispatchQueue.main.async {
+            self.ensureSelectedViewAttached()
+        }
     }
 
     func tabBarController(
@@ -315,6 +364,10 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         animationControllerForTransitionFrom fromVC: UIViewController,
         to toVC: UIViewController
     ) -> UIViewControllerAnimatedTransitioning? {
+        // 在底部导航栏按住快速滑动或上一段转场尚未结束时，交由系统原生切换，防止快速来回滑动销毁容器视图导致白屏
+        if isTabBarGestureActive() || (isAnimatingTransition && !isInteractivePanning) {
+            return nil
+        }
         guard let vcs = viewControllers,
               let fromIdx = vcs.firstIndex(of: fromVC),
               let toIdx = vcs.firstIndex(of: toVC),
@@ -324,16 +377,22 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         let interactive = isInteractivePanning
         isAnimatingTransition = true
         let anim = SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: interactive)
+        anim.tabBarController = tabBarController
+        anim.fromViewController = fromVC
+        anim.toViewController = toVC
         anim.onTransitionFinished = { [weak self] completed in
             guard let self = self else { return }
-            let expectedIdx = completed ? toIdx : fromIdx
             self.isAnimatingTransition = false
-            if self.selectedIndex != expectedIdx {
-                self.selectedIndex = expectedIdx
+            if interactive {
+                let expectedIdx = completed ? toIdx : fromIdx
+                if self.selectedIndex != expectedIdx {
+                    self.selectedIndex = expectedIdx
+                }
+                if MainTabUIState.shared.selectedTab != expectedIdx {
+                    MainTabUIState.shared.selectedTab = expectedIdx
+                }
             }
-            if MainTabUIState.shared.selectedTab != expectedIdx {
-                MainTabUIState.shared.selectedTab = expectedIdx
-            }
+            self.ensureSelectedViewAttached()
         }
         return anim
     }
@@ -476,6 +535,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         guard count > 0, tabBar.bounds.width > 0 else { return }
         switch gr.state {
         case .began:
+            isTabBarPanning = true
             MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
             tabBarPanStartIdx = selectedIndex
         case .changed:
@@ -485,8 +545,9 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 selectedIndex = idx
                 MainTabUIState.shared.selectedTab = idx
             }
-        case .ended:
-            if selectedIndex == tabBarPanStartIdx {
+        case .ended, .cancelled, .failed:
+            isTabBarPanning = false
+            if gr.state == .ended && selectedIndex == tabBarPanStartIdx {
                 let dx = gr.translation(in: tabBar).x
                 if abs(dx) > 24 {
                     let next = dx < 0 ? min(selectedIndex + 1, count - 1) : max(selectedIndex - 1, 0)
@@ -496,6 +557,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                     }
                 }
             }
+            ensureSelectedViewAttached()
         default:
             break
         }
@@ -2591,10 +2653,12 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
     }
 
     @objc private func didTapMoveUp() {
+        settle(side: .closed, velocityX: 0)
         onMoveUpTapped?()
     }
 
     @objc private func didTapMoveDown() {
+        settle(side: .closed, velocityX: 0)
         onMoveDownTapped?()
     }
 
@@ -2651,23 +2715,11 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             let clamped: CGFloat
             switch panStartSide {
             case .leftDelete:
-                // 已展开右侧「删除」时，向右滑动最多回到 0（关闭状态），不允许越过 0 展开左侧按钮
-                let bounded = min(raw, 0)
-                if bounded < -deleteWidth {
-                    let excess = -deleteWidth - bounded
-                    clamped = -deleteWidth - pow(excess, 0.72)
-                } else {
-                    clamped = bounded
-                }
+                // 已展开右侧「删除」时，仅允许向右滑回 0（关闭状态），禁止继续左滑或越过 0 展开左侧按钮
+                clamped = min(max(raw, -deleteWidth), 0)
             case .rightReorder:
-                // 已展开左侧「上移/下移」时，向左滑动最多回到 0（关闭状态），不允许越过 0 展开右侧删除按钮
-                let bounded = max(raw, 0)
-                if bounded > reorderTotalWidth {
-                    let excess = bounded - reorderTotalWidth
-                    clamped = reorderTotalWidth + pow(excess, 0.72)
-                } else {
-                    clamped = bounded
-                }
+                // 已展开左侧「上移/下移」时，仅允许向左滑回 0（关闭状态），禁止继续右滑或越过 0 展开右侧删除按钮
+                clamped = min(max(raw, 0), reorderTotalWidth)
             case .closed:
                 if raw > reorderTotalWidth {
                     let excess = raw - reorderTotalWidth
@@ -2754,6 +2806,14 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             let v = panRecognizer.velocity(in: self)
             // 45° 斜滑或纵向滚动直接放弃，交由外层 ScrollView 流畅滚动
             if abs(v.x) <= abs(v.y) * 1.35 {
+                return false
+            }
+            // 已展开左侧「上移/下移」（卡片右移状态）时，继续向右滑不再响应，防止抽搐回弹
+            if (activeSide == .rightReorder || currentOffset > 1) && v.x > 0 {
+                return false
+            }
+            // 已展开右侧「删除」（卡片左移状态）时，继续向左滑不再响应，防止抽搐回弹
+            if (activeSide == .leftDelete || currentOffset < -1) && v.x < 0 {
                 return false
             }
             return true

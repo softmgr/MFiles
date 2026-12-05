@@ -780,6 +780,13 @@ class MainActivity : ComponentActivity() {
         fun switchToPage(targetIndex: Int, animated: Boolean = true) {
             dismissAllInputsAndRevertPort(revertPort = true)
             val clamped = targetIndex.coerceIn(0, (childCount - 1).coerceAtLeast(0))
+            for (idx in 0 until childCount) {
+                getChildAt(idx)?.apply {
+                    if (visibility != View.VISIBLE) visibility = View.VISIBLE
+                    if (alpha != 1f) alpha = 1f
+                    if (translationX != 0f) translationX = 0f
+                }
+            }
             if (clamped != 1) {
                 if (fmMultiSelect) {
                     exitFmMultiSelect()
@@ -1103,7 +1110,12 @@ class MainActivity : ComponentActivity() {
                     velocityTracker?.addMovement(ev)
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f) {
+                    val canStartSwipe = when (startSide) {
+                        1 -> dx < -touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                        -1 -> dx > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                        else -> kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                    }
+                    if (!isHorizontalDrag && canStartSwipe) {
                         setDraggingState(true)
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return true
@@ -1146,7 +1158,12 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    if (!isHorizontalDrag && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f) {
+                    val canStartSwipe = when (startSide) {
+                        1 -> dx < -touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                        -1 -> dx > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                        else -> kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.35f
+                    }
+                    if (!isHorizontalDrag && canStartSwipe) {
                         setDraggingState(true)
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
@@ -4392,11 +4409,11 @@ class MainActivity : ComponentActivity() {
                     setPadding(0, 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
                     setOnClickListener {
-                        if (savedPeers.firstOrNull()?.deviceId == p.deviceId) {
-                            swipeWrapper.closeSwipe(true)
-                        } else {
-                            svc.movePeerUp(p.deviceId)
-                        }
+                        swipedOpenPeerId = null
+                        swipedOpenSide = 0
+                        openSwipeLayout = null
+                        swipeWrapper.closeSwipe(true)
+                        svc.movePeerUp(p.deviceId)
                     }
                 }
                 val btnMoveDown = Button(this).apply {
@@ -4415,11 +4432,11 @@ class MainActivity : ComponentActivity() {
                     setPadding(0, 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
                     setOnClickListener {
-                        if (savedPeers.lastOrNull()?.deviceId == p.deviceId) {
-                            swipeWrapper.closeSwipe(true)
-                        } else {
-                            svc.movePeerDown(p.deviceId)
-                        }
+                        swipedOpenPeerId = null
+                        swipedOpenSide = 0
+                        openSwipeLayout = null
+                        swipeWrapper.closeSwipe(true)
+                        svc.movePeerDown(p.deviceId)
                     }
                 }
                 reorderGroup.addView(btnMoveUp)
