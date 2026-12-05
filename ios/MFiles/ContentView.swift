@@ -954,10 +954,13 @@ private struct HomeTabView: View {
                     .background(
                         GeometryReader { geo in
                             let rect = geo.frame(in: .global)
-                            DispatchQueue.main.async {
-                                uiState.connectButtonGlobalFrame = rect
-                            }
                             Color.clear
+                                .onAppear {
+                                    uiState.connectButtonGlobalFrame = rect
+                                }
+                                .onChange(of: rect) { newRect in
+                                    uiState.connectButtonGlobalFrame = newRect
+                                }
                         }
                     )
                 }
@@ -1637,10 +1640,13 @@ private struct SettingsTabView: View {
                             .background(
                                 GeometryReader { geo in
                                     let rect = geo.frame(in: .global)
-                                    DispatchQueue.main.async {
-                                        uiState.savePortButtonGlobalFrame = rect
-                                    }
                                     Color.clear
+                                        .onAppear {
+                                            uiState.savePortButtonGlobalFrame = rect
+                                        }
+                                        .onChange(of: rect) { newRect in
+                                            uiState.savePortButtonGlobalFrame = newRect
+                                        }
                                 }
                             )
                         }

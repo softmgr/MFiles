@@ -1824,14 +1824,19 @@ struct FileManagerTabView: View {
             }
         }
         .background(
-            GeometryReader { geo -> Color in
+            GeometryReader { geo in
                 let rect = geo.frame(in: .global)
-                DispatchQueue.main.async {
-                    if self.containerGlobalRect != rect {
-                        self.containerGlobalRect = rect
+                Color.clear
+                    .onAppear {
+                        if self.containerGlobalRect != rect {
+                            self.containerGlobalRect = rect
+                        }
                     }
-                }
-                return Color.clear
+                    .onChange(of: rect) { newRect in
+                        if self.containerGlobalRect != newRect {
+                            self.containerGlobalRect = newRect
+                        }
+                    }
             }
         )
         .onAppear {
@@ -1899,16 +1904,19 @@ struct FileManagerTabView: View {
         )
         .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.24), radius: 12, x: 0, y: 4)
         .background(
-            GeometryReader { geo -> Color in
-                if trackGlobalFrame {
-                    let rect = geo.frame(in: .global)
-                    DispatchQueue.main.async {
-                        if self.activeToolbarGlobalRect != rect {
+            GeometryReader { geo in
+                let rect = geo.frame(in: .global)
+                Color.clear
+                    .onAppear {
+                        if trackGlobalFrame && self.activeToolbarGlobalRect != rect {
                             self.activeToolbarGlobalRect = rect
                         }
                     }
-                }
-                return Color.clear
+                    .onChange(of: rect) { newRect in
+                        if trackGlobalFrame && self.activeToolbarGlobalRect != newRect {
+                            self.activeToolbarGlobalRect = newRect
+                        }
+                    }
             }
         )
     }
