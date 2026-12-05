@@ -1591,18 +1591,28 @@ struct FileManagerTabView: View {
                     Text("文件管理")
                         .font(.title2.weight(.bold))
                     Spacer()
-                    Button(action: confirmEmptyTrash) {
+                    if isTrashMode {
+                        Button {
+                            confirmEmptyTrash()
+                        } label: {
+                            Text("清空回收站")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(.red)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.red.opacity(0.14))
+                                .cornerRadius(8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    } else {
                         Text("清空回收站")
                             .font(.subheadline.weight(.medium))
-                            .foregroundColor(.red)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Color.red.opacity(0.14))
-                            .cornerRadius(8)
+                            .opacity(0.0)
+                            .allowsHitTesting(false)
                     }
-                    .buttonStyle(PlainButtonStyle())
-                    .opacity(isTrashMode ? 1.0 : 0.0)
-                    .disabled(!isTrashMode)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)

@@ -332,6 +332,13 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             return dummy
         }
 
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        tabBar.standardAppearance = appearance
+        if #available(iOS 15.0, *) {
+            tabBar.scrollEdgeAppearance = appearance
+        }
+
         let initialTab = min(max(MainTabUIState.shared.selectedTab, 0), pageVCs.count - 1)
         currentTab = initialTab
         selectedIndex = initialTab

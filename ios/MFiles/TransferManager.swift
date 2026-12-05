@@ -131,6 +131,20 @@ final class TransferManager: ObservableObject {
     private var connectingEndpoints: Set<String> = []
     private var autoReconnectCooldownUntil: [String: Date] = [:]
     private var shortDisconnectStreak: [String: Int] = [:]
+    private var pairedDeviceIdsSnapshot: Set<String> = []
+
+    private func getPairedDeviceIdsSnapshot() -> Set<String> {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        return pairedDeviceIdsSnapshot
+    }
+
+    private func setPairedDeviceIdsSnapshot(_ ids: Set<String>) {
+        sessionsLock.lock()
+        pairedDeviceIdsSnapshot = ids
+        sessionsLock.unlock()
+    }
+
     private var listenFd: Int32 = -1
     private var udpFd: Int32 = -1
     private var running = false
@@ -541,6 +555,43 @@ final class TransferManager: ObservableObject {
         return addrs
     }
 
+    private func appendPairedIdsExtension(to pkt: inout Data) {
+        let ids = Array(getPairedDeviceIdsSnapshot().prefix(20))
+        pkt.append(0x01)
+        pkt.append(UInt8(ids.count))
+        for pid in ids {
+            let b = Data(pid.utf8)
+            let len = min(b.count, 255)
+            pkt.append(UInt8(len))
+            pkt.append(b.prefix(len))
+        }
+    }
+
+    private func invalidateStalePairingFromRemote(deviceId: String, deviceName: String) {
+        sessionsLock.lock()
+        let wasPaired = pairedDeviceIdsSnapshot.remove(deviceId) != nil
+        autoReconnectCooldownUntil.removeValue(forKey: deviceId)
+        shortDisconnectStreak.removeValue(forKey: deviceId)
+        let activeSess = sessions.removeValue(forKey: deviceId)
+        sessionsLock.unlock()
+
+        if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
+            UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
+        }
+        if let s = activeSess {
+            try? s.fileHandle?.close()
+            closeSessionTransport(s)
+        }
+        if wasPaired {
+            DispatchQueue.main.async {
+                self.savedPeers.removeAll { $0.deviceId == deviceId }
+                self.persistSavedPeers(self.savedPeers)
+                self.refreshDeviceListsUI()
+            }
+            log("检测到设备 \(deviceName) 已重置或解除配对，已自动清除本机配对记录")
+        }
+    }
+
     private func sendDiscoveryBroadcastOnce() {
         guard udpFd >= 0 else { return }
         let localPort = self.listenPort
@@ -552,6 +603,7 @@ final class TransferManager: ObservableObject {
         pkt.append(UInt8(idB.count)); pkt.append(idB)
         pkt.append(UInt8(nmB.count)); pkt.append(nmB)
         pkt.append(0x00)
+        appendPairedIdsExtension(to: &pkt)
 
         for bAddr in self.getDiscoveryTargetAddresses() {
             var bcast = sockaddr_in()
@@ -681,7 +733,7 @@ final class TransferManager: ObservableObject {
             self.isStartingUdp = false
             self.lifecycleLock.unlock()
 
-            var buf = [UInt8](repeating: 0, count: 512)
+            var buf = [UInt8](repeating: 0, count: 1024)
             while self.running && self.udpFd == fd {
                 var from = sockaddr_in()
                 var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -742,6 +794,27 @@ final class TransferManager: ObservableObject {
                 guard pos + nmLen <= n else { continue }
                 let devName = String(bytes: buf[pos..<(pos + nmLen)], encoding: .utf8) ?? ""; pos += nmLen
                 let isReply: UInt8 = (pos < n) ? buf[pos] : 0x00
+                if pos < n { pos += 1 }
+
+                var remoteHasPairedList = false
+                var remotePairedIds = Set<String>()
+                if pos + 2 <= n && buf[pos] == 0x01 {
+                    pos += 1
+                    let count = Int(buf[pos]); pos += 1
+                    var parsedAll = true
+                    for _ in 0..<count {
+                        guard pos < n else { parsedAll = false; break }
+                        let itemLen = Int(buf[pos]); pos += 1
+                        guard pos + itemLen <= n else { parsedAll = false; break }
+                        if let pid = String(bytes: buf[pos..<(pos + itemLen)], encoding: .utf8), !pid.isEmpty {
+                            remotePairedIds.insert(pid)
+                        }
+                        pos += itemLen
+                    }
+                    if parsedAll {
+                        remoteHasPairedList = true
+                    }
+                }
 
                 guard devId != self.identity.deviceId else { continue }
 
@@ -749,10 +822,16 @@ final class TransferManager: ObservableObject {
                 self.discoveryLock.lock()
                 self.discoveryMap[devId] = DiscoveryEntry(device: dev, lastSeen: Date(), udpPort: senderUdpPort)
                 self.discoveryLock.unlock()
-                self.refreshDeviceListsUI()
 
-                if !self.isScreenLocked && UserDefaults.standard.string(forKey: self.lastActivePeerIdKey) == devId {
-                    self.reconnectLastPeerIfNeeded()
+                if remoteHasPairedList &&
+                    self.getPairedDeviceIdsSnapshot().contains(devId) &&
+                    !remotePairedIds.contains(self.identity.deviceId) {
+                    self.invalidateStalePairingFromRemote(deviceId: devId, deviceName: devName)
+                } else {
+                    self.refreshDeviceListsUI()
+                    if !self.isScreenLocked && UserDefaults.standard.string(forKey: self.lastActivePeerIdKey) == devId {
+                        self.reconnectLastPeerIfNeeded()
+                    }
                 }
 
                 // 上线自动补发解除配对通知
@@ -811,6 +890,7 @@ final class TransferManager: ObservableObject {
                     reply.append(UInt8(idB.count)); reply.append(idB)
                     reply.append(UInt8(nmB.count)); reply.append(nmB)
                     reply.append(0x01)
+                    self.appendPairedIdsExtension(to: &reply)
 
                     var dst = from
                     reply.withUnsafeBytes { raw in
@@ -1073,6 +1153,10 @@ final class TransferManager: ObservableObject {
         }
 
         let matchedPeerIds = savedPeers.filter { $0.ip == cleanIp }.map { $0.deviceId }
+        if !isFreshPair && matchedPeerIds.isEmpty {
+            log("拒绝连接：未在已配对设备列表中找到 \(cleanIp)")
+            return
+        }
         sessionsLock.lock()
         if !isAutoReconnect || isFreshPair {
             for pid in matchedPeerIds {
@@ -1661,15 +1745,7 @@ final class TransferManager: ObservableObject {
 
             if status == 0x02 {
                 closeSessionTransport(session)
-                if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == pId {
-                    UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
-                }
-                DispatchQueue.main.async {
-                    self.savedPeers.removeAll { $0.deviceId == pId }
-                    self.persistSavedPeers(self.savedPeers)
-                    self.refreshDeviceListsUI()
-                }
-                log("对方已解除配对：\(pNm)")
+                invalidateStalePairingFromRemote(deviceId: pId, deviceName: pNm)
                 return
             }
             guard status == 0x00 else {
@@ -1751,14 +1827,17 @@ final class TransferManager: ObservableObject {
             }
 
             let wasUnpaired = unpairedPeerIds.contains(pId)
+            let isPairedLocally = getPairedDeviceIdsSnapshot().contains(pId) && !wasUnpaired
             var ackStatus: UInt8 = 0x00
-            if wasUnpaired && peerMode == 0x01 {
-                ackStatus = 0x02
-                clearPeerUnpaired(pId)
+            if peerMode == 0x01 {
+                // 重连模式必须双方均保留有有效配对记录，否则拒绝连接并通知对端作废旧配对信息
+                if !isPairedLocally {
+                    ackStatus = 0x02
+                    if wasUnpaired { clearPeerUnpaired(pId) }
+                }
             } else {
-                let saved = savedPeers.first { $0.deviceId == pId }
-                let ok = (recvCode == identity.pairCode) || (saved != nil && !wasUnpaired)
-                if !ok {
+                // 首次配对模式（peerMode == 0x00）必须核验本机当前 6 位配对码
+                if recvCode != identity.pairCode {
                     ackStatus = 0x01
                 } else if wasUnpaired {
                     clearPeerUnpaired(pId)
@@ -1771,6 +1850,8 @@ final class TransferManager: ObservableObject {
                 closeSessionTransport(session)
                 if ackStatus == 0x01 {
                     log("拒绝了来自 \(remoteIp) 的未授权连接（配对码错误）")
+                } else if ackStatus == 0x02 {
+                    log("拒绝了来自 \(remoteIp) 的重连请求（本机无有效配对记录）")
                 }
                 return
             }
@@ -2661,6 +2742,7 @@ final class TransferManager: ObservableObject {
                 list[i].onlineInLan = false
             }
             savedPeers = list
+            setPairedDeviceIdsSnapshot(Set(list.map { $0.deviceId }))
         }
         if let arr = UserDefaults.standard.array(forKey: unpairedPeerIdsKey) as? [String] {
             unpairedPeerIds = Set(arr)
@@ -2702,6 +2784,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func persistSavedPeers(_ list: [PeerInfo]) {
+        setPairedDeviceIdsSnapshot(Set(list.map { $0.deviceId }))
         // 写入磁盘时始终把 connected 存为 false，避免下次冷启动读出假连接状态
         let sanitized = list.map {
             PeerInfo(deviceId: $0.deviceId, name: $0.name, ip: $0.ip, port: $0.port, pairCode: $0.pairCode, connected: false, onlineInLan: false)
@@ -2731,6 +2814,9 @@ final class TransferManager: ObservableObject {
                updated.pairCode.isEmpty && !existing.pairCode.isEmpty {
                 updated.pairCode = existing.pairCode
             }
+            var nextIds = self.getPairedDeviceIdsSnapshot()
+            nextIds.insert(peer.deviceId)
+            self.setPairedDeviceIdsSnapshot(nextIds)
             self.savedPeers.removeAll { $0.deviceId == peer.deviceId }
             // 最近连接的设备插入首位
             self.savedPeers.insert(updated, at: 0)
@@ -2744,6 +2830,9 @@ final class TransferManager: ObservableObject {
 
     func forgetPeer(_ deviceId: String) {
         markPeerUnpaired(deviceId)
+        var nextIds = getPairedDeviceIdsSnapshot()
+        nextIds.remove(deviceId)
+        setPairedDeviceIdsSnapshot(nextIds)
         if UserDefaults.standard.string(forKey: lastActivePeerIdKey) == deviceId {
             UserDefaults.standard.removeObject(forKey: lastActivePeerIdKey)
         }
