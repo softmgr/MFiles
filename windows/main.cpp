@@ -1370,6 +1370,17 @@ namespace {
 
     void ShowTrayContextMenu(HWND hwnd);
 
+    WNDPROC g_origLogEditProc = nullptr;
+
+    LRESULT CALLBACK LogEditTabWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_GETDLGCODE) {
+            LRESULT code = CallWindowProcW(g_origLogEditProc, hwnd, msg, wParam, lParam);
+            code &= ~(DLGC_WANTTAB | DLGC_WANTALLKEYS);
+            return code;
+        }
+        return CallWindowProcW(g_origLogEditProc, hwnd, msg, wParam, lParam);
+    }
+
     LRESULT CALLBACK ConnectWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_CREATE: {
@@ -1455,10 +1466,17 @@ namespace {
             CreateWindowExW(0, L"STATIC", L"运行与收发日志（最新消息在首行）：", WS_CHILD | WS_VISIBLE,
                 DpiScale(14, dpi), DpiScale(468, dpi), DpiScale(350, dpi), DpiScale(20, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_LBL_LOG), g_hInst, nullptr);
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            HWND hLogEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                 DpiScale(14, dpi), DpiScale(492, dpi), DpiScale(530, dpi), DpiScale(116, dpi),
                 hwnd, reinterpret_cast<HMENU>(IDC_LOG_EDIT), g_hInst, nullptr);
+            if (hLogEdit) {
+                WNDPROC prevProc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(hLogEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(LogEditTabWndProc)));
+                if (prevProc && prevProc != LogEditTabWndProc) {
+                    g_origLogEditProc = prevProc;
+                }
+            }
 
             ApplyFontToChildren(hwnd, g_hConnFont);
             LayoutConnectWindowControls(hwnd);

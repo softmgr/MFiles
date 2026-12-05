@@ -523,7 +523,9 @@ private final class FileManagerRowCell: UITableViewCell {
         moreButton.setTitle("\u{22EE}", for: .normal)
         moreButton.setTitleColor(.secondaryLabel, for: .normal)
         moreButton.titleLabel?.font = UIFont.systemFont(ofSize: 18, weight: .bold)
-        moreButton.addTarget(self, action: #selector(handleMoreClick), for: .touchUpInside)
+        moreButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 6)
+        let moreTap = UITapGestureRecognizer(target: self, action: #selector(handleMoreClick))
+        moreButton.addGestureRecognizer(moreTap)
         moreButton.translatesAutoresizingMaskIntoConstraints = false
         cardView.addSubview(moreButton)
 
@@ -542,7 +544,7 @@ private final class FileManagerRowCell: UITableViewCell {
             moreButton.topAnchor.constraint(equalTo: cardView.topAnchor),
             moreButton.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
             moreButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: 46),
+            moreButton.widthAnchor.constraint(equalToConstant: 48),
 
             mainHStack.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
             mainHStack.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
@@ -554,7 +556,7 @@ private final class FileManagerRowCell: UITableViewCell {
         if !moreButton.isHidden && moreButton.alpha > 0.01 {
             let ptInCard = convert(point, to: cardView)
             if ptInCard.y >= 0 && ptInCard.y <= cardView.bounds.height &&
-               ptInCard.x >= moreButton.frame.minX && ptInCard.x <= cardView.bounds.width {
+               ptInCard.x >= moreButton.frame.minX && point.x <= bounds.width {
                 return moreButton
             }
         }
