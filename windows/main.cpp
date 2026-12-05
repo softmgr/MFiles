@@ -461,8 +461,17 @@ namespace {
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
 
+    void HideTrayBalloon() {
+        if (!g_hMainWnd) return;
+        g_nid.uFlags = NIF_INFO;
+        g_nid.szInfo[0] = L'\0';
+        g_nid.szInfoTitle[0] = L'\0';
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    }
+
     void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg) {
         if (!g_hMainWnd) return;
+        HideTrayBalloon();
         g_nid.uFlags = NIF_INFO;
         wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(g_nid.szInfo, msg.c_str(), _TRUNCATE);
@@ -1642,9 +1651,22 @@ namespace {
                 }
                 return 0;
             }
-            if (id == IDC_PEER_LIST && code == LBN_SELCHANGE) {
-                UpdatePeerActionButtons(hwnd);
-                return 0;
+            if (id == IDC_PEER_LIST) {
+                if (code == LBN_SELCHANGE) {
+                    UpdatePeerActionButtons(hwnd);
+                    return 0;
+                } else if (code == LBN_DBLCLK) {
+                    UpdatePeerActionButtons(hwnd);
+                    int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_PEER_LIST), LB_GETCURSEL, 0, 0));
+                    if (sel >= 0 && sel < static_cast<int>(g_uiMergedPeers.size())) {
+                        const auto& p = g_uiMergedPeers[sel].info;
+                        if (!p.connected) {
+                            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_RECONN, BN_CLICKED),
+                                reinterpret_cast<LPARAM>(GetDlgItem(hwnd, IDC_BTN_RECONN)));
+                        }
+                    }
+                    return 0;
+                }
             }
             if (id == IDC_DISC_LIST && code == LBN_DBLCLK) {
                 int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_DISC_LIST), LB_GETCURSEL, 0, 0));
@@ -2199,6 +2221,7 @@ namespace {
         case WM_COMMAND: {
             UINT id = LOWORD(wParam);
             if (id == IDM_CONNECT) {
+                HideTrayBalloon();
                 if (g_hAboutWnd && IsWindow(g_hAboutWnd)) {
                     SetForegroundWindow(g_hAboutWnd);
                     return 0;
@@ -2421,6 +2444,7 @@ namespace {
 
         case WM_DESTROY:
             RemoveClipboardFormatListener(hwnd);
+            HideTrayBalloon();
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             NetworkEngine::Instance().Stop();
             if (g_hCachedQrBmp) {
@@ -2436,7 +2460,26 @@ namespace {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\MFiles_CrossLayer_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (!HasSilentArg()) {
+            HWND hFirstMain = FindWindowW(L"MFilesMainClass", L"传送门");
+            if (!hFirstMain) {
+                hFirstMain = FindWindowW(L"MFilesMainClass", nullptr);
+            }
+            if (hFirstMain && IsWindow(hFirstMain)) {
+                DWORD firstPid = 0;
+                GetWindowThreadProcessId(hFirstMain, &firstPid);
+                if (firstPid != 0) {
+                    AllowSetForegroundWindow(firstPid);
+                }
+                DWORD_PTR dwResult = 0;
+                SendMessageTimeoutW(hFirstMain, WM_COMMAND, IDM_CONNECT, 0,
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &dwResult);
+            }
+        }
+        if (hMutex) CloseHandle(hMutex);
+        return 0;
+    }
 
     g_hInst = hInstance;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -2503,8 +2546,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!net.Start(AppConfig::Instance().GetListenPort())) {
         ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"传送门", MB_ICONERROR);
     } else if (!isSilent) {
+        UpdateTrayAppearance();
         ShowTrayBalloon(L"传送门 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
-        SetTimer(g_hMainWnd, 9001, 60, nullptr);
     } else {
         UpdateTrayAppearance();
     }

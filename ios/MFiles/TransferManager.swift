@@ -1359,7 +1359,7 @@ final class TransferManager: ObservableObject {
         }
         refreshLocalNetworkInfoIfNeeded()
         guard hasActiveLanInterface() else {
-            refreshDeviceListsUI()
+            dropAllSessionsForNetworkLoss()
             DispatchQueue.main.async { completion?() }
             return
         }
@@ -1383,14 +1383,52 @@ final class TransferManager: ObservableObject {
                 Thread.sleep(forTimeInterval: 0.1)
             }
 
-            // 重置后台定时扫描任务计时器，并连续发送两轮探测包提升局域网 UDP 响应率
-            self.lastDiscoveryBroadcastTime = Date()
+            let scanStart = Date()
+            self.lastDiscoveryBroadcastTime = scanStart
+
+            // 1. 向活跃 TCP 会话发送即时心跳，并连续发送两轮 UDP 探测包（含已配对设备单播）
+            self.sessionsLock.lock()
+            let activeSnapshot = Array(self.sessions.values)
+            self.sessionsLock.unlock()
+            for s in activeSnapshot where s.alive {
+                if !self.sendFrame(session: s, plain: Data([0x08])) {
+                    self.dropDeadSession(s.info.deviceId, reason: "连接已断开")
+                }
+            }
+
             self.sendDiscoveryBroadcastOnce()
             Thread.sleep(forTimeInterval: 0.18)
             self.sendDiscoveryBroadcastOnce()
 
-            // 等待局域网设备应答后立即刷新未配对设备列表与已配对设备在线状态
+            // 等待局域网设备应答
             Thread.sleep(forTimeInterval: 0.45)
+
+            // 2. 清理本次扫描期间未返回任何应答的旧在线缓存（同步刷新未配对设备与 [在线] 已配对设备状态）
+            self.discoveryLock.lock()
+            for (devId, entry) in self.discoveryMap where entry.lastSeen < scanStart {
+                self.discoveryMap.removeValue(forKey: devId)
+            }
+            let respondedIds = Set(self.discoveryMap.filter { $0.value.lastSeen >= scanStart }.keys)
+            self.discoveryLock.unlock()
+
+            // 3. 对未收到 UDP 应答且期间无 TCP 数据包的已连接设备执行快速 TCP 连通性校验
+            self.sessionsLock.lock()
+            let remainingSessions = Array(self.sessions.values)
+            self.sessionsLock.unlock()
+            for s in remainingSessions where s.alive {
+                if self.isTransferring { continue }
+                if s.lastRecv >= scanStart || respondedIds.contains(s.info.deviceId) {
+                    continue
+                }
+                let probePort = s.info.port > 0 ? s.info.port : Constants.DEFAULT_PORT
+                let probe = self.connectWithTimeout(ip: s.info.ip, port: probePort, timeoutSec: 1)
+                if probe.fd >= 0 {
+                    Darwin.close(probe.fd)
+                } else {
+                    self.dropDeadSession(s.info.deviceId, reason: "设备已离线")
+                }
+            }
+
             self.lastDiscoveryBroadcastTime = Date()
             self.refreshDeviceListsUI()
 

@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
     // 4 页面与悬浮液态玻璃底部导航栏
     private var currentTab = 0
     private lateinit var pagePager: PageSwipeContainer
+    private lateinit var floatingNavBar: NavBarSwipeLayout
     private val navTabViews = mutableListOf<NavTabSlot>()
     private lateinit var etListenPort: EditText
     private lateinit var tvPortStatus: TextView
@@ -768,6 +769,14 @@ class MainActivity : ComponentActivity() {
             return rect.contains(rawX.toInt(), rawY.toInt())
         }
 
+        private fun isTouchInBottomNavZone(rawY: Float): Boolean {
+            if (!::floatingNavBar.isInitialized || floatingNavBar.visibility != View.VISIBLE) return false
+            val loc = IntArray(2)
+            floatingNavBar.getLocationOnScreen(loc)
+            val navTopY = loc[1]
+            return navTopY > 0 && rawY >= navTopY.toFloat()
+        }
+
         private fun applyPagePositions(offsetPx: Float) {
             dragOffsetPx = offsetPx
             val w = width.toFloat()
@@ -845,7 +854,10 @@ class MainActivity : ComponentActivity() {
                     downX = ev.x
                     downY = ev.y
                     isHorizontalPaging = false
-                    ignoreGesture = isSwipingPeerRow || openSwipeLayout != null || isTouchInsidePeerRow(ev.rawX, ev.rawY)
+                    ignoreGesture = isSwipingPeerRow ||
+                        openSwipeLayout != null ||
+                        isTouchInBottomNavZone(ev.rawY) ||
+                        isTouchInsidePeerRow(ev.rawX, ev.rawY)
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
                 }
@@ -3980,7 +3992,7 @@ class MainActivity : ComponentActivity() {
             setStroke(dp(1), if (night) 0x33FFFFFF.toInt() else 0x22000000.toInt())
         }
 
-        val floatingNavBar = NavBarSwipeLayout(this).apply {
+        floatingNavBar = NavBarSwipeLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = glassCapsuleBg

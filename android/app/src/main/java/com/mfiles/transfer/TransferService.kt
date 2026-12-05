@@ -952,6 +952,11 @@ class TransferService : Service() {
             return
         }
         if (getLocalIpAddresses().isEmpty()) {
+            for (sess in sessions.values.toList()) {
+                sessions.remove(sess.info.deviceId, sess)
+                closeSession(sess)
+            }
+            discovered.clear()
             onDiscoveryUpdated?.invoke()
             onPeersUpdated?.invoke()
             onComplete?.invoke()
@@ -959,13 +964,58 @@ class TransferService : Service() {
         }
 
         isManualScanning = true
-        lastBroadcastSentMs = System.currentTimeMillis()
+        val scanStartMs = System.currentTimeMillis()
+        lastBroadcastSentMs = scanStartMs
         ioPool.execute {
             try {
+                // 1. 向当前活跃 TCP 会话发送即时心跳并发送两轮 UDP 探测包
+                for (sess in sessions.values.toList()) {
+                    if (sess.alive && !sendEncryptedFrame(sess, byteArrayOf(0x08))) {
+                        sessions.remove(sess.info.deviceId, sess)
+                        closeSession(sess)
+                        log("设备 ${sess.info.name} 连接已断开")
+                    }
+                }
+
                 sendDiscoveryBroadcastPacket()
                 Thread.sleep(180L)
                 sendDiscoveryBroadcastPacket()
                 Thread.sleep(450L)
+
+                // 2. 移除本次扫描期间未返回任何应答的旧在线设备（同步更新未配对设备与 [在线] 已配对设备）
+                val respondedIds = HashSet<String>()
+                val it = discovered.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next().value
+                    if (entry.lastSeenMs >= scanStartMs) {
+                        respondedIds.add(entry.deviceId)
+                    } else {
+                        it.remove()
+                    }
+                }
+
+                // 3. 对未收到 UDP 应答且期间无 TCP 数据包的已连接设备执行快速 TCP 连通性校验
+                for (sess in sessions.values.toList()) {
+                    if (!sess.alive) continue
+                    if (activeSendTaskId != 0L || sess.recvTaskId != 0L) continue
+                    if (sess.lastRecvMs >= scanStartMs || respondedIds.contains(sess.info.deviceId)) continue
+
+                    val probePort = if (sess.info.port > 0) sess.info.port else getListenPort()
+                    var reachable = false
+                    try {
+                        Socket().use { probe ->
+                            probe.connect(InetSocketAddress(sess.info.ip, probePort), 800)
+                            reachable = true
+                        }
+                    } catch (_: Exception) {
+                        reachable = false
+                    }
+                    if (!reachable) {
+                        sessions.remove(sess.info.deviceId, sess)
+                        closeSession(sess)
+                        log("设备 ${sess.info.name} 已离线")
+                    }
+                }
             } catch (_: Exception) {
             } finally {
                 lastBroadcastSentMs = System.currentTimeMillis()

@@ -212,6 +212,26 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
     }
 }
 
+private final class AboveTabBarPanGestureRecognizer: UIPanGestureRecognizer {
+    weak var excludedBottomBar: UIView?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first,
+           let rootView = self.view,
+           let bar = excludedBottomBar,
+           !bar.isHidden {
+            let ptInRoot = touch.location(in: rootView)
+            let barTopY = bar.convert(bar.bounds, to: rootView).minY
+            // 从导航栏顶部边缘直到屏幕最底端（含底部安全区），空白翻页手势直接失效，仅由导航栏手势响应
+            if ptInRoot.y >= barTopY {
+                state = .failed
+                return
+            }
+        }
+        super.touchesBegan(touches, with: event)
+    }
+}
+
 private final class NativeMainTabBarController: UITabBarController, UITabBarControllerDelegate, UIGestureRecognizerDelegate {
     private var interactiveTransition: UIPercentDrivenInteractiveTransition?
     private var isInteractivePanning = false
@@ -256,8 +276,8 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         return isInteractivePanning || isAnimatingTransition
     }
 
-    private lazy var pagePanRecognizer: UIPanGestureRecognizer = {
-        let gr = UIPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
+    private lazy var pagePanRecognizer: AboveTabBarPanGestureRecognizer = {
+        let gr = AboveTabBarPanGestureRecognizer(target: self, action: #selector(handlePagePan(_:)))
         gr.delegate = self
         gr.cancelsTouchesInView = true
         return gr
@@ -312,6 +332,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         viewControllers = [homeVC, filesVC, historyVC, settingsVC]
         selectedIndex = MainTabUIState.shared.selectedTab
 
+        pagePanRecognizer.excludedBottomBar = tabBar
         view.addGestureRecognizer(pagePanRecognizer)
         view.addGestureRecognizer(scrollDismissPanRecognizer)
         view.addGestureRecognizer(tabInputDismissRecognizer)
@@ -424,13 +445,14 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         guard abs(v.x) > abs(v.y) * 1.35 else { return false }
 
         if pan === pagePanRecognizer {
-            guard !isAnimatingTransition else { return false }
+            guard !isAnimatingTransition, !isTabBarGestureActive() else { return false }
             let uiState = MainTabUIState.shared
             if uiState.isSwipingPeerRow || uiState.swipedPeerId != nil {
                 return false
             }
             let loc = pan.location(in: view)
-            if tabBar.frame.contains(loc) || isPointInsideSwipeCard(loc) {
+            let tabBarTopY = tabBar.convert(tabBar.bounds, to: view).minY
+            if loc.y >= tabBarTopY || isPointInsideSwipeCard(loc) {
                 return false
             }
             let count = viewControllers?.count ?? 4
@@ -448,8 +470,14 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === pagePanRecognizer && otherGestureRecognizer.view is SwipeCardContainerView {
-            return true
+        if gestureRecognizer === pagePanRecognizer {
+            if otherGestureRecognizer.view is SwipeCardContainerView {
+                return true
+            }
+            if let otherView = otherGestureRecognizer.view,
+               otherView === tabBar || otherView.isDescendant(of: tabBar) {
+                return true
+            }
         }
         return false
     }
