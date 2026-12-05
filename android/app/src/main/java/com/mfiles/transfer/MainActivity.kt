@@ -669,13 +669,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // 支持在底部导航栏上按住并左右滑动切换页面（无震动反馈）
+    // 支持在底部导航栏上按住并左右滑动切换页面（手指滑出导航栏上方区域立即停止响应，防高频抖动卡死）
     private inner class NavBarSwipeLayout(context: Context) : LinearLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
-        private var isDraggingNav = false
+        var isDraggingNav = false
+            private set
+        private var isCancelledOutOfBounds = false
         private var startTab = 0
+        private var lastSwitchUptimeMs = 0L
 
         init {
             isHapticFeedbackEnabled = false
@@ -687,7 +690,8 @@ class MainActivity : ComponentActivity() {
                     downX = ev.x
                     downY = ev.y
                     isDraggingNav = false
-                    startTab = currentTab
+                    isCancelledOutOfBounds = false
+                    startTab = pagePager.targetTabIndex()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.x - downX
@@ -700,6 +704,7 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isDraggingNav = false
+                    isCancelledOutOfBounds = false
                 }
             }
             return super.onInterceptTouchEvent(ev)
@@ -713,33 +718,58 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.x
                     downY = ev.y
-                    startTab = currentTab
+                    isDraggingNav = false
+                    isCancelledOutOfBounds = false
+                    startTab = pagePager.targetTabIndex()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    // 一旦手指向上滑出导航栏顶部进入上方空白区域（或向下越界），立即停止导航栏滑动切页
+                    if (ev.y < 0f || ev.y > height.toFloat()) {
+                        isDraggingNav = false
+                        isCancelledOutOfBounds = true
+                        return true
+                    }
+                    if (isCancelledOutOfBounds) {
+                        return true
+                    }
+
                     val dx = ev.x - downX
                     if (!isDraggingNav && kotlin.math.abs(dx) > touchSlop) {
                         isDraggingNav = true
                     }
                     if (isDraggingNav) {
-                        val hovered = ((ev.x / w) * count).toInt().coerceIn(0, count - 1)
-                        if (hovered != currentTab) {
+                        val slotW = w / count
+                        val curTarget = pagePager.targetTabIndex()
+                        val rawHovered = ((ev.x / w) * count).toInt().coerceIn(0, count - 1)
+                        // 增加边界滞回缓冲区，防止手指在“主页”与“文件”交界处快速晃动时每帧重复触发动画
+                        val hovered = if (rawHovered != curTarget) {
+                            val slotCenter = (rawHovered + 0.5f) * slotW
+                            if (kotlin.math.abs(ev.x - slotCenter) <= slotW * 0.42f) rawHovered else curTarget
+                        } else {
+                            curTarget
+                        }
+                        val now = SystemClock.uptimeMillis()
+                        if (hovered != curTarget && (now - lastSwitchUptimeMs) >= 85L) {
+                            lastSwitchUptimeMs = now
                             pagePager.switchToPage(hovered, true)
                         }
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (isDraggingNav && ev.actionMasked == MotionEvent.ACTION_UP && currentTab == startTab) {
+                    if (!isCancelledOutOfBounds && isDraggingNav && ev.actionMasked == MotionEvent.ACTION_UP && pagePager.targetTabIndex() == startTab) {
                         val dx = ev.x - downX
                         if (kotlin.math.abs(dx) > touchSlop * 1.5f) {
-                            val next = if (dx < 0f) (currentTab + 1).coerceAtMost(count - 1) else (currentTab - 1).coerceAtLeast(0)
-                            if (next != currentTab) {
+                            val cur = pagePager.targetTabIndex()
+                            val next = if (dx < 0f) (cur + 1).coerceAtMost(count - 1) else (cur - 1).coerceAtLeast(0)
+                            if (next != cur) {
                                 pagePager.switchToPage(next, true)
                             }
                         }
                     }
                     isDraggingNav = false
+                    isCancelledOutOfBounds = false
                     return true
                 }
             }
@@ -747,7 +777,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // 支持左右滑动切换 4 个页面（统一按屏幕宽度 25% 判定，无震动反馈）
+    // 支持左右滑动切换 4 个页面（仅响应底部导航栏上方的空白区域，统一按屏幕宽度 25% 判定）
     private inner class PageSwipeContainer(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private var velocityTracker: VelocityTracker? = null
@@ -757,10 +787,13 @@ class MainActivity : ComponentActivity() {
         private var ignoreGesture = false
         private var activeAnimator: ValueAnimator? = null
         private var dragOffsetPx = 0f
+        private var animatingTargetTab = 0
 
         init {
             isHapticFeedbackEnabled = false
         }
+
+        fun targetTabIndex(): Int = animatingTargetTab
 
         private fun isTouchInsidePeerRow(rawX: Float, rawY: Float): Boolean {
             if (currentTab != 0 || !::peersContainer.isInitialized) return false
@@ -773,7 +806,7 @@ class MainActivity : ComponentActivity() {
             if (!::floatingNavBar.isInitialized || floatingNavBar.visibility != View.VISIBLE) return false
             val loc = IntArray(2)
             floatingNavBar.getLocationOnScreen(loc)
-            val navTopY = loc[1]
+            val navTopY = loc[1] - dp(4)
             return navTopY > 0 && rawY >= navTopY.toFloat()
         }
 
@@ -787,13 +820,16 @@ class MainActivity : ComponentActivity() {
         }
 
         fun switchToPage(targetIndex: Int, animated: Boolean = true) {
-            dismissAllInputsAndRevertPort(revertPort = true)
+            if (currentFocus is EditText) {
+                dismissAllInputsAndRevertPort(revertPort = true)
+            }
             val clamped = targetIndex.coerceIn(0, (childCount - 1).coerceAtLeast(0))
+            animatingTargetTab = clamped
+
             for (idx in 0 until childCount) {
                 getChildAt(idx)?.apply {
                     if (visibility != View.VISIBLE) visibility = View.VISIBLE
                     if (alpha != 1f) alpha = 1f
-                    if (translationX != 0f) translationX = 0f
                 }
             }
             if (clamped != 1) {
@@ -804,6 +840,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             activeAnimator?.cancel()
+            activeAnimator = null
+
             val w = width.toFloat()
             if (!animated || w <= 0f) {
                 currentTab = clamped
@@ -815,21 +853,27 @@ class MainActivity : ComponentActivity() {
                 return
             }
 
-            val startOffset = dragOffsetPx
-            val endOffset = (currentTab - clamped) * w
+            // 立即同步 currentTab 与实际视觉位置，防止快速连续切换时重复触发同名页面动画
+            val startVisualOffset = (currentTab - clamped) * w + dragOffsetPx
+            currentTab = clamped
+            dragOffsetPx = startVisualOffset
+            for (i in 0 until childCount) {
+                getChildAt(i).translationX = (i - currentTab) * w + startVisualOffset
+            }
             updateNavBarSelection(clamped)
-            activeAnimator = ValueAnimator.ofFloat(startOffset, endOffset).apply {
-                duration = 260L
+
+            activeAnimator = ValueAnimator.ofFloat(startVisualOffset, 0f).apply {
+                duration = 220L
                 interpolator = DecelerateInterpolator(2.2f)
                 addUpdateListener { anim ->
                     val cur = anim.animatedValue as Float
+                    dragOffsetPx = cur
                     for (i in 0 until childCount) {
                         getChildAt(i).translationX = (i - currentTab) * w + cur
                     }
                 }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
-                        currentTab = clamped
                         dragOffsetPx = 0f
                         for (i in 0 until childCount) {
                             getChildAt(i).translationX = (i - currentTab) * w
@@ -856,13 +900,16 @@ class MainActivity : ComponentActivity() {
                     isHorizontalPaging = false
                     ignoreGesture = isSwipingPeerRow ||
                         openSwipeLayout != null ||
+                        (::floatingNavBar.isInitialized && floatingNavBar.isDraggingNav) ||
                         isTouchInBottomNavZone(ev.rawY) ||
                         isTouchInsidePeerRow(ev.rawX, ev.rawY)
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (ignoreGesture || isSwipingPeerRow) return false
+                    if (ignoreGesture || isSwipingPeerRow || (::floatingNavBar.isInitialized && floatingNavBar.isDraggingNav)) {
+                        return false
+                    }
                     velocityTracker?.addMovement(ev)
                     val dx = ev.x - downX
                     val dy = ev.y - downY
@@ -884,7 +931,9 @@ class MainActivity : ComponentActivity() {
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(ev: MotionEvent): Boolean {
-            if (ignoreGesture || isSwipingPeerRow) return false
+            if (ignoreGesture || isSwipingPeerRow || (::floatingNavBar.isInitialized && floatingNavBar.isDraggingNav)) {
+                return false
+            }
             velocityTracker?.addMovement(ev)
             val w = width.toFloat().coerceAtLeast(1f)
             when (ev.actionMasked) {

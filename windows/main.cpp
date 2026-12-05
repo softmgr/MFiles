@@ -1575,17 +1575,29 @@ namespace {
 
                 COLORREF bgColor = isSelected ? GetSysColor(COLOR_HIGHLIGHT) : winBg;
                 COLORREF textColor;
-                if (isSelected) {
-                    textColor = GetSysColor(COLOR_HIGHLIGHTTEXT);
-                } else if (isConnectedRow) {
-                    textColor = isDarkBg ? RGB(71, 194, 255) : RGB(0, 112, 217);
+                if (isConnectedRow) {
+                    // 使用翠绿色（未选中）与亮金黄色（蓝色焦点光带选中）区分，彻底避开与焦点背景蓝色的冲突
+                    if (isSelected) {
+                        textColor = RGB(255, 232, 102);
+                    } else {
+                        textColor = isDarkBg ? RGB(64, 214, 114) : RGB(16, 137, 62);
+                    }
                 } else {
-                    textColor = GetSysColor(COLOR_WINDOWTEXT);
+                    textColor = isSelected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_WINDOWTEXT);
                 }
 
                 HBRUSH hBg = CreateSolidBrush(bgColor);
                 FillRect(dis->hDC, &dis->rcItem, hBg);
                 DeleteObject(hBg);
+
+                if (isConnectedRow) {
+                    UINT dpiBar = GetWindowDpiSafe(hwnd);
+                    RECT rcStripe = dis->rcItem;
+                    rcStripe.right = rcStripe.left + DpiScale(3, dpiBar);
+                    HBRUSH hStripe = CreateSolidBrush(textColor);
+                    FillRect(dis->hDC, &rcStripe, hStripe);
+                    DeleteObject(hStripe);
+                }
 
                 HFONT hBaseFont = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
                 HFONT hBoldFont = nullptr;
