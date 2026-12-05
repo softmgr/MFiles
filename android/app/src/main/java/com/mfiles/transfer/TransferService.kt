@@ -162,6 +162,7 @@ class TransferService : Service() {
 
     @Volatile private var isScreenOff = false
     @Volatile private var lastBroadcastSentMs = 0L
+    @Volatile var isManualScanning = false
 
     private val heartbeatAlarmReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -912,8 +913,66 @@ class TransferService : Service() {
         val lastId = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
             .getString("last_active_id", "").orEmpty()
         if (lastId.isNotEmpty() && sessions[lastId]?.alive != true) {
+            // 如果上次设备当前不在线，则不重试重连以节省资源
+            val liveDisc = discovered[lastId]?.takeIf { now - it.lastSeenMs < 15_000L } ?: return
             getSavedPeers().find { it.deviceId == lastId }?.let { target ->
-                connectToPeer(target.ip, target.port, target.pairCode, isAutoReconnect = true)
+                val targetIp = liveDisc.ip.ifEmpty { target.ip }
+                val targetPort = if (liveDisc.port > 0) liveDisc.port else target.port
+                connectToPeer(targetIp, targetPort, target.pairCode, isAutoReconnect = true)
+            }
+        }
+    }
+
+    private fun sendDiscoveryBroadcastPacket() {
+        try {
+            val idBytes = identity.deviceId.toByteArray(Charsets.UTF_8)
+            val nameBytes = getDeviceName().toByteArray(Charsets.UTF_8)
+            val out = ByteArrayOutputStream().apply {
+                write("MFDP".toByteArray(Charsets.UTF_8))
+                write((getListenPort() shr 8) and 0xFF)
+                write(getListenPort() and 0xFF)
+                write(idBytes.size); write(idBytes)
+                write(nameBytes.size); write(nameBytes)
+                write(0x00)
+            }.toByteArray()
+            for (bAddr in getAllBroadcastAddresses()) {
+                try {
+                    udpSocket?.send(DatagramPacket(out, out.size, bAddr, Constants.DISCOVERY_UDP_PORT))
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * 主页顶部下拉刷新，主动扫描一次同层局域网设备并重置后台定时扫描计时器
+     */
+    fun triggerManualLanScan(onComplete: (() -> Unit)? = null) {
+        if (isManualScanning) {
+            onComplete?.invoke()
+            return
+        }
+        if (getLocalIpAddresses().isEmpty()) {
+            onDiscoveryUpdated?.invoke()
+            onPeersUpdated?.invoke()
+            onComplete?.invoke()
+            return
+        }
+
+        isManualScanning = true
+        lastBroadcastSentMs = System.currentTimeMillis()
+        ioPool.execute {
+            try {
+                sendDiscoveryBroadcastPacket()
+                Thread.sleep(180L)
+                sendDiscoveryBroadcastPacket()
+                Thread.sleep(450L)
+            } catch (_: Exception) {
+            } finally {
+                lastBroadcastSentMs = System.currentTimeMillis()
+                isManualScanning = false
+                onDiscoveryUpdated?.invoke()
+                onPeersUpdated?.invoke()
+                onComplete?.invoke()
             }
         }
     }
@@ -2054,5 +2113,59 @@ class TransferService : Service() {
         }
         onPeersUpdated?.invoke()
         onDiscoveryUpdated?.invoke()
+    }
+
+    fun movePeerUp(deviceId: String) {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        val raw = prefs.getString("list", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        var targetIdx = -1
+        for (i in 0 until arr.length()) {
+            if (arr.getJSONObject(i).optString("id") == deviceId) {
+                targetIdx = i
+                break
+            }
+        }
+        if (targetIdx <= 0) return
+
+        val currObj = arr.getJSONObject(targetIdx)
+        val prevObj = arr.getJSONObject(targetIdx - 1)
+        val newArr = JSONArray()
+        for (i in 0 until arr.length()) {
+            when (i) {
+                targetIdx - 1 -> newArr.put(currObj)
+                targetIdx -> newArr.put(prevObj)
+                else -> newArr.put(arr.getJSONObject(i))
+            }
+        }
+        prefs.edit().putString("list", newArr.toString()).apply()
+        onPeersUpdated?.invoke()
+    }
+
+    fun movePeerDown(deviceId: String) {
+        val prefs = getSharedPreferences("mfiles_peers", Context.MODE_PRIVATE)
+        val raw = prefs.getString("list", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        var targetIdx = -1
+        for (i in 0 until arr.length()) {
+            if (arr.getJSONObject(i).optString("id") == deviceId) {
+                targetIdx = i
+                break
+            }
+        }
+        if (targetIdx < 0 || targetIdx >= arr.length() - 1) return
+
+        val currObj = arr.getJSONObject(targetIdx)
+        val nextObj = arr.getJSONObject(targetIdx + 1)
+        val newArr = JSONArray()
+        for (i in 0 until arr.length()) {
+            when (i) {
+                targetIdx -> newArr.put(nextObj)
+                targetIdx + 1 -> newArr.put(currObj)
+                else -> newArr.put(arr.getJSONObject(i))
+            }
+        }
+        prefs.edit().putString("list", newArr.toString()).apply()
+        onPeersUpdated?.invoke()
     }
 }

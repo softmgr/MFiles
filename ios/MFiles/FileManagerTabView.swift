@@ -520,9 +520,9 @@ private final class FileManagerRowCell: UITableViewCell {
         mainHStack.translatesAutoresizingMaskIntoConstraints = false
         cardView.addSubview(mainHStack)
 
-        moreButton.setTitle("...", for: .normal)
+        moreButton.setTitle("\u{22EE}", for: .normal)
         moreButton.setTitleColor(.secondaryLabel, for: .normal)
-        moreButton.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .bold)
+        moreButton.titleLabel?.font = UIFont.systemFont(ofSize: 18, weight: .bold)
         moreButton.addTarget(self, action: #selector(handleMoreClick), for: .touchUpInside)
         moreButton.translatesAutoresizingMaskIntoConstraints = false
         cardView.addSubview(moreButton)
@@ -668,6 +668,7 @@ private struct FileListTableView: UIViewRepresentable {
     var selectedPaths: Set<String>
     var emptyMessage: String
     var scrollTopTrigger: Int
+    var scrollTopAnimatedTrigger: Int = 0
     var hasSingleActionBar: Bool
 
     var onTapParent: () -> Void
@@ -725,6 +726,7 @@ private struct FileListTableView: UIViewRepresentable {
         private var lastSelected: Set<String> = []
         private var lastEmptyMsg = ""
         private var lastScrollTrigger = 0
+        private var lastScrollAnimatedTrigger = 0
         private var lastOffsetY: CGFloat = 0
 
         private lazy var emptyLabel: UILabel = {
@@ -752,6 +754,7 @@ private struct FileListTableView: UIViewRepresentable {
                 || lastEmptyMsg != parent.emptyMessage
 
             let scrollChanged = (lastScrollTrigger != parent.scrollTopTrigger)
+            let scrollAnimatedChanged = (lastScrollAnimatedTrigger != parent.scrollTopAnimatedTrigger)
 
             lastIsTrashMode = parent.isTrashMode
             lastShowParent = parent.showParentRow
@@ -762,6 +765,7 @@ private struct FileListTableView: UIViewRepresentable {
             lastSelected = parent.selectedPaths
             lastEmptyMsg = parent.emptyMessage
             lastScrollTrigger = parent.scrollTopTrigger
+            lastScrollAnimatedTrigger = parent.scrollTopAnimatedTrigger
 
             if dataChanged {
                 tv.reloadData()
@@ -777,6 +781,10 @@ private struct FileListTableView: UIViewRepresentable {
             if scrollChanged {
                 lastOffsetY = 0
                 tv.setContentOffset(.zero, animated: false)
+            } else if scrollAnimatedChanged {
+                if tv.contentOffset.y > 1 {
+                    tv.setContentOffset(.zero, animated: true)
+                }
             }
         }
 
@@ -1060,6 +1068,7 @@ private struct SendToPairedDevicesModal: View {
 
 struct FileManagerTabView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var uiState = MainTabUIState.shared
 
     var pairedDevicesProvider: () -> [FileSendTargetDevice]
     var onSendFilesToDevice: ([URL], FileSendTargetDevice) -> Void
@@ -1078,6 +1087,7 @@ struct FileManagerTabView: View {
     @State private var dirCache: [String: [ManagedFileItem]] = [:]
     @State private var loadGeneration: Int = 0
     @State private var scrollTopTrigger: Int = 0
+    @State private var scrollTopAnimatedTrigger: Int = 0
 
     @State private var searchText: String = ""
     @State private var debouncedQuery: String = ""
@@ -1125,6 +1135,43 @@ struct FileManagerTabView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: item)
     }
 
+    private func saveFileManagerPrefs() {
+        // 若当前在“回收站”类别且回收站为空，则保存为“文件”类别
+        let effectiveTrashMode = isTrashMode && !allTrash.isEmpty
+        UserDefaults.standard.set(effectiveTrashMode, forKey: Self.kIsTrashKey)
+        UserDefaults.standard.set(sortColumn.rawValue, forKey: Self.kSortColKey)
+        UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.kSortOrderKey)
+    }
+
+    private func switchToFilesCategory() {
+        isTrashMode = false
+        saveFileManagerPrefs()
+        exitMultiSelect()
+        scrollTopTrigger += 1
+        reloadData()
+    }
+
+    private func shareItemsViaSystemSheet(_ items: [ManagedFileItem]) {
+        let urls = items.map { $0.url }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !urls.isEmpty else {
+            showToast("没有可共享的文件")
+            return
+        }
+        guard let presenter = TopVCNavigator.topMostViewController() else { return }
+        let activityVC = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: presenter.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(activityVC, animated: true, completion: nil)
+    }
+
     private func dirCacheKey(for dir: URL, col: FileSortColumn, order: FileSortOrder) -> String {
         return "\(dir.standardizedFileURL.path)|\(col.rawValue)|\(order.rawValue)"
     }
@@ -1157,6 +1204,7 @@ struct FileManagerTabView: View {
                         if self.allTrash != items {
                             self.allTrash = items
                         }
+                        self.saveFileManagerPrefs()
                     }
                 }
             } else {
@@ -1189,8 +1237,7 @@ struct FileManagerTabView: View {
                 sortColumn = .none
             }
         }
-        UserDefaults.standard.set(sortColumn.rawValue, forKey: Self.kSortColKey)
-        UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.kSortOrderKey)
+        saveFileManagerPrefs()
         if !isTrashMode {
             let key = dirCacheKey(for: currentDir, col: sortColumn, order: sortOrder)
             if let cached = dirCache[key] {
@@ -1246,8 +1293,10 @@ struct FileManagerTabView: View {
     }
 
     private func confirmEmptyTrash() {
+        // 若回收站已为空，提示并自动切换到“文件”类别页面
         if allTrash.isEmpty {
             showToast("回收站已经是空的")
+            switchToFilesCategory()
             return
         }
         guard let presenter = TopVCNavigator.topMostViewController() else { return }
@@ -1262,8 +1311,10 @@ struct FileManagerTabView: View {
             DispatchQueue.global(qos: .userInitiated).async {
                 AppFileStorageService.shared.emptyTrash()
                 DispatchQueue.main.async {
+                    self.allTrash = []
                     self.showToast("已清空回收站")
-                    self.reloadData()
+                    // 清空后自动跳转到“文件”类别页面
+                    self.switchToFilesCategory()
                 }
             }
         })
@@ -1390,7 +1441,7 @@ struct FileManagerTabView: View {
                         let toTrash = (newVal == 1)
                         if toTrash != isTrashMode {
                             isTrashMode = toTrash
-                            UserDefaults.standard.set(toTrash, forKey: Self.kIsTrashKey)
+                            saveFileManagerPrefs()
                             exitMultiSelect()
                             reloadData()
                         }
@@ -1478,6 +1529,7 @@ struct FileManagerTabView: View {
                     selectedPaths: selectedPaths,
                     emptyMessage: emptyMsg,
                     scrollTopTrigger: scrollTopTrigger,
+                    scrollTopAnimatedTrigger: scrollTopAnimatedTrigger,
                     hasSingleActionBar: hasSingleActionBar,
                     onTapParent: {
                         navigateToDirectory(currentDir.deletingLastPathComponent())
@@ -1561,6 +1613,15 @@ struct FileManagerTabView: View {
                 VStack {
                     Spacer()
                     floatingActionToolbar(items: [
+                        ("共享", false, {
+                            let chosen = filteredFiles.filter { selectedPaths.contains($0.id) }
+                            guard !chosen.isEmpty else {
+                                showToast("请先勾选要共享的项目")
+                                return
+                            }
+                            exitMultiSelect()
+                            shareItemsViaSystemSheet(chosen)
+                        }),
                         ("全选", false, {
                             selectedPaths = Set(filteredFiles.map { $0.id })
                         }),
@@ -1608,6 +1669,11 @@ struct FileManagerTabView: View {
                 let topOffset = min(max(relMaxY + 4, 80), bottomLimit)
 
                 floatingActionToolbar(items: [
+                    ("共享", false, {
+                        singleActionFile = nil
+                        activeToolbarGlobalRect = .zero
+                        shareItemsViaSystemSheet([target])
+                    }),
                     ("重命名", false, {
                         singleActionFile = nil
                         activeToolbarGlobalRect = .zero
@@ -1748,9 +1814,15 @@ struct FileManagerTabView: View {
             reloadData()
         }
         .onDisappear {
+            saveFileManagerPrefs()
             singleActionFile = nil
             singleActionTrash = nil
             activeToolbarGlobalRect = .zero
+        }
+        .onChange(of: uiState.scrollToTopTick) { _ in
+            if uiState.scrollToTopTargetTab == 1 {
+                scrollTopAnimatedTrigger += 1
+            }
         }
         .onChange(of: searchText) { newValue in
             searchWorkItem?.cancel()
@@ -1779,6 +1851,8 @@ struct FileManagerTabView: View {
                 Button(action: entry.2) {
                     Text(entry.0)
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                         .foregroundColor(entry.1 ? .red : (entry.0 == "取消" ? .secondary : .accentColor))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)

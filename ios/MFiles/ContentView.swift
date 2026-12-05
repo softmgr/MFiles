@@ -24,6 +24,14 @@ final class MainTabUIState: ObservableObject {
     static let shared = MainTabUIState()
 
     @Published var selectedTab: Int = 0
+    @Published var scrollToTopTick: Int = 0
+    var scrollToTopTargetTab: Int = 0
+
+    func requestScrollToTop(tab: Int) {
+        scrollToTopTargetTab = tab
+        scrollToTopTick &+= 1
+    }
+
     @Published var isSwipingPeerRow: Bool = false
     @Published var swipedPeerId: String?
 
@@ -188,6 +196,8 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var panStartIdx = 0
     private var isAnimatingTransition = false
     private var tabBarPanStartIdx = 0
+    private var lastSameTabTapIndex: Int = -1
+    private var lastSameTabTapUptime: TimeInterval = 0
 
     private lazy var tabInputDismissRecognizer: TabContentInputDismissRecognizer = {
         let gr = TabContentInputDismissRecognizer(target: nil, action: nil)
@@ -268,6 +278,25 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             barPan.delegate = self
             tabBar.addGestureRecognizer(barPan)
         }
+    }
+
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+        let targetIdx = viewController.tabBarItem.tag
+        if targetIdx == tabBarController.selectedIndex {
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastSameTabTapIndex == targetIdx && (now - lastSameTabTapUptime) <= 0.20 {
+                lastSameTabTapIndex = -1
+                lastSameTabTapUptime = 0
+                MainTabUIState.shared.requestScrollToTop(tab: targetIdx)
+            } else {
+                lastSameTabTapIndex = targetIdx
+                lastSameTabTapUptime = now
+            }
+        } else {
+            lastSameTabTapIndex = -1
+            lastSameTabTapUptime = 0
+        }
+        return true
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
@@ -479,6 +508,146 @@ private struct NativeMainTabContainer: UIViewControllerRepresentable {
         guard !uiViewController.isTransitioningTab else { return }
         if uiViewController.selectedIndex != selectedTab {
             uiViewController.selectedIndex = selectedTab
+        }
+    }
+}
+
+private struct HomeScrollViewHelperBridge: UIViewRepresentable {
+    var scrollToTopTick: Int
+    var onPullRefresh: (@escaping () -> Void) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPullRefresh: onPullRefresh)
+    }
+
+    func makeUIView(context: Context) -> HelperHostView {
+        let v = HelperHostView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.coordinator = context.coordinator
+        return v
+    }
+
+    func updateUIView(_ uiView: HelperHostView, context: Context) {
+        context.coordinator.onPullRefresh = onPullRefresh
+        uiView.attachIfNeeded()
+        if context.coordinator.lastScrollTick != scrollToTopTick {
+            context.coordinator.lastScrollTick = scrollToTopTick
+            uiView.scrollToTopAnimated()
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onPullRefresh: (@escaping () -> Void) -> Void
+        var lastScrollTick: Int = 0
+        weak var refreshControl: UIRefreshControl?
+
+        init(onPullRefresh: @escaping (@escaping () -> Void) -> Void) {
+            self.onPullRefresh = onPullRefresh
+        }
+
+        @objc func handleRefresh(_ sender: UIRefreshControl) {
+            onPullRefresh {
+                DispatchQueue.main.async {
+                    if sender.isRefreshing {
+                        sender.endRefreshing()
+                    }
+                }
+            }
+        }
+    }
+
+    final class HelperHostView: UIView {
+        weak var coordinator: Coordinator?
+        private weak var attachedScrollView: UIScrollView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                attachIfNeeded()
+            }
+        }
+
+        func attachIfNeeded() {
+            guard window != nil, attachedScrollView == nil else { return }
+            var cur: UIView? = superview
+            while let v = cur {
+                if let sv = v as? UIScrollView {
+                    attachedScrollView = sv
+                    if sv.refreshControl == nil, let coord = coordinator {
+                        let rc = UIRefreshControl()
+                        rc.addTarget(coord, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
+                        sv.refreshControl = rc
+                        coord.refreshControl = rc
+                    }
+                    break
+                }
+                cur = v.superview
+            }
+        }
+
+        func scrollToTopAnimated() {
+            attachIfNeeded()
+            guard let sv = attachedScrollView else { return }
+            let topY = -sv.adjustedContentInset.top
+            if sv.contentOffset.y > topY + 1.0 {
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topY), animated: true)
+            }
+        }
+    }
+}
+
+private struct SimpleScrollToTopBridge: UIViewRepresentable {
+    var scrollToTopTick: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> HostView {
+        let v = HostView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        return v
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        uiView.attachIfNeeded()
+        if context.coordinator.lastTick != scrollToTopTick {
+            context.coordinator.lastTick = scrollToTopTick
+            uiView.scrollToTopAnimated()
+        }
+    }
+
+    final class Coordinator {
+        var lastTick: Int = 0
+    }
+
+    final class HostView: UIView {
+        private weak var attachedScrollView: UIScrollView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { attachIfNeeded() }
+        }
+
+        func attachIfNeeded() {
+            guard window != nil, attachedScrollView == nil else { return }
+            var cur: UIView? = superview
+            while let v = cur {
+                if let sv = v as? UIScrollView {
+                    attachedScrollView = sv
+                    break
+                }
+                cur = v.superview
+            }
+        }
+
+        func scrollToTopAnimated() {
+            attachIfNeeded()
+            guard let sv = attachedScrollView else { return }
+            let topY = -sv.adjustedContentInset.top
+            if sv.contentOffset.y > topY + 1.0 {
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topY), animated: true)
+            }
         }
     }
 }
@@ -838,6 +1007,20 @@ private struct HomeTabView: View {
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    HomeScrollViewHelperBridge(
+                        scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
+                        onPullRefresh: { endRefreshing in
+                            if mgr.isManualScanning || !mgr.hasActiveLanInterface() {
+                                endRefreshing()
+                                return
+                            }
+                            mgr.triggerManualLanScan {
+                                endRefreshing()
+                            }
+                        }
+                    )
+                    .frame(height: 0)
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("同层局域网设备（点击填入）：")
                             .font(.caption)
@@ -917,6 +1100,12 @@ private struct HomeTabView: View {
                                                 let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
                                                 mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
                                             }
+                                        },
+                                        onMoveUp: {
+                                            mgr.movePeerUp(p.deviceId)
+                                        },
+                                        onMoveDown: {
+                                            mgr.movePeerDown(p.deviceId)
                                         },
                                         onDelete: {
                                             confirmDeletePeerNative(p)
@@ -1178,6 +1367,11 @@ private struct HistoryTabView: View {
                 // 历史列表（隔行黑白/浅深绿交替，支持流畅上下滚动与长按复制纯内容）
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(spacing: 6) {
+                        SimpleScrollToTopBridge(
+                            scrollToTopTick: uiState.scrollToTopTargetTab == 2 ? uiState.scrollToTopTick : 0
+                        )
+                        .frame(height: 0)
+
                         let list = filteredRecords
                         if list.isEmpty {
                             Text(debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无传输历史记录" : "未找到匹配的传输历史记录")
@@ -1316,6 +1510,11 @@ private struct SettingsTabView: View {
 
             ScrollView {
                 VStack(spacing: 12) {
+                    SimpleScrollToTopBridge(
+                        scrollToTopTick: uiState.scrollToTopTargetTab == 3 ? uiState.scrollToTopTick : 0
+                    )
+                    .frame(height: 0)
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1912,6 +2111,8 @@ private struct SwipeToDeletePeerRow: View {
     @Binding var isDraggingRow: Bool
     let onDismissKeyboard: () -> Void
     let onToggleConnect: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -1922,6 +2123,8 @@ private struct SwipeToDeletePeerRow: View {
             isDraggingRow: $isDraggingRow,
             onDismissKeyboard: onDismissKeyboard,
             onToggleConnect: onToggleConnect,
+            onMoveUp: onMoveUp,
+            onMoveDown: onMoveDown,
             onDelete: onDelete
         )
         .frame(height: 52)
@@ -1935,6 +2138,8 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
     @Binding var isDraggingRow: Bool
     let onDismissKeyboard: () -> Void
     let onToggleConnect: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
     let onDelete: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1960,6 +2165,12 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
                 }
             }
         }
+        view.onMoveUpTapped = {
+            coord.parent.onMoveUp()
+        }
+        view.onMoveDownTapped = {
+            coord.parent.onMoveDown()
+        }
         view.onDeleteTapped = {
             coord.parent.onDelete()
         }
@@ -1972,7 +2183,7 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
         uiView.update(rootView: makeForegroundView(container: uiView))
         let shouldBeOpen = (openedPeerId == peer.deviceId)
         if !shouldBeOpen && uiView.isOpenOrOpening {
-            uiView.settle(open: false, velocityX: 0)
+            uiView.settle(side: .closed, velocityX: 0)
         }
     }
 
@@ -1988,7 +2199,7 @@ private struct SwipeablePeerCardRepresentable: UIViewRepresentable {
             onToggleConnect: {
                 onDismissKeyboard()
                 if container.isOpenOrOpening {
-                    container.settle(open: false, velocityX: 0)
+                    container.settle(side: .closed, velocityX: 0)
                     return
                 }
                 onToggleConnect()
@@ -2035,8 +2246,21 @@ private final class OutsideTouchDismissRecognizer: UIGestureRecognizer {
 }
 
 private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate {
+    enum SwipeOpenSide {
+        case closed
+        case leftDelete
+        case rightReorder
+    }
+
     private let deleteWidth: CGFloat = 74
+    private let moveSingleWidth: CGFloat = 62
+    private var reorderTotalWidth: CGFloat { moveSingleWidth * 2 }
+
+    private let moveUpButton = UIButton(type: .system)
+    private let moveDownButton = UIButton(type: .system)
+    private let moveDivider = UIView()
     private let deleteButton = UIButton(type: .system)
+
     private var hostingController: UIHostingController<PeerCardForegroundView>?
     private lazy var panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
     private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -2050,10 +2274,12 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
     var onDragStateChanged: ((Bool) -> Void)?
     var onOpenStateChanged: ((Bool) -> Void)?
+    var onMoveUpTapped: (() -> Void)?
+    var onMoveDownTapped: (() -> Void)?
     var onDeleteTapped: (() -> Void)?
 
     var isOpenOrOpening: Bool {
-        currentOffset < -1
+        abs(currentOffset) > 1
     }
 
     override init(frame: CGRect) {
@@ -2064,6 +2290,27 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             layer.cornerCurve = .continuous
         }
         backgroundColor = .secondarySystemBackground
+
+        moveUpButton.backgroundColor = .systemBlue
+        moveUpButton.setTitle("上移", for: .normal)
+        moveUpButton.setTitleColor(.white, for: .normal)
+        moveUpButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        moveUpButton.isHidden = true
+        moveUpButton.addTarget(self, action: #selector(didTapMoveUp), for: .touchUpInside)
+        addSubview(moveUpButton)
+
+        moveDownButton.backgroundColor = .systemIndigo
+        moveDownButton.setTitle("下移", for: .normal)
+        moveDownButton.setTitleColor(.white, for: .normal)
+        moveDownButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        moveDownButton.isHidden = true
+        moveDownButton.addTarget(self, action: #selector(didTapMoveDown), for: .touchUpInside)
+        addSubview(moveDownButton)
+
+        moveDivider.backgroundColor = UIColor.white.withAlphaComponent(0.28)
+        moveDivider.isHidden = true
+        moveDivider.isUserInteractionEnabled = false
+        addSubview(moveDivider)
 
         deleteButton.backgroundColor = .systemRed
         deleteButton.setTitle("删除", for: .normal)
@@ -2104,7 +2351,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         let gr = OutsideTouchDismissRecognizer(target: nil, action: nil)
         gr.targetView = self
         gr.onOutsideTouch = { [weak self] in
-            self?.settle(open: false, velocityX: 0)
+            self?.settle(side: .closed, velocityX: 0)
         }
         win.addGestureRecognizer(gr)
         outsideTouchRecognizer = gr
@@ -2132,6 +2379,9 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        moveUpButton.frame = CGRect(x: 0, y: 0, width: moveSingleWidth, height: bounds.height)
+        moveDownButton.frame = CGRect(x: moveSingleWidth, y: 0, width: moveSingleWidth, height: bounds.height)
+        moveDivider.frame = CGRect(x: moveSingleWidth - 0.5, y: 10, width: 1.0, height: max(0, bounds.height - 20))
         deleteButton.frame = CGRect(x: bounds.width - deleteWidth, y: 0, width: deleteWidth, height: bounds.height)
         if let fg = hostingController?.view {
             fg.bounds = CGRect(origin: .zero, size: bounds.size)
@@ -2160,7 +2410,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
                     let dy = abs(sv.contentOffset.y - self.lastObservedScrollOffset.y)
                     self.lastObservedScrollOffset = sv.contentOffset
                     if dy > 1.5 && self.isOpenOrOpening && self.panRecognizer.state != .began && self.panRecognizer.state != .changed {
-                        self.settle(open: false, velocityX: 0)
+                        self.settle(side: .closed, velocityX: 0)
                     }
                 }
                 break
@@ -2169,26 +2419,44 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         }
     }
 
+    private func updateActionButtonsVisibility(for offset: CGFloat) {
+        let showDelete = (offset < -0.5)
+        let showReorder = (offset > 0.5)
+        deleteButton.isHidden = !showDelete
+        moveUpButton.isHidden = !showReorder
+        moveDownButton.isHidden = !showReorder
+        moveDivider.isHidden = !showReorder
+    }
+
     private func applyOffset(_ offset: CGFloat) {
         currentOffset = offset
-        deleteButton.isHidden = (offset >= -0.5)
+        updateActionButtonsVisibility(for: offset)
         if let fg = hostingController?.view {
             fg.center = CGPoint(x: bounds.midX + offset, y: bounds.midY)
         }
     }
 
-    func settle(open: Bool, velocityX: CGFloat) {
-        let target: CGFloat = open ? -deleteWidth : 0
+    func settle(side: SwipeOpenSide, velocityX: CGFloat) {
+        let target: CGFloat
+        switch side {
+        case .closed:
+            target = 0
+        case .leftDelete:
+            target = -deleteWidth
+        case .rightReorder:
+            target = reorderTotalWidth
+        }
+
         let distance = abs(target - currentOffset)
         let springVelocity: CGFloat = distance > 1 ? min(abs(velocityX) / distance, 12.0) : 0
 
-        if open {
-            deleteButton.isHidden = false
+        if side != .closed {
+            updateActionButtonsVisibility(for: target)
             installOutsideTouchMonitor()
         } else {
             removeOutsideTouchMonitor()
         }
-        onOpenStateChanged?(open)
+        onOpenStateChanged?(side != .closed)
 
         UIView.animate(
             withDuration: 0.28,
@@ -2203,38 +2471,57 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
                 }
             },
             completion: { _ in
-                if !open && self.currentOffset >= -0.5 {
-                    self.deleteButton.isHidden = true
+                if side == .closed && abs(self.currentOffset) <= 0.5 {
+                    self.updateActionButtonsVisibility(for: 0)
                 }
             }
         )
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if isOpenOrOpening && !deleteButton.isHidden && deleteButton.frame.contains(point) {
+        if currentOffset < -1 && !deleteButton.isHidden && deleteButton.frame.contains(point) {
             return deleteButton
         }
+        if currentOffset > 1 && !moveUpButton.isHidden {
+            if moveUpButton.frame.contains(point) {
+                return moveUpButton
+            }
+            if moveDownButton.frame.contains(point) {
+                return moveDownButton
+            }
+        }
         return super.hitTest(point, with: event)
+    }
+
+    @objc private func didTapMoveUp() {
+        onMoveUpTapped?()
+    }
+
+    @objc private func didTapMoveDown() {
+        onMoveDownTapped?()
     }
 
     @objc private func didTapDelete() {
         let now = Date().timeIntervalSince1970
         guard now - lastDeleteTriggerTime > 0.35 else { return }
         lastDeleteTriggerTime = now
-        settle(open: false, velocityX: 0)
+        settle(side: .closed, velocityX: 0)
         onDeleteTapped?()
     }
 
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
         if gr.state == .ended && isOpenOrOpening {
-            settle(open: false, velocityX: 0)
+            settle(side: .closed, velocityX: 0)
         }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === tapRecognizer {
-            // 触摸落在红色删除按钮上时，直接交给 UIButton 原生 .touchUpInside 处理
-            if touch.view is UIControl || deleteButton.frame.contains(touch.location(in: self)) {
+            let pt = touch.location(in: self)
+            if touch.view is UIControl ||
+               deleteButton.frame.contains(pt) ||
+               moveUpButton.frame.contains(pt) ||
+               moveDownButton.frame.contains(pt) {
                 return false
             }
         }
@@ -2254,8 +2541,9 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             let dx = gr.translation(in: self).x
             let raw = panStartOffset + dx
             let clamped: CGFloat
-            if raw > 0 {
-                clamped = 0
+            if raw > reorderTotalWidth {
+                let excess = raw - reorderTotalWidth
+                clamped = reorderTotalWidth + pow(excess, 0.72)
             } else if raw < -deleteWidth {
                 let excess = -deleteWidth - raw
                 clamped = -deleteWidth - pow(excess, 0.72)
@@ -2266,18 +2554,36 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         case .ended:
             onDragStateChanged?(false)
             let vx = gr.velocity(in: self).x
-            let shouldOpen: Bool
-            if vx < -260 {
-                shouldOpen = true
-            } else if vx > 260 {
-                shouldOpen = false
+            let targetSide: SwipeOpenSide
+            if currentOffset < 0 {
+                if vx < -260 {
+                    targetSide = .leftDelete
+                } else if vx > 260 {
+                    targetSide = .closed
+                } else {
+                    targetSide = (currentOffset < -deleteWidth * 0.42) ? .leftDelete : .closed
+                }
+            } else if currentOffset > 0 {
+                if vx > 260 {
+                    targetSide = .rightReorder
+                } else if vx < -260 {
+                    targetSide = .closed
+                } else {
+                    targetSide = (currentOffset > reorderTotalWidth * 0.42) ? .rightReorder : .closed
+                }
             } else {
-                shouldOpen = (currentOffset < -deleteWidth * 0.42)
+                targetSide = .closed
             }
-            settle(open: shouldOpen, velocityX: vx)
+            settle(side: targetSide, velocityX: vx)
         case .cancelled, .failed:
             onDragStateChanged?(false)
-            settle(open: currentOffset < -deleteWidth * 0.5, velocityX: 0)
+            if currentOffset < -deleteWidth * 0.5 {
+                settle(side: .leftDelete, velocityX: 0)
+            } else if currentOffset > reorderTotalWidth * 0.5 {
+                settle(side: .rightReorder, velocityX: 0)
+            } else {
+                settle(side: .closed, velocityX: 0)
+            }
         default:
             break
         }
@@ -2287,16 +2593,12 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
         if gestureRecognizer === tapRecognizer {
             guard isOpenOrOpening else { return false }
             let pt = tapRecognizer.location(in: self)
-            return !deleteButton.frame.contains(pt)
+            return !deleteButton.frame.contains(pt) && !moveUpButton.frame.contains(pt) && !moveDownButton.frame.contains(pt)
         }
         if gestureRecognizer === panRecognizer {
             let v = panRecognizer.velocity(in: self)
             // 45° 斜滑或纵向滚动直接放弃，交由外层 ScrollView 流畅滚动
             if abs(v.x) <= abs(v.y) * 1.35 {
-                return false
-            }
-            // 关闭状态下仅响应向左滑，不拦截向右边缘滑动
-            if currentOffset >= 0 && v.x > 0 {
                 return false
             }
             return true

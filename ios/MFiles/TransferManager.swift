@@ -41,6 +41,7 @@ final class TransferManager: ObservableObject {
     @Published var peerConnectedTick: Int = 0
     @Published var peerConnectFailedTick: Int = 0
     @Published var listenPort: UInt16 = Constants.DEFAULT_PORT
+    @Published var isManualScanning: Bool = false
     private let listenPortKey = "listen_port"
     private let keepScreenOnKey = "mfiles_keep_screen_on"
     @Published var keepScreenOn: Bool = UserDefaults.standard.bool(forKey: "mfiles_keep_screen_on") {
@@ -1213,6 +1214,11 @@ final class TransferManager: ObservableObject {
         lifecycleLock.unlock()
 
         refreshLocalNetworkInfoIfNeeded()
+        // 主动发一轮探测广播；若上次设备在线，收到其 UDP 回复后会自动触发重连；若不在线则不会盲目发起 TCP 重连
+        DispatchQueue.global(qos: .utility).async {
+            self.lastDiscoveryBroadcastTime = Date()
+            self.sendDiscoveryBroadcastOnce()
+        }
         reconnectLastPeerIfNeeded()
     }
 
@@ -1331,14 +1337,64 @@ final class TransferManager: ObservableObject {
         if alreadyConnected { return }
 
         guard let peer = savedPeers.first(where: { $0.deviceId == lastId }) else { return }
+
         discoveryLock.lock()
-        let liveDisc = discoveryMap[lastId]
+        let liveDisc = discoveryMap[lastId].flatMap { Date().timeIntervalSince($0.lastSeen) < 15.0 ? $0 : nil }
         discoveryLock.unlock()
+
+        // 如果上次设备当前不在线，则不重试重连以节省资源
+        guard liveDisc != nil || peer.onlineInLan else { return }
 
         let targetIp = liveDisc?.device.ip ?? peer.ip
         let targetPort = (liveDisc?.device.port ?? peer.port) > 0 ? (liveDisc?.device.port ?? peer.port) : Constants.DEFAULT_PORT
         guard !targetIp.isEmpty else { return }
         connectToPeer(ip: targetIp, port: targetPort, pairCode: peer.pairCode, isAutoReconnect: true, isFreshPair: false)
+    }
+
+    /// 主页顶部下拉刷新，主动扫描一次同层局域网设备并重置后台定时扫描计时器
+    func triggerManualLanScan(completion: (() -> Void)? = nil) {
+        if isManualScanning {
+            DispatchQueue.main.async { completion?() }
+            return
+        }
+        refreshLocalNetworkInfoIfNeeded()
+        guard hasActiveLanInterface() else {
+            refreshDeviceListsUI()
+            DispatchQueue.main.async { completion?() }
+            return
+        }
+
+        DispatchQueue.main.async {
+            self.isManualScanning = true
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
+
+            if self.udpFd < 0 && self.running && !self.isInBackgroundSuspended {
+                self.startUdpDiscovery()
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+
+            // 重置后台定时扫描任务计时器，并连续发送两轮探测包提升局域网 UDP 响应率
+            self.lastDiscoveryBroadcastTime = Date()
+            self.sendDiscoveryBroadcastOnce()
+            Thread.sleep(forTimeInterval: 0.18)
+            self.sendDiscoveryBroadcastOnce()
+
+            // 等待局域网设备应答后立即刷新未配对设备列表与已配对设备在线状态
+            Thread.sleep(forTimeInterval: 0.45)
+            self.lastDiscoveryBroadcastTime = Date()
+            self.refreshDeviceListsUI()
+
+            DispatchQueue.main.async {
+                self.isManualScanning = false
+                completion?()
+            }
+        }
     }
 
     private func sendAll(fd: Int32, data: Data) -> Bool {
@@ -2614,6 +2670,29 @@ final class TransferManager: ObservableObject {
                 }
                 self.log("已删除配对记录：\(target.name)")
             }
+        }
+    }
+
+    func movePeerUp(_ deviceId: String) {
+        DispatchQueue.main.async {
+            guard let idx = self.savedPeers.firstIndex(where: { $0.deviceId == deviceId }), idx > 0 else {
+                return
+            }
+            self.savedPeers.swapAt(idx, idx - 1)
+            self.persistSavedPeers(self.savedPeers)
+            self.refreshDeviceListsUI()
+        }
+    }
+
+    func movePeerDown(_ deviceId: String) {
+        DispatchQueue.main.async {
+            guard let idx = self.savedPeers.firstIndex(where: { $0.deviceId == deviceId }),
+                  idx < self.savedPeers.count - 1 else {
+                return
+            }
+            self.savedPeers.swapAt(idx, idx + 1)
+            self.persistSavedPeers(self.savedPeers)
+            self.refreshDeviceListsUI()
         }
     }
 

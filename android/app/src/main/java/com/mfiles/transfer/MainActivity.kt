@@ -131,6 +131,13 @@ class MainActivity : ComponentActivity() {
     private var activeScannerDialog: Dialog? = null
     private var activeZoomQrDialog: Dialog? = null
     private var swipedOpenPeerId: String? = null
+    // 0 = 关闭, -1 = 左滑展开(删除), 1 = 右滑展开(上移/下移)
+    private var swipedOpenSide: Int = 0
+    private var lastSameTabTapIndex: Int = -1
+    private var lastSameTabTapMs: Long = 0L
+    private lateinit var homeRefreshHeader: LinearLayout
+    private lateinit var tvHomeRefreshStatus: TextView
+
     private var openSwipeLayout: SwipeRevealLayout? = null
     private var isSwipingPeerRow = false
     private var pendingRefreshAfterSwipe = false
@@ -349,6 +356,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         service?.setAppInBackground(false)
+    }
+
+    override fun onPause() {
+        saveFmPrefs()
+        super.onPause()
     }
 
     override fun onStop() {
@@ -906,8 +918,10 @@ class MainActivity : ComponentActivity() {
     private inner class SwipeRevealLayout(
         context: Context,
         private val peerId: String,
+        private val reorderGroupView: View,
         private val deleteView: View,
         private val foregroundView: View,
+        private val reorderWidthPx: Float,
         private val deleteWidthPx: Float
     ) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
@@ -918,13 +932,15 @@ class MainActivity : ComponentActivity() {
         private var startTransX = 0f
         private var isHorizontalDrag = false
 
+        private fun updateHiddenButtonsVisibility(tx: Float) {
+            deleteView.visibility = if (tx < -0.5f) View.VISIBLE else View.INVISIBLE
+            reorderGroupView.visibility = if (tx > 0.5f) View.VISIBLE else View.INVISIBLE
+        }
+
         private fun setDraggingState(dragging: Boolean) {
             if (isHorizontalDrag == dragging) return
             isHorizontalDrag = dragging
             isSwipingPeerRow = dragging
-            if (dragging) {
-                deleteView.visibility = View.VISIBLE
-            }
             if (!dragging && pendingRefreshAfterSwipe) {
                 pendingRefreshAfterSwipe = false
                 post { refreshAll() }
@@ -932,7 +948,10 @@ class MainActivity : ComponentActivity() {
         }
 
         fun closeSwipe(animated: Boolean = true) {
-            if (swipedOpenPeerId == peerId) swipedOpenPeerId = null
+            if (swipedOpenPeerId == peerId) {
+                swipedOpenPeerId = null
+                swipedOpenSide = 0
+            }
             if (openSwipeLayout === this) openSwipeLayout = null
             foregroundView.animate().cancel()
             if (animated) {
@@ -942,24 +961,23 @@ class MainActivity : ComponentActivity() {
                     .setInterpolator(DecelerateInterpolator(2.2f))
                     .withLayer()
                     .withEndAction {
-                        if (foregroundView.translationX >= -0.5f) {
-                            deleteView.visibility = View.INVISIBLE
-                        }
+                        updateHiddenButtonsVisibility(foregroundView.translationX)
                     }
                     .start()
             } else {
                 foregroundView.translationX = 0f
-                deleteView.visibility = View.INVISIBLE
+                updateHiddenButtonsVisibility(0f)
             }
         }
 
-        fun openSwipe(animated: Boolean = true) {
+        fun openSwipeLeft(animated: Boolean = true) {
             if (openSwipeLayout != null && openSwipeLayout !== this) {
                 openSwipeLayout?.closeSwipe(true)
             }
             swipedOpenPeerId = peerId
+            swipedOpenSide = -1
             openSwipeLayout = this
-            deleteView.visibility = View.VISIBLE
+            updateHiddenButtonsVisibility(-deleteWidthPx)
             foregroundView.animate().cancel()
             if (animated) {
                 foregroundView.animate()
@@ -970,6 +988,27 @@ class MainActivity : ComponentActivity() {
                     .start()
             } else {
                 foregroundView.translationX = -deleteWidthPx
+            }
+        }
+
+        fun openSwipeRight(animated: Boolean = true) {
+            if (openSwipeLayout != null && openSwipeLayout !== this) {
+                openSwipeLayout?.closeSwipe(true)
+            }
+            swipedOpenPeerId = peerId
+            swipedOpenSide = 1
+            openSwipeLayout = this
+            updateHiddenButtonsVisibility(reorderWidthPx)
+            foregroundView.animate().cancel()
+            if (animated) {
+                foregroundView.animate()
+                    .translationX(reorderWidthPx)
+                    .setDuration(220L)
+                    .setInterpolator(DecelerateInterpolator(2.2f))
+                    .withLayer()
+                    .start()
+            } else {
+                foregroundView.translationX = reorderWidthPx
             }
         }
 
@@ -986,20 +1025,33 @@ class MainActivity : ComponentActivity() {
             setDraggingState(false)
 
             if (isCancel) {
-                if (swipedOpenPeerId == peerId && curX <= -deleteWidthPx * 0.5f) {
-                    openSwipe(true)
+                if (swipedOpenPeerId == peerId && swipedOpenSide == -1 && curX <= -deleteWidthPx * 0.5f) {
+                    openSwipeLeft(true)
+                } else if (swipedOpenPeerId == peerId && swipedOpenSide == 1 && curX >= reorderWidthPx * 0.5f) {
+                    openSwipeRight(true)
                 } else {
                     closeSwipe(true)
                 }
                 return
             }
 
-            val shouldOpen = when {
-                vx < -minFlingVelocity * 1.5f -> true
-                vx > minFlingVelocity * 1.5f -> false
-                else -> curX < -deleteWidthPx * 0.42f
+            if (curX < 0f) {
+                val shouldOpenLeft = when {
+                    vx < -minFlingVelocity * 1.5f -> true
+                    vx > minFlingVelocity * 1.5f -> false
+                    else -> curX < -deleteWidthPx * 0.42f
+                }
+                if (shouldOpenLeft) openSwipeLeft(true) else closeSwipe(true)
+            } else if (curX > 0f) {
+                val shouldOpenRight = when {
+                    vx > minFlingVelocity * 1.5f -> true
+                    vx < -minFlingVelocity * 1.5f -> false
+                    else -> curX > reorderWidthPx * 0.42f
+                }
+                if (shouldOpenRight) openSwipeRight(true) else closeSwipe(true)
+            } else {
+                closeSwipe(true)
             }
-            if (shouldOpen) openSwipe(true) else closeSwipe(true)
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -1028,7 +1080,8 @@ class MainActivity : ComponentActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    if (isHorizontalDrag || (foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx)) {
+                    val tx = foregroundView.translationX
+                    if (isHorizontalDrag || (tx != 0f && tx != -deleteWidthPx && tx != reorderWidthPx)) {
                         settleSwipe(ev.actionMasked == MotionEvent.ACTION_CANCEL)
                     } else {
                         velocityTracker?.recycle()
@@ -1062,8 +1115,8 @@ class MainActivity : ComponentActivity() {
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (isHorizontalDrag) {
-                        val nextX = (startTransX + dx).coerceIn(-deleteWidthPx, 0f)
-                        deleteView.visibility = if (nextX < -0.5f) View.VISIBLE else View.INVISIBLE
+                        val nextX = (startTransX + dx).coerceIn(-deleteWidthPx, reorderWidthPx)
+                        updateHiddenButtonsVisibility(nextX)
                         foregroundView.translationX = nextX
                         return true
                     }
@@ -1071,14 +1124,15 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
                     val isCancel = (ev.actionMasked == MotionEvent.ACTION_CANCEL)
-                    if (isHorizontalDrag || (foregroundView.translationX != 0f && foregroundView.translationX != -deleteWidthPx)) {
+                    val tx = foregroundView.translationX
+                    if (isHorizontalDrag || (tx != 0f && tx != -deleteWidthPx && tx != reorderWidthPx)) {
                         settleSwipe(isCancel)
                         return true
                     }
                     velocityTracker?.recycle()
                     velocityTracker = null
                     setDraggingState(false)
-                    if (!isCancel && foregroundView.translationX < -10f) {
+                    if (!isCancel && kotlin.math.abs(tx) > 10f) {
                         closeSwipe(true)
                         return true
                     }
@@ -1298,11 +1352,134 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveFmPrefs() {
+        // 若当前在“回收站”类别且回收站为空，则保存为“文件”类别
+        val effectiveTrashMode = fmIsTrashMode && fmAllTrash.isNotEmpty()
         getSharedPreferences("mfiles_prefs", Context.MODE_PRIVATE).edit()
-            .putBoolean("fm_is_trash_mode", fmIsTrashMode)
+            .putBoolean("fm_is_trash_mode", effectiveTrashMode)
             .putInt("fm_sort_col", fmSortCol)
             .putInt("fm_sort_order", fmSortOrder)
             .apply()
+    }
+
+    private fun switchToFilesCategory() {
+        fmIsTrashMode = false
+        saveFmPrefs()
+        exitFmMultiSelect()
+        if (::btnFmTabFiles.isInitialized && ::btnFmTabTrash.isInitialized) {
+            val night = isNightMode()
+            val primaryTextColor = if (night) Color.WHITE else Color.BLACK
+            val secondaryTextColor = if (night) 0xFFAEAEB2.toInt() else 0xFF6E6E73.toInt()
+            val activeFmSegColor = if (night) 0xFF2C2C2E.toInt() else Color.WHITE
+            btnFmTabFiles.background = makeRoundedBg(activeFmSegColor, radiusDp = 7)
+            btnFmTabFiles.setTextColor(primaryTextColor)
+            btnFmTabFiles.setTypeface(null, Typeface.BOLD)
+            btnFmTabTrash.background = null
+            btnFmTabTrash.setTextColor(secondaryTextColor)
+            btnFmTabTrash.setTypeface(null, Typeface.NORMAL)
+        }
+        if (::fmScroll.isInitialized) {
+            fmScroll.scrollTo(0, 0)
+        }
+        reloadFileManagerData()
+    }
+
+    private fun resolveShareUriForFile(item: ManagedFileItem): Uri? {
+        if (item.contentUri != null) return item.contentUri
+        val file = item.file
+        if (!file.exists()) return null
+
+        try {
+            return androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (_: Exception) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collections = listOf(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                MediaStore.Files.getContentUri("external")
+            )
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val selection = "${MediaStore.MediaColumns.DATA} = ?"
+            val args = arrayOf(file.absolutePath)
+            for (col in collections) {
+                try {
+                    contentResolver.query(col, projection, selection, args, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            return ContentUris.withAppendedId(col, c.getLong(0))
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        return Uri.fromFile(file)
+    }
+
+    private fun shareItemsViaSystemSheet(items: List<ManagedFileItem>) {
+        val uris = ArrayList<Uri>()
+        var firstMime = "*/*"
+        for (item in items) {
+            if (item.isDirectory) {
+                val subItems = FileManagerRepository.listDirectory(
+                    this,
+                    item.file,
+                    FileManagerRepository.SORT_COL_NONE,
+                    FileManagerRepository.SORT_ORDER_NONE
+                ).filter { !it.isDirectory }
+                for (sub in subItems) {
+                    resolveShareUriForFile(sub)?.let { u ->
+                        if (uris.isEmpty()) {
+                            val ext = sub.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                            firstMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                        }
+                        uris.add(u)
+                    }
+                }
+            } else {
+                resolveShareUriForFile(item)?.let { u ->
+                    if (uris.isEmpty()) {
+                        val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        firstMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                    }
+                    uris.add(u)
+                }
+            }
+        }
+
+        if (uris.isEmpty()) {
+            showFmToast("没有可共享的文件（请先进入文件夹选择具体文件）")
+            return
+        }
+
+        val sendIntent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = firstMime
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+        try {
+            startActivity(Intent.createChooser(sendIntent, "共享"))
+        } catch (_: android.os.FileUriExposedException) {
+            try {
+                val oldPolicy = StrictMode.getVmPolicy()
+                StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
+                try {
+                    startActivity(Intent.createChooser(sendIntent, "共享"))
+                } finally {
+                    StrictMode.setVmPolicy(oldPolicy)
+                }
+            } catch (e: Exception) {
+                showFmToast("无法打开系统共享：${e.message}")
+            }
+        } catch (e: Exception) {
+            showFmToast("无法打开系统共享：${e.message}")
+        }
     }
 
     private fun updateSortHeadersUI() {
@@ -1561,6 +1738,7 @@ class MainActivity : ComponentActivity() {
                             fmAllTrash = trashList
                             renderFileManagerList()
                         }
+                        saveFmPrefs()
                     }
                 }
             } else {
@@ -1853,6 +2031,11 @@ class MainActivity : ComponentActivity() {
         fmActionSingleFile = item
         showFmActionBar(
             buttons = listOf(
+                "共享" to {
+                    val target = fmActionSingleFile
+                    hideFmActionBar()
+                    if (target != null) shareItemsViaSystemSheet(listOf(target))
+                },
                 "重命名" to {
                     val target = fmActionSingleFile
                     hideFmActionBar()
@@ -1905,6 +2088,15 @@ class MainActivity : ComponentActivity() {
     private fun openMultiFileActionBar(filteredItems: List<ManagedFileItem>) {
         showFmActionBar(
             buttons = listOf(
+                "共享" to {
+                    val chosen = filteredItems.filter { fmSelectedKeys.contains(it.file.absolutePath) }
+                    if (chosen.isEmpty()) {
+                        showFmToast("请先勾选要共享的项目")
+                    } else {
+                        exitFmMultiSelect()
+                        shareItemsViaSystemSheet(chosen)
+                    }
+                },
                 "全选" to {
                     fmSelectedKeys.clear()
                     filteredItems.forEach { fmSelectedKeys.add(it.file.absolutePath) }
@@ -2290,8 +2482,8 @@ class MainActivity : ComponentActivity() {
                     if (!fmMultiSelect) {
                         val btnMore = TextView(this).apply {
                             tag = "fm_more_btn"
-                            text = "..."
-                            textSize = 15f
+                            text = "\u22EE"
+                            textSize = 18f
                             setTypeface(null, Typeface.BOLD)
                             setTextColor(secondaryText)
                             includeFontPadding = false
@@ -2730,6 +2922,82 @@ class MainActivity : ComponentActivity() {
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
         homePage.addView(actionRow)
 
+        homeRefreshHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val refreshSpinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                rightMargin = dp(8)
+            }
+        }
+        tvHomeRefreshStatus = TextView(this).apply {
+            text = "正在扫描局域网设备..."
+            textSize = 12.5f
+            setTextColor(secondaryTextColor)
+        }
+        homeRefreshHeader.addView(refreshSpinner)
+        homeRefreshHeader.addView(tvHomeRefreshStatus)
+        homePage.addView(homeRefreshHeader)
+
+        var pullStartY = 0f
+        var isPullingRefresh = false
+        val triggerThresholdPx = dp(52).toFloat()
+        mainScroll.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pullStartY = ev.rawY
+                    isPullingRefresh = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (v.scrollY <= 0 && !isSwipingPeerRow) {
+                        val dy = ev.rawY - pullStartY
+                        if (dy > dp(14)) {
+                            isPullingRefresh = true
+                            val svc = service
+                            if (svc != null && !svc.isManualScanning && svc.getLocalIpAddresses().isNotEmpty()) {
+                                homeRefreshHeader.visibility = View.VISIBLE
+                                tvHomeRefreshStatus.text = if (dy >= triggerThresholdPx) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
+                            }
+                        }
+                    } else if (v.scrollY > 0) {
+                        isPullingRefresh = false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isPullingRefresh) {
+                        val dy = ev.rawY - pullStartY
+                        isPullingRefresh = false
+                        val svc = service
+                        if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                            dy >= triggerThresholdPx &&
+                            svc != null &&
+                            !svc.isManualScanning &&
+                            svc.getLocalIpAddresses().isNotEmpty()
+                        ) {
+                            homeRefreshHeader.visibility = View.VISIBLE
+                            tvHomeRefreshStatus.text = "正在扫描局域网设备..."
+                            svc.triggerManualLanScan {
+                                runOnUiThread {
+                                    homeRefreshHeader.visibility = View.GONE
+                                    refreshAll()
+                                }
+                            }
+                        } else if (svc?.isManualScanning != true) {
+                            homeRefreshHeader.visibility = View.GONE
+                        }
+                    }
+                }
+            }
+            false
+        }
+
         mainScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
@@ -2846,6 +3114,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 if (fmAllTrash.isEmpty()) {
                     showFmToast("回收站已经是空的")
+                    switchToFilesCategory()
                     return@setOnClickListener
                 }
                 AlertDialog.Builder(this@MainActivity)
@@ -2856,8 +3125,9 @@ class MainActivity : ComponentActivity() {
                         Thread {
                             FileManagerRepository.emptyTrash(this@MainActivity)
                             runOnUiThread {
+                                fmAllTrash = emptyList()
                                 showFmToast("已清空回收站")
-                                reloadFileManagerData()
+                                switchToFilesCategory()
                             }
                         }.start()
                     }
@@ -3680,7 +3950,25 @@ class MainActivity : ComponentActivity() {
                 addView(ivIcon)
                 addView(tvLabel)
                 setOnClickListener {
-                    pagePager.switchToPage(i, true)
+                    if (i == currentTab) {
+                        val now = SystemClock.uptimeMillis()
+                        if (lastSameTabTapIndex == i && (now - lastSameTabTapMs) <= 200L) {
+                            lastSameTabTapIndex = -1
+                            lastSameTabTapMs = 0L
+                            when (i) {
+                                0 -> if (::mainScroll.isInitialized && mainScroll.scrollY > 0) mainScroll.smoothScrollTo(0, 0)
+                                1 -> if (::fmScroll.isInitialized && fmScroll.scrollY > 0) fmScroll.smoothScrollTo(0, 0)
+                                2 -> if (::historyScroll.isInitialized && historyScroll.scrollY > 0) historyScroll.smoothScrollTo(0, 0)
+                            }
+                        } else {
+                            lastSameTabTapIndex = i
+                            lastSameTabTapMs = now
+                        }
+                    } else {
+                        lastSameTabTapIndex = -1
+                        lastSameTabTapMs = 0L
+                        pagePager.switchToPage(i, true)
+                    }
                 }
             }
             navTabViews.add(NavTabSlot(slotContainer, pillDrawable, ivIcon, tvLabel, i))
@@ -3938,9 +4226,15 @@ class MainActivity : ComponentActivity() {
             })
         } else {
             val deleteWidthPx = dp(76).toFloat()
+            val moveSingleWidthPx = dp(64)
+            val reorderWidthPx = (moveSingleWidthPx * 2).toFloat()
+            val moveUpSolid = if (night) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+            val moveDownSolid = if (night) 0xFF5E5CE6.toInt() else 0xFF5856D6.toInt()
+
             for (p in savedPeers) {
                 val isOnlineOrConnected = p.connected || p.onlineInLan
-                val isInitiallyOpen = (swipedOpenPeerId == p.deviceId)
+                val isInitiallyOpenLeft = (swipedOpenPeerId == p.deviceId && swipedOpenSide == -1)
+                val isInitiallyOpenRight = (swipedOpenPeerId == p.deviceId && swipedOpenSide == 1)
 
                 val foregroundRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -3951,8 +4245,10 @@ class MainActivity : ComponentActivity() {
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT
                     )
-                    if (isInitiallyOpen) {
-                        translationX = -deleteWidthPx
+                    translationX = when {
+                        isInitiallyOpenLeft -> -deleteWidthPx
+                        isInitiallyOpenRight -> reorderWidthPx
+                        else -> 0f
                     }
                 }
 
@@ -4007,7 +4303,7 @@ class MainActivity : ComponentActivity() {
                     setPadding(dp(12), 0, dp(12), 0)
                     layoutParams = LinearLayout.LayoutParams(dp(84), btnHeight)
                     setOnClickListener {
-                        if (foregroundRow.translationX < -10f) {
+                        if (kotlin.math.abs(foregroundRow.translationX) > 10f) {
                             swipeWrapper.closeSwipe(true)
                             return@setOnClickListener
                         }
@@ -4020,13 +4316,65 @@ class MainActivity : ComponentActivity() {
                 foregroundRow.addView(textCol)
                 foregroundRow.addView(btnToggle)
 
+                // 左侧右滑操作组：上移 | 下移
+                val reorderGroup = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    visibility = if (isInitiallyOpenRight) View.VISIBLE else View.INVISIBLE
+                    layoutParams = FrameLayout.LayoutParams(
+                        moveSingleWidthPx * 2,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        Gravity.START or Gravity.CENTER_VERTICAL
+                    )
+                }
+                val btnMoveUp = Button(this).apply {
+                    text = "上移"
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    background = makeRoundedBg(moveUpSolid, radiusDp = 8)
+                    stateListAnimator = null
+                    elevation = 0f
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
+                    setOnClickListener {
+                        svc.movePeerUp(p.deviceId)
+                    }
+                }
+                val btnMoveDown = Button(this).apply {
+                    text = "下移"
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    background = makeRoundedBg(moveDownSolid, radiusDp = 8)
+                    stateListAnimator = null
+                    elevation = 0f
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
+                    setOnClickListener {
+                        svc.movePeerDown(p.deviceId)
+                    }
+                }
+                reorderGroup.addView(btnMoveUp)
+                reorderGroup.addView(btnMoveDown)
+
+                // 右侧左滑操作：删除
                 val btnDel = Button(this).apply {
                     text = "删除"
                     textSize = 13.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(Color.WHITE)
                     background = makeRoundedBg(destructiveSolid, radiusDp = 8)
-                    visibility = if (isInitiallyOpen) View.VISIBLE else View.INVISIBLE
+                    visibility = if (isInitiallyOpenLeft) View.VISIBLE else View.INVISIBLE
                     stateListAnimator = null
                     elevation = 0f
                     minWidth = 0
@@ -4046,6 +4394,7 @@ class MainActivity : ComponentActivity() {
                             .setMessage("确定要删除已配对设备“${p.name}”吗？删除后下次连接需要重新输入6位配对码。")
                             .setPositiveButton("删除") { _, _ ->
                                 swipedOpenPeerId = null
+                                swipedOpenSide = 0
                                 openSwipeLayout = null
                                 svc.forgetPeer(p.deviceId)
                             }
@@ -4054,17 +4403,26 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                swipeWrapper = SwipeRevealLayout(this, p.deviceId, btnDel, foregroundRow, deleteWidthPx).apply {
+                swipeWrapper = SwipeRevealLayout(
+                    this,
+                    p.deviceId,
+                    reorderGroup,
+                    btnDel,
+                    foregroundRow,
+                    reorderWidthPx,
+                    deleteWidthPx
+                ).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply {
                         bottomMargin = dp(6)
                     }
+                    addView(reorderGroup)
                     addView(btnDel)
                     addView(foregroundRow)
                 }
-                if (isInitiallyOpen) {
+                if (isInitiallyOpenLeft || isInitiallyOpenRight) {
                     openSwipeLayout = swipeWrapper
                 }
                 peersContainer.addView(swipeWrapper)
