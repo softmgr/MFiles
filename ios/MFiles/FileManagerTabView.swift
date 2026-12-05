@@ -1477,6 +1477,8 @@ struct FileManagerTabView: View {
     }
 
     private func confirmEmptyTrash() {
+        guard isTrashMode else { return }
+        uiState.dismissKeyboardAndCancelTempOverride()
         // 若回收站已为空，提示并自动切换到“文件”类别页面
         if allTrash.isEmpty {
             showToast("回收站已经是空的")
@@ -1586,33 +1588,24 @@ struct FileManagerTabView: View {
 
         ZStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 10) {
-                // 标题栏：文件管理 + 清空回收站（文件模式下不可见占位，确保与“回收站”和“传输历史”Y 轴对齐）
+                // 标题栏：文件管理 + 清空回收站（与“传输历史”页“清空历史”保持完全一致的常驻 Button 结构）
                 HStack {
                     Text("文件管理")
                         .font(.title2.weight(.bold))
                     Spacer()
-                    if isTrashMode {
-                        Button {
-                            confirmEmptyTrash()
-                        } label: {
-                            Text("清空回收站")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundColor(.red)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.red.opacity(0.14))
-                                .cornerRadius(8)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    } else {
+                    Button {
+                        confirmEmptyTrash()
+                    } label: {
                         Text("清空回收站")
                             .font(.subheadline.weight(.medium))
+                            .foregroundColor(.red)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .opacity(0.0)
-                            .allowsHitTesting(false)
+                            .background(Color.red.opacity(0.14))
+                            .cornerRadius(8)
                     }
+                    .buttonStyle(PlainButtonStyle())
+                    .opacity(isTrashMode ? 1.0 : 0.0)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)

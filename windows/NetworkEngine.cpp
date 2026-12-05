@@ -840,8 +840,6 @@ void NetworkEngine::HandleClientSocket(SOCKET s, std::string remoteIp, bool isOu
             }
             return;
         }
-        PeerInfo saved;
-        bool alreadyPaired = AppConfig::Instance().FindSavedPeer(peerId, saved);
         std::string storedCode = !peerOwnCode.empty() ? peerOwnCode : (alreadyPaired ? saved.pairCode : "");
         uint16_t effectivePort = (peerPort > 0) ? peerPort : MFilesConst::DEFAULT_PORT;
         session->info = { peerId, peerName, remoteIp, effectivePort, storedCode, true };

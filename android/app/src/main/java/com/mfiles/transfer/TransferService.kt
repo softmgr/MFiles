@@ -1292,7 +1292,6 @@ class TransferService : Service() {
                 }
                 closeSession(tempSess); return
             }
-            val saved = getSavedPeers().find { it.deviceId == pId }
             val storedCode = peerOwnCode.ifEmpty { saved?.pairCode.orEmpty() }
             tempSess.info = PeerInfo(pId, pNm, remoteIp, pPort, storedCode, true)
             savePeer(tempSess.info)
