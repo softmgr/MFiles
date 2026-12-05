@@ -1571,7 +1571,128 @@ private struct HomeTabView: View {
                     .allowsHitTesting(false)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("同层局域网设备（点击填入）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            VStack(spacing: 6) {
+                                if mgr.discoveredDevices.isEmpty {
+                                    Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                } else {
+                                    ForEach(mgr.discoveredDevices) { d in
+                                        Button {
+                                            if !activeConnectedPeers.isEmpty {
+                                                if !uiState.isTempFillOverride {
+                                                    uiState.savedLockedIp = uiState.ipInput
+                                                    uiState.savedLockedCode = uiState.codeInput
+                                                }
+                                                uiState.isTempFillOverride = true
+                                            }
+                                            uiState.ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
+                                                ? "\(d.ip):\(String(d.port))"
+                                                : d.ip
+                                            uiState.codeInput = ""
+                                            uiState.focusCodeField = true
+                                        } label: {
+                                            HStack {
+                                                Text("\(d.name) (\(d.ip))")
+                                                    .font(.footnote)
+                                                Spacer()
+                                                Text("填入")
+                                                    .font(.caption)
+                                                    .foregroundColor(.accentColor)
+                                            }
+                                            .padding(10)
+                                            .background(Color(.secondarySystemBackground))
+                                            .cornerRadius(8)
+                                        }
+                                        .buttonStyle(PlainButtonStyle())
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已配对 / 在线设备（最近连接排在首位）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            VStack(spacing: 6) {
+                                if mgr.savedPeers.isEmpty {
+                                    Text("暂无已配对设备")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .background(Color(.secondarySystemBackground))
+                                        .cornerRadius(8)
+                                } else {
+                                    ForEach(mgr.savedPeers) { p in
+                                        SwipeToDeletePeerRow(
+                                            peer: p,
+                                            connectedHighlightColor: connectedPeerHighlightColor,
+                                            openedPeerId: $uiState.swipedPeerId,
+                                            isDraggingRow: $uiState.isSwipingPeerRow,
+                                            onDismissKeyboard: {
+                                                uiState.dismissKeyboardAndCancelTempOverride()
+                                            },
+                                            onToggleConnect: {
+                                                if p.connected {
+                                                    mgr.disconnectPeer(p.deviceId)
+                                                } else {
+                                                    let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
+                                                    mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
+                                                }
+                                            },
+                                            onMoveUp: {
+                                                mgr.movePeerUp(p.deviceId)
+                                            },
+                                            onMoveDown: {
+                                                mgr.movePeerDown(p.deviceId)
+                                            },
+                                            onDelete: {
+                                                confirmDeletePeerNative(p)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 常驻日志框（与上方卡片等宽）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("运行与接收日志（最新在首行）：")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            LazyVStack(alignment: .leading, spacing: 3) {
+                                if mgr.logs.isEmpty {
+                                    Text("暂无日志")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
+                                        Text(line)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.systemGray6))
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(.bottom, mgr.isTransferring ? 116 : 12)
+                    .background(
                         HomeScrollViewHelperBridge(
                             controller: pullRefreshController,
                             scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
@@ -1582,130 +1703,11 @@ private struct HomeTabView: View {
                                 mgr.triggerManualLanScan()
                             }
                         )
-                        .frame(height: 0)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("同层局域网设备（点击填入）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        VStack(spacing: 6) {
-                            if mgr.discoveredDevices.isEmpty {
-                                Text("暂无未配对设备（跨路由请直接在上方输入 IP 或扫码）")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(8)
-                            } else {
-                                ForEach(mgr.discoveredDevices) { d in
-                                    Button {
-                                        if !activeConnectedPeers.isEmpty {
-                                            if !uiState.isTempFillOverride {
-                                                uiState.savedLockedIp = uiState.ipInput
-                                                uiState.savedLockedCode = uiState.codeInput
-                                            }
-                                            uiState.isTempFillOverride = true
-                                        }
-                                        uiState.ipInput = (d.port > 0 && d.port != Constants.DEFAULT_PORT)
-                                            ? "\(d.ip):\(String(d.port))"
-                                            : d.ip
-                                        uiState.codeInput = ""
-                                        uiState.focusCodeField = true
-                                    } label: {
-                                        HStack {
-                                            Text("\(d.name) (\(d.ip))")
-                                                .font(.footnote)
-                                            Spacer()
-                                            Text("填入")
-                                                .font(.caption)
-                                                .foregroundColor(.accentColor)
-                                        }
-                                        .padding(10)
-                                        .background(Color(.secondarySystemBackground))
-                                        .cornerRadius(8)
-                                    }
-                                    .buttonStyle(PlainButtonStyle())
-                                }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已配对 / 在线设备（最近连接排在首位）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        VStack(spacing: 6) {
-                            if mgr.savedPeers.isEmpty {
-                                Text("暂无已配对设备")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(8)
-                            } else {
-                                ForEach(mgr.savedPeers) { p in
-                                    SwipeToDeletePeerRow(
-                                        peer: p,
-                                        connectedHighlightColor: connectedPeerHighlightColor,
-                                        openedPeerId: $uiState.swipedPeerId,
-                                        isDraggingRow: $uiState.isSwipingPeerRow,
-                                        onDismissKeyboard: {
-                                            uiState.dismissKeyboardAndCancelTempOverride()
-                                        },
-                                        onToggleConnect: {
-                                            if p.connected {
-                                                mgr.disconnectPeer(p.deviceId)
-                                            } else {
-                                                let port = p.port > 0 ? p.port : Constants.DEFAULT_PORT
-                                                mgr.connectToPeer(ip: p.ip, port: port, pairCode: p.pairCode)
-                                            }
-                                        },
-                                        onMoveUp: {
-                                            mgr.movePeerUp(p.deviceId)
-                                        },
-                                        onMoveDown: {
-                                            mgr.movePeerDown(p.deviceId)
-                                        },
-                                        onDelete: {
-                                            confirmDeletePeerNative(p)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // 常驻日志框（与上方卡片等宽）
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("运行与接收日志（最新在首行）：")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        LazyVStack(alignment: .leading, spacing: 3) {
-                            if mgr.logs.isEmpty {
-                                Text("暂无日志")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            } else {
-                                ForEach(Array(mgr.logs.enumerated()), id: \.offset) { _, line in
-                                    Text(line)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(Color(.systemGray6))
-                        .cornerRadius(8)
-                    }
-                }
-                    .padding(.bottom, mgr.isTransferring ? 116 : 12)
+                        .frame(width: 0, height: 0)
+                    )
                 }
             }
+            .padding(.top, -2)
             .clipped()
         }
         .padding(.horizontal, 12)
