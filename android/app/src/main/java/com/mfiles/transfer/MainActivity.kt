@@ -1272,48 +1272,102 @@ class MainActivity : ComponentActivity() {
         private var downY = 0f
         private var hasDown = false
         private var isPulling = false
+        private var currentPullOffset = 0f
+        private var pullAnimator: ValueAnimator? = null
+
+        private fun computeDampedPullOffset(dy: Float): Float {
+            if (dy <= 0f) return 0f
+            val maxPull = dp(120).toFloat()
+            val raw = dy * 0.55f
+            return (maxPull * raw) / (maxPull + raw * 0.55f)
+        }
+
+        private fun applyPullOffset(offsetPx: Float, updatePromptText: Boolean = true) {
+            val clamped = offsetPx.coerceAtLeast(0f)
+            currentPullOffset = clamped
+            this.translationY = clamped
+
+            if (!::homeRefreshHeader.isInitialized || !::tvHomeRefreshStatus.isInitialized) return
+            val isScanning = (service?.isManualScanning == true)
+            if (clamped <= 0.5f && !isScanning) {
+                homeRefreshHeader.visibility = View.GONE
+                homeRefreshHeader.alpha = 0f
+                homeRefreshHeader.translationY = 0f
+                return
+            }
+
+            homeRefreshHeader.visibility = View.VISIBLE
+            val headerH = dp(36).toFloat()
+            homeRefreshHeader.alpha = ((clamped - dp(4)) / dp(22).toFloat()).coerceIn(0f, 1f)
+            homeRefreshHeader.translationY = (clamped - headerH) * 0.5f
+
+            if (updatePromptText && !isScanning) {
+                val threshold = dp(52).toFloat()
+                tvHomeRefreshStatus.text = if (clamped >= threshold) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
+            }
+        }
+
+        private fun animatePullOffsetTo(targetOffset: Float, durationMs: Long = 220L, onEnd: (() -> Unit)? = null) {
+            pullAnimator?.cancel()
+            val start = currentPullOffset
+            if (kotlin.math.abs(start - targetOffset) < 0.5f) {
+                applyPullOffset(targetOffset, updatePromptText = false)
+                onEnd?.invoke()
+                return
+            }
+            pullAnimator = ValueAnimator.ofFloat(start, targetOffset).apply {
+                duration = durationMs
+                interpolator = DecelerateInterpolator(2.0f)
+                addUpdateListener { anim ->
+                    applyPullOffset(anim.animatedValue as Float, updatePromptText = false)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        pullAnimator = null
+                        onEnd?.invoke()
+                    }
+                })
+                start()
+            }
+        }
 
         private fun resetPullHeaderIfIdle() {
-            if (service?.isManualScanning != true && ::homeRefreshHeader.isInitialized) {
-                homeRefreshHeader.visibility = View.GONE
+            if (service?.isManualScanning != true) {
+                applyPullOffset(0f, updatePromptText = false)
             }
         }
 
         private fun handlePullMove(rawY: Float) {
-            if (!::homeRefreshHeader.isInitialized || !::tvHomeRefreshStatus.isInitialized) return
             val svc = service
             if (svc == null || svc.isManualScanning || svc.getLocalIpAddresses().isEmpty()) return
             val dy = rawY - downY
-            val threshold = dp(52).toFloat()
-            if (dy > dp(12)) {
-                homeRefreshHeader.visibility = View.VISIBLE
-                tvHomeRefreshStatus.text = if (dy >= threshold) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
-            } else {
-                resetPullHeaderIfIdle()
-            }
+            val damped = computeDampedPullOffset(dy)
+            applyPullOffset(damped, updatePromptText = true)
         }
 
-        private fun finishPull(rawY: Float, commit: Boolean) {
+        private fun finishPull(commit: Boolean) {
             if (!isPulling) return
             isPulling = false
-            val dy = rawY - downY
             val threshold = dp(52).toFloat()
             val svc = service
-            if (commit && dy >= threshold && svc != null && !svc.isManualScanning && svc.getLocalIpAddresses().isNotEmpty()) {
+            if (commit && currentPullOffset >= threshold && svc != null && !svc.isManualScanning && svc.getLocalIpAddresses().isNotEmpty()) {
                 if (::homeRefreshHeader.isInitialized && ::tvHomeRefreshStatus.isInitialized) {
                     homeRefreshHeader.visibility = View.VISIBLE
                     tvHomeRefreshStatus.text = "正在扫描局域网设备..."
                 }
+                animatePullOffsetTo(dp(40).toFloat(), durationMs = 180L)
                 svc.triggerManualLanScan {
                     runOnUiThread {
-                        if (::homeRefreshHeader.isInitialized) {
-                            homeRefreshHeader.visibility = View.GONE
+                        animatePullOffsetTo(0f, durationMs = 220L) {
+                            if (::homeRefreshHeader.isInitialized) {
+                                homeRefreshHeader.visibility = View.GONE
+                            }
+                            refreshAll()
                         }
-                        refreshAll()
                     }
                 }
             } else {
-                resetPullHeaderIfIdle()
+                animatePullOffsetTo(0f, durationMs = 220L)
             }
         }
 
@@ -1329,6 +1383,7 @@ class MainActivity : ComponentActivity() {
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    pullAnimator?.cancel()
                     downX = ev.rawX
                     downY = ev.rawY
                     hasDown = true
@@ -1341,7 +1396,7 @@ class MainActivity : ComponentActivity() {
                         downY = ev.rawY
                         hasDown = true
                     }
-                    if (scrollY <= 0 && !isSwipingPeerRow) {
+                    if (scrollY <= 0 && !isSwipingPeerRow && service?.isManualScanning != true) {
                         val dx = ev.rawX - downX
                         val dy = ev.rawY - downY
                         if (dy > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
@@ -1366,6 +1421,7 @@ class MainActivity : ComponentActivity() {
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    pullAnimator?.cancel()
                     downX = ev.rawX
                     downY = ev.rawY
                     hasDown = true
@@ -1381,7 +1437,8 @@ class MainActivity : ComponentActivity() {
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
                     if (!isPulling) {
-                        if (scrollY <= 0 && !isSwipingPeerRow && dy > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
+                        if (scrollY <= 0 && !isSwipingPeerRow && service?.isManualScanning != true &&
+                            dy > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
                             isPulling = true
                             handlePullMove(ev.rawY)
                             return true
@@ -1410,7 +1467,7 @@ class MainActivity : ComponentActivity() {
                     hasDown = false
                     setMainScrollDragging(false)
                     if (isPulling) {
-                        finishPull(ev.rawY, commit = true)
+                        finishPull(commit = true)
                         return true
                     }
                 }
@@ -1418,7 +1475,7 @@ class MainActivity : ComponentActivity() {
                     hasDown = false
                     setMainScrollDragging(false)
                     if (isPulling) {
-                        finishPull(ev.rawY, commit = false)
+                        finishPull(commit = false)
                         return true
                     }
                 }
@@ -3130,14 +3187,20 @@ class MainActivity : ComponentActivity() {
         actionRow.addView(btnSendFiles); actionRow.addView(btnSendClip)
         homePage.addView(actionRow)
 
+        val homeScrollFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
         homeRefreshHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
+            alpha = 0f
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(36),
+                Gravity.TOP
             )
         }
         val refreshSpinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
@@ -3152,10 +3215,12 @@ class MainActivity : ComponentActivity() {
         }
         homeRefreshHeader.addView(refreshSpinner)
         homeRefreshHeader.addView(tvHomeRefreshStatus)
-        homePage.addView(homeRefreshHeader)
 
         mainScroll = PullToRefreshScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
             isFillViewport = true
             clipToPadding = false
             setPadding(0, 0, 0, dp(84))
@@ -3217,7 +3282,9 @@ class MainActivity : ComponentActivity() {
         }
         scrollContent.addView(tvLogs)
         mainScroll.addView(scrollContent)
-        homePage.addView(mainScroll)
+        homeScrollFrame.addView(homeRefreshHeader)
+        homeScrollFrame.addView(mainScroll)
+        homePage.addView(homeScrollFrame)
 
         // ==================== 第 2 页：文件管理 ====================
         filesPageRoot = FrameLayout(this).apply {

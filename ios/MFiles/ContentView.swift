@@ -815,6 +815,9 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             if !sv.bounces {
                 sv.bounces = true
             }
+            if sv.keyboardDismissMode != .onDrag {
+                sv.keyboardDismissMode = .onDrag
+            }
             if offsetObs == nil {
                 offsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
                     guard let self = self else { return }
@@ -1273,42 +1276,28 @@ private struct HomeTabView: View {
                 }
             }
 
-            if mgr.isManualScanning {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("正在扫描局域网设备...")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 2)
-            } else if pullPromptState > 0 {
-                Text(pullPromptState == 2 ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 2)
-            }
-
             // 中下部整体滚动区域：同层局域网设备 + 已配对/在线设备 + 日志框
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    HomeScrollViewHelperBridge(
-                        scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
-                        onPullStateChange: { state in
-                            if !mgr.isManualScanning && mgr.hasActiveLanInterface() {
-                                pullPromptState = state
-                            } else {
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HomeScrollViewHelperBridge(
+                            scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
+                            onPullStateChange: { state in
+                                if !mgr.isManualScanning && mgr.hasActiveLanInterface() {
+                                    if pullPromptState != state {
+                                        pullPromptState = state
+                                    }
+                                } else if pullPromptState != 0 {
+                                    pullPromptState = 0
+                                }
+                            },
+                            onPullReleaseTrigger: {
                                 pullPromptState = 0
+                                guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
+                                mgr.triggerManualLanScan()
                             }
-                        },
-                        onPullReleaseTrigger: {
-                            pullPromptState = 0
-                            guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
-                            mgr.triggerManualLanScan()
-                        }
-                    )
-                    .frame(width: 0, height: 0)
+                        )
+                        .frame(width: 0, height: 0)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("同层局域网设备（点击填入）：")
@@ -1429,7 +1418,30 @@ private struct HomeTabView: View {
                         .cornerRadius(8)
                     }
                 }
-                .padding(.bottom, mgr.isTransferring ? 116 : 12)
+                    .padding(.bottom, mgr.isTransferring ? 116 : 12)
+                }
+
+                if mgr.isManualScanning {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在扫描局域网设备...")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemBackground).opacity(0.96))
+                    .cornerRadius(14)
+                    .shadow(color: Color.black.opacity(0.12), radius: 4, x: 0, y: 2)
+                    .padding(.top, 6)
+                    .allowsHitTesting(false)
+                } else if pullPromptState > 0 {
+                    Text(pullPromptState == 2 ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 8)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .padding(.horizontal, 12)
