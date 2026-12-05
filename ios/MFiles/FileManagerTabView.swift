@@ -1815,9 +1815,12 @@ struct FileManagerTabView: View {
         }
         .onDisappear {
             saveFileManagerPrefs()
-            singleActionFile = nil
-            singleActionTrash = nil
-            activeToolbarGlobalRect = .zero
+            exitMultiSelect()
+        }
+        .onChange(of: uiState.selectedTab) { newTab in
+            if newTab != 1 {
+                exitMultiSelect()
+            }
         }
         .onChange(of: uiState.scrollToTopTick) { _ in
             if uiState.scrollToTopTargetTab == 1 {

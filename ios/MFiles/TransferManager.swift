@@ -1364,8 +1364,12 @@ final class TransferManager: ObservableObject {
             return
         }
 
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             self.isManualScanning = true
+        } else {
+            DispatchQueue.main.sync {
+                self.isManualScanning = true
+            }
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

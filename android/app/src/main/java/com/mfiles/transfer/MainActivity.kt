@@ -780,6 +780,13 @@ class MainActivity : ComponentActivity() {
         fun switchToPage(targetIndex: Int, animated: Boolean = true) {
             dismissAllInputsAndRevertPort(revertPort = true)
             val clamped = targetIndex.coerceIn(0, (childCount - 1).coerceAtLeast(0))
+            if (clamped != 1) {
+                if (fmMultiSelect) {
+                    exitFmMultiSelect()
+                } else if (fmActionSingleFile != null || fmActionSingleTrash != null) {
+                    hideFmActionBar()
+                }
+            }
             activeAnimator?.cancel()
             val w = width.toFloat()
             if (!animated || w <= 0f) {
@@ -930,6 +937,7 @@ class MainActivity : ComponentActivity() {
         private var downX = 0f
         private var downY = 0f
         private var startTransX = 0f
+        private var startSide = 0 // 0 = 关闭, -1 = 已展开删除, 1 = 已展开上移/下移
         private var isHorizontalDrag = false
 
         private fun updateHiddenButtonsVisibility(tx: Float) {
@@ -1025,32 +1033,50 @@ class MainActivity : ComponentActivity() {
             setDraggingState(false)
 
             if (isCancel) {
-                if (swipedOpenPeerId == peerId && swipedOpenSide == -1 && curX <= -deleteWidthPx * 0.5f) {
-                    openSwipeLeft(true)
-                } else if (swipedOpenPeerId == peerId && swipedOpenSide == 1 && curX >= reorderWidthPx * 0.5f) {
-                    openSwipeRight(true)
-                } else {
-                    closeSwipe(true)
+                when (startSide) {
+                    -1 -> if (curX <= -deleteWidthPx * 0.55f) openSwipeLeft(true) else closeSwipe(true)
+                    1 -> if (curX >= reorderWidthPx * 0.55f) openSwipeRight(true) else closeSwipe(true)
+                    else -> closeSwipe(true)
                 }
                 return
             }
 
-            if (curX < 0f) {
-                val shouldOpenLeft = when {
-                    vx < -minFlingVelocity * 1.5f -> true
-                    vx > minFlingVelocity * 1.5f -> false
-                    else -> curX < -deleteWidthPx * 0.42f
+            when (startSide) {
+                -1 -> {
+                    val shouldKeepOpen = when {
+                        vx > minFlingVelocity * 1.4f -> false
+                        vx < -minFlingVelocity * 1.5f -> true
+                        else -> curX < -deleteWidthPx * 0.55f
+                    }
+                    if (shouldKeepOpen) openSwipeLeft(true) else closeSwipe(true)
                 }
-                if (shouldOpenLeft) openSwipeLeft(true) else closeSwipe(true)
-            } else if (curX > 0f) {
-                val shouldOpenRight = when {
-                    vx > minFlingVelocity * 1.5f -> true
-                    vx < -minFlingVelocity * 1.5f -> false
-                    else -> curX > reorderWidthPx * 0.42f
+                1 -> {
+                    val shouldKeepOpen = when {
+                        vx < -minFlingVelocity * 1.4f -> false
+                        vx > minFlingVelocity * 1.5f -> true
+                        else -> curX > reorderWidthPx * 0.55f
+                    }
+                    if (shouldKeepOpen) openSwipeRight(true) else closeSwipe(true)
                 }
-                if (shouldOpenRight) openSwipeRight(true) else closeSwipe(true)
-            } else {
-                closeSwipe(true)
+                else -> {
+                    if (curX < 0f) {
+                        val shouldOpenLeft = when {
+                            vx < -minFlingVelocity * 1.5f -> true
+                            vx > minFlingVelocity * 1.5f -> false
+                            else -> curX < -deleteWidthPx * 0.42f
+                        }
+                        if (shouldOpenLeft) openSwipeLeft(true) else closeSwipe(true)
+                    } else if (curX > 0f) {
+                        val shouldOpenRight = when {
+                            vx > minFlingVelocity * 1.5f -> true
+                            vx < -minFlingVelocity * 1.5f -> false
+                            else -> curX > reorderWidthPx * 0.42f
+                        }
+                        if (shouldOpenRight) openSwipeRight(true) else closeSwipe(true)
+                    } else {
+                        closeSwipe(true)
+                    }
+                }
             }
         }
 
@@ -1061,6 +1087,11 @@ class MainActivity : ComponentActivity() {
                     downX = ev.x
                     downY = ev.y
                     startTransX = foregroundView.translationX
+                    startSide = when {
+                        startTransX < -1f -> -1
+                        startTransX > 1f -> 1
+                        else -> 0
+                    }
                     setDraggingState(false)
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
@@ -1102,6 +1133,11 @@ class MainActivity : ComponentActivity() {
                     downX = ev.x
                     downY = ev.y
                     startTransX = foregroundView.translationX
+                    startSide = when {
+                        startTransX < -1f -> -1
+                        startTransX > 1f -> 1
+                        else -> 0
+                    }
                     if (velocityTracker == null) {
                         velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
                     }
@@ -1115,7 +1151,12 @@ class MainActivity : ComponentActivity() {
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (isHorizontalDrag) {
-                        val nextX = (startTransX + dx).coerceIn(-deleteWidthPx, reorderWidthPx)
+                        val raw = startTransX + dx
+                        val nextX = when (startSide) {
+                            -1 -> raw.coerceIn(-deleteWidthPx, 0f)
+                            1 -> raw.coerceIn(0f, reorderWidthPx)
+                            else -> raw.coerceIn(-deleteWidthPx, reorderWidthPx)
+                        }
                         updateHiddenButtonsVisibility(nextX)
                         foregroundView.translationX = nextX
                         return true
@@ -1134,6 +1175,116 @@ class MainActivity : ComponentActivity() {
                     setDraggingState(false)
                     if (!isCancel && kotlin.math.abs(tx) > 10f) {
                         closeSwipe(true)
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
+    }
+
+    private inner class PullToRefreshScrollView(context: Context) : ScrollView(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var isPulling = false
+
+        private fun handlePullMove(rawY: Float) {
+            if (!::homeRefreshHeader.isInitialized || !::tvHomeRefreshStatus.isInitialized) return
+            val svc = service
+            if (svc == null || svc.isManualScanning || svc.getLocalIpAddresses().isEmpty()) return
+            val dy = rawY - downY
+            val threshold = dp(52).toFloat()
+            if (dy > dp(12)) {
+                homeRefreshHeader.visibility = View.VISIBLE
+                tvHomeRefreshStatus.text = if (dy >= threshold) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
+            }
+        }
+
+        private fun finishPull(rawY: Float, commit: Boolean) {
+            if (!isPulling) return
+            isPulling = false
+            val dy = rawY - downY
+            val threshold = dp(52).toFloat()
+            val svc = service
+            if (commit && dy >= threshold && svc != null && !svc.isManualScanning && svc.getLocalIpAddresses().isNotEmpty()) {
+                if (::homeRefreshHeader.isInitialized && ::tvHomeRefreshStatus.isInitialized) {
+                    homeRefreshHeader.visibility = View.VISIBLE
+                    tvHomeRefreshStatus.text = "正在扫描局域网设备..."
+                }
+                svc.triggerManualLanScan {
+                    runOnUiThread {
+                        if (::homeRefreshHeader.isInitialized) {
+                            homeRefreshHeader.visibility = View.GONE
+                        }
+                        refreshAll()
+                    }
+                }
+            } else if (svc?.isManualScanning != true && ::homeRefreshHeader.isInitialized) {
+                homeRefreshHeader.visibility = View.GONE
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            val superIntercept = super.onInterceptTouchEvent(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    isPulling = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (scrollY <= 0 && !isSwipingPeerRow) {
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        if (dy > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
+                            isPulling = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isPulling = false
+                }
+            }
+            return superIntercept
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    isPulling = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!isPulling) {
+                        if (scrollY <= 0 && !isSwipingPeerRow) {
+                            val dy = ev.rawY - downY
+                            if (dy > touchSlop) {
+                                isPulling = true
+                                handlePullMove(ev.rawY)
+                                return true
+                            }
+                        } else {
+                            downY = ev.rawY
+                        }
+                    } else {
+                        handlePullMove(ev.rawY)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (isPulling) {
+                        finishPull(ev.rawY, commit = true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (isPulling) {
+                        finishPull(ev.rawY, commit = false)
                         return true
                     }
                 }
@@ -1381,105 +1532,6 @@ class MainActivity : ComponentActivity() {
             fmScroll.scrollTo(0, 0)
         }
         reloadFileManagerData()
-    }
-
-    private fun resolveShareUriForFile(item: ManagedFileItem): Uri? {
-        if (item.contentUri != null) return item.contentUri
-        val file = item.file
-        if (!file.exists()) return null
-
-        try {
-            return androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-        } catch (_: Exception) {}
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collections = listOf(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                MediaStore.Files.getContentUri("external")
-            )
-            val projection = arrayOf(MediaStore.MediaColumns._ID)
-            val selection = "${MediaStore.MediaColumns.DATA} = ?"
-            val args = arrayOf(file.absolutePath)
-            for (col in collections) {
-                try {
-                    contentResolver.query(col, projection, selection, args, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            return ContentUris.withAppendedId(col, c.getLong(0))
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-        return Uri.fromFile(file)
-    }
-
-    private fun shareItemsViaSystemSheet(items: List<ManagedFileItem>) {
-        val uris = ArrayList<Uri>()
-        var firstMime = "*/*"
-        for (item in items) {
-            if (item.isDirectory) {
-                val subItems = FileManagerRepository.listDirectory(
-                    this,
-                    item.file,
-                    FileManagerRepository.SORT_COL_NONE,
-                    FileManagerRepository.SORT_ORDER_NONE
-                ).filter { !it.isDirectory }
-                for (sub in subItems) {
-                    resolveShareUriForFile(sub)?.let { u ->
-                        if (uris.isEmpty()) {
-                            val ext = sub.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                            firstMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-                        }
-                        uris.add(u)
-                    }
-                }
-            } else {
-                resolveShareUriForFile(item)?.let { u ->
-                    if (uris.isEmpty()) {
-                        val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                        firstMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-                    }
-                    uris.add(u)
-                }
-            }
-        }
-
-        if (uris.isEmpty()) {
-            showFmToast("没有可共享的文件（请先进入文件夹选择具体文件）")
-            return
-        }
-
-        val sendIntent = if (uris.size == 1) {
-            Intent(Intent.ACTION_SEND).apply {
-                type = firstMime
-                putExtra(Intent.EXTRA_STREAM, uris[0])
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        } else {
-            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "*/*"
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        }
-
-        try {
-            startActivity(Intent.createChooser(sendIntent, "共享"))
-        } catch (_: android.os.FileUriExposedException) {
-            try {
-                val oldPolicy = StrictMode.getVmPolicy()
-                StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
-                try {
-                    startActivity(Intent.createChooser(sendIntent, "共享"))
-                } finally {
-                    StrictMode.setVmPolicy(oldPolicy)
-                }
-            } catch (e: Exception) {
-                showFmToast("无法打开系统共享：${e.message}")
-            }
-        } catch (e: Exception) {
-            showFmToast("无法打开系统共享：${e.message}")
-        }
     }
 
     private fun updateSortHeadersUI() {
@@ -2031,11 +2083,6 @@ class MainActivity : ComponentActivity() {
         fmActionSingleFile = item
         showFmActionBar(
             buttons = listOf(
-                "共享" to {
-                    val target = fmActionSingleFile
-                    hideFmActionBar()
-                    if (target != null) shareItemsViaSystemSheet(listOf(target))
-                },
                 "重命名" to {
                     val target = fmActionSingleFile
                     hideFmActionBar()
@@ -2088,15 +2135,6 @@ class MainActivity : ComponentActivity() {
     private fun openMultiFileActionBar(filteredItems: List<ManagedFileItem>) {
         showFmActionBar(
             buttons = listOf(
-                "共享" to {
-                    val chosen = filteredItems.filter { fmSelectedKeys.contains(it.file.absolutePath) }
-                    if (chosen.isEmpty()) {
-                        showFmToast("请先勾选要共享的项目")
-                    } else {
-                        exitFmMultiSelect()
-                        shareItemsViaSystemSheet(chosen)
-                    }
-                },
                 "全选" to {
                     fmSelectedKeys.clear()
                     filteredItems.forEach { fmSelectedKeys.add(it.file.absolutePath) }
@@ -2946,59 +2984,7 @@ class MainActivity : ComponentActivity() {
         homeRefreshHeader.addView(tvHomeRefreshStatus)
         homePage.addView(homeRefreshHeader)
 
-        var pullStartY = 0f
-        var isPullingRefresh = false
-        val triggerThresholdPx = dp(52).toFloat()
-        mainScroll.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    pullStartY = ev.rawY
-                    isPullingRefresh = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (v.scrollY <= 0 && !isSwipingPeerRow) {
-                        val dy = ev.rawY - pullStartY
-                        if (dy > dp(14)) {
-                            isPullingRefresh = true
-                            val svc = service
-                            if (svc != null && !svc.isManualScanning && svc.getLocalIpAddresses().isNotEmpty()) {
-                                homeRefreshHeader.visibility = View.VISIBLE
-                                tvHomeRefreshStatus.text = if (dy >= triggerThresholdPx) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
-                            }
-                        }
-                    } else if (v.scrollY > 0) {
-                        isPullingRefresh = false
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (isPullingRefresh) {
-                        val dy = ev.rawY - pullStartY
-                        isPullingRefresh = false
-                        val svc = service
-                        if (ev.actionMasked == MotionEvent.ACTION_UP &&
-                            dy >= triggerThresholdPx &&
-                            svc != null &&
-                            !svc.isManualScanning &&
-                            svc.getLocalIpAddresses().isNotEmpty()
-                        ) {
-                            homeRefreshHeader.visibility = View.VISIBLE
-                            tvHomeRefreshStatus.text = "正在扫描局域网设备..."
-                            svc.triggerManualLanScan {
-                                runOnUiThread {
-                                    homeRefreshHeader.visibility = View.GONE
-                                    refreshAll()
-                                }
-                            }
-                        } else if (svc?.isManualScanning != true) {
-                            homeRefreshHeader.visibility = View.GONE
-                        }
-                    }
-                }
-            }
-            false
-        }
-
-        mainScroll = ScrollView(this).apply {
+        mainScroll = PullToRefreshScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
             clipToPadding = false

@@ -560,29 +560,87 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     final class HelperHostView: UIView {
         weak var coordinator: Coordinator?
         private weak var attachedScrollView: UIScrollView?
+        private var offsetObs: NSKeyValueObservation?
+        private var armedForPullTrigger = false
+
+        deinit {
+            offsetObs?.invalidate()
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if window != nil {
+            if window == nil {
+                offsetObs?.invalidate()
+                offsetObs = nil
+                attachedScrollView = nil
+            } else {
                 attachIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.attachIfNeeded()
+                }
             }
         }
 
-        func attachIfNeeded() {
-            guard window != nil, attachedScrollView == nil else { return }
-            var cur: UIView? = superview
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attachIfNeeded()
+        }
+
+        private static func findScrollView(from view: UIView) -> UIScrollView? {
+            var cur: UIView? = view.superview
             while let v = cur {
-                if let sv = v as? UIScrollView {
-                    attachedScrollView = sv
-                    if sv.refreshControl == nil, let coord = coordinator {
-                        let rc = UIRefreshControl()
-                        rc.addTarget(coord, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
-                        sv.refreshControl = rc
-                        coord.refreshControl = rc
-                    }
-                    break
+                if let sv = v as? UIScrollView { return sv }
+                for sub in v.subviews {
+                    if let sv = sub as? UIScrollView { return sv }
                 }
                 cur = v.superview
+            }
+            return nil
+        }
+
+        func attachIfNeeded() {
+            guard window != nil else { return }
+            if attachedScrollView == nil {
+                attachedScrollView = Self.findScrollView(from: self)
+            }
+            guard let sv = attachedScrollView else { return }
+
+            if !sv.alwaysBounceVertical {
+                sv.alwaysBounceVertical = true
+            }
+            if !sv.bounces {
+                sv.bounces = true
+            }
+            if sv.refreshControl == nil, let coord = coordinator {
+                let rc = UIRefreshControl()
+                rc.addTarget(coord, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
+                sv.refreshControl = rc
+                coord.refreshControl = rc
+            }
+            if offsetObs == nil {
+                offsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+                    guard let self = self else { return }
+                    let topY = -scrollView.adjustedContentInset.top
+                    let pullDist = topY - scrollView.contentOffset.y
+                    if scrollView.isDragging {
+                        if pullDist >= 54.0 {
+                            self.armedForPullTrigger = true
+                        } else if pullDist <= 8.0 {
+                            self.armedForPullTrigger = false
+                        }
+                    } else if self.armedForPullTrigger {
+                        self.armedForPullTrigger = false
+                        DispatchQueue.main.async {
+                            self.coordinator?.onPullRefresh {
+                                DispatchQueue.main.async {
+                                    if self.coordinator?.refreshControl?.isRefreshing == true {
+                                        self.coordinator?.refreshControl?.endRefreshing()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1020,6 +1078,17 @@ private struct HomeTabView: View {
                         }
                     )
                     .frame(height: 0)
+
+                    if mgr.isManualScanning {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在扫描局域网设备...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 4)
+                    }
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("同层局域网设备（点击填入）：")
@@ -2268,6 +2337,7 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
 
     private var currentOffset: CGFloat = 0
     private var panStartOffset: CGFloat = 0
+    private var panStartSide: SwipeOpenSide = .closed
     private var scrollOffsetObs: NSKeyValueObservation?
     private var lastObservedScrollOffset: CGPoint = .zero
     private var lastDeleteTriggerTime: TimeInterval = 0
@@ -2536,53 +2606,107 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             layer.removeAllAnimations()
             hostingController?.view.layer.removeAllAnimations()
             panStartOffset = currentOffset
+            if currentOffset < -1 {
+                panStartSide = .leftDelete
+            } else if currentOffset > 1 {
+                panStartSide = .rightReorder
+            } else {
+                panStartSide = .closed
+            }
             onOpenStateChanged?(true)
         case .changed:
             let dx = gr.translation(in: self).x
             let raw = panStartOffset + dx
             let clamped: CGFloat
-            if raw > reorderTotalWidth {
-                let excess = raw - reorderTotalWidth
-                clamped = reorderTotalWidth + pow(excess, 0.72)
-            } else if raw < -deleteWidth {
-                let excess = -deleteWidth - raw
-                clamped = -deleteWidth - pow(excess, 0.72)
-            } else {
-                clamped = raw
+            switch panStartSide {
+            case .leftDelete:
+                // 已展开右侧「删除」时，向右滑动最多回到 0（关闭状态），不允许越过 0 展开左侧按钮
+                let bounded = min(raw, 0)
+                if bounded < -deleteWidth {
+                    let excess = -deleteWidth - bounded
+                    clamped = -deleteWidth - pow(excess, 0.72)
+                } else {
+                    clamped = bounded
+                }
+            case .rightReorder:
+                // 已展开左侧「上移/下移」时，向左滑动最多回到 0（关闭状态），不允许越过 0 展开右侧删除按钮
+                let bounded = max(raw, 0)
+                if bounded > reorderTotalWidth {
+                    let excess = bounded - reorderTotalWidth
+                    clamped = reorderTotalWidth + pow(excess, 0.72)
+                } else {
+                    clamped = bounded
+                }
+            case .closed:
+                if raw > reorderTotalWidth {
+                    let excess = raw - reorderTotalWidth
+                    clamped = reorderTotalWidth + pow(excess, 0.72)
+                } else if raw < -deleteWidth {
+                    let excess = -deleteWidth - raw
+                    clamped = -deleteWidth - pow(excess, 0.72)
+                } else {
+                    clamped = raw
+                }
             }
             applyOffset(clamped)
         case .ended:
             onDragStateChanged?(false)
             let vx = gr.velocity(in: self).x
             let targetSide: SwipeOpenSide
-            if currentOffset < 0 {
-                if vx < -260 {
-                    targetSide = .leftDelete
-                } else if vx > 260 {
+            switch panStartSide {
+            case .leftDelete:
+                if vx > 240 {
                     targetSide = .closed
-                } else {
-                    targetSide = (currentOffset < -deleteWidth * 0.42) ? .leftDelete : .closed
-                }
-            } else if currentOffset > 0 {
-                if vx > 260 {
-                    targetSide = .rightReorder
                 } else if vx < -260 {
-                    targetSide = .closed
+                    targetSide = .leftDelete
                 } else {
-                    targetSide = (currentOffset > reorderTotalWidth * 0.42) ? .rightReorder : .closed
+                    targetSide = (currentOffset < -deleteWidth * 0.55) ? .leftDelete : .closed
                 }
-            } else {
-                targetSide = .closed
+            case .rightReorder:
+                if vx < -240 {
+                    targetSide = .closed
+                } else if vx > 260 {
+                    targetSide = .rightReorder
+                } else {
+                    targetSide = (currentOffset > reorderTotalWidth * 0.55) ? .rightReorder : .closed
+                }
+            case .closed:
+                if currentOffset < 0 {
+                    if vx < -260 {
+                        targetSide = .leftDelete
+                    } else if vx > 260 {
+                        targetSide = .closed
+                    } else {
+                        targetSide = (currentOffset < -deleteWidth * 0.42) ? .leftDelete : .closed
+                    }
+                } else if currentOffset > 0 {
+                    if vx > 260 {
+                        targetSide = .rightReorder
+                    } else if vx < -260 {
+                        targetSide = .closed
+                    } else {
+                        targetSide = (currentOffset > reorderTotalWidth * 0.42) ? .rightReorder : .closed
+                    }
+                } else {
+                    targetSide = .closed
+                }
             }
             settle(side: targetSide, velocityX: vx)
         case .cancelled, .failed:
             onDragStateChanged?(false)
-            if currentOffset < -deleteWidth * 0.5 {
-                settle(side: .leftDelete, velocityX: 0)
-            } else if currentOffset > reorderTotalWidth * 0.5 {
-                settle(side: .rightReorder, velocityX: 0)
-            } else {
-                settle(side: .closed, velocityX: 0)
+            switch panStartSide {
+            case .leftDelete:
+                settle(side: currentOffset < -deleteWidth * 0.55 ? .leftDelete : .closed, velocityX: 0)
+            case .rightReorder:
+                settle(side: currentOffset > reorderTotalWidth * 0.55 ? .rightReorder : .closed, velocityX: 0)
+            case .closed:
+                if currentOffset < -deleteWidth * 0.5 {
+                    settle(side: .leftDelete, velocityX: 0)
+                } else if currentOffset > reorderTotalWidth * 0.5 {
+                    settle(side: .rightReorder, velocityX: 0)
+                } else {
+                    settle(side: .closed, velocityX: 0)
+                }
             }
         default:
             break
