@@ -146,7 +146,7 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
     }
 
     func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
-        return 0.26
+        return 0.22
     }
 
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
@@ -202,9 +202,10 @@ private final class SlideTabTransitionAnimator: NSObject, UIViewControllerAnimat
                 activeView.transform = .identity
                 activeView.isHidden = false
                 activeView.alpha = 1.0
-                if activeView.superview == nil {
-                    activeView.frame = container.bounds
-                    container.addSubview(activeView)
+                if activeView.window == nil,
+                   let transitionView = self.tabBarController?.view.subviews.first(where: { !($0 is UITabBar) }) {
+                    activeView.frame = transitionView.bounds
+                    transitionView.addSubview(activeView)
                 }
             }
             self.onTransitionFinished?(!cancelled)
@@ -241,6 +242,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
     private var isTabBarPanning = false
     private var tabBarPanOutOfBounds = false
     private var tabBarPanStartIdx = 0
+    private var pendingTabBarTargetIndex: Int?
     private var lastTabBarSwitchUptime: TimeInterval = 0
     private var lastSameTabTapIndex: Int = -1
     private var lastSameTabTapUptime: TimeInterval = 0
@@ -276,7 +278,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         selView.transform = .identity
         selView.isHidden = false
         selView.alpha = 1.0
-        if selView.superview == nil, let transitionView = view.subviews.first(where: { $0 !== tabBar }) {
+        if selView.window == nil, let transitionView = view.subviews.first(where: { $0 !== tabBar }) {
             selView.frame = transitionView.bounds
             transitionView.addSubview(selView)
         }
@@ -386,9 +388,14 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             }
             return true
         }
-        if isInteractivePanning || isAnimatingTransition {
+        if isInteractivePanning {
             return false
         }
+        if isAnimatingTransition {
+            pendingTabBarTargetIndex = targetIdx
+            return false
+        }
+        pendingTabBarTargetIndex = nil
         lastSameTabTapIndex = -1
         lastSameTabTapUptime = 0
         return true
@@ -411,10 +418,6 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         animationControllerForTransitionFrom fromVC: UIViewController,
         to toVC: UIViewController
     ) -> UIViewControllerAnimatedTransitioning? {
-        // 在底部导航栏按住快速滑动或上一段转场尚未结束时，交由系统原生切换，防止快速来回滑动销毁容器视图导致白屏
-        if isTabBarGestureActive() || (isAnimatingTransition && !isInteractivePanning) {
-            return nil
-        }
         guard let vcs = viewControllers,
               let fromIdx = vcs.firstIndex(of: fromVC),
               let toIdx = vcs.firstIndex(of: toVC),
@@ -430,6 +433,8 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         anim.toViewController = toVC
         anim.onTransitionFinished = { [weak self] completed in
             guard let self = self else { return }
+            self.transitionWatchdogWorkItem?.cancel()
+            self.transitionWatchdogWorkItem = nil
             self.isAnimatingTransition = false
             if interactive {
                 let expectedIdx = completed ? toIdx : fromIdx
@@ -441,6 +446,15 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 }
             }
             self.ensureSelectedViewAttached()
+
+            if let pending = self.pendingTabBarTargetIndex {
+                self.pendingTabBarTargetIndex = nil
+                let count = self.viewControllers?.count ?? 4
+                if pending >= 0 && pending < count && pending != self.selectedIndex && !self.tabBarPanOutOfBounds {
+                    self.selectedIndex = pending
+                    MainTabUIState.shared.selectedTab = pending
+                }
+            }
         }
         return anim
     }
@@ -504,12 +518,14 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         case .began:
             isTabBarPanning = true
             tabBarPanOutOfBounds = false
+            pendingTabBarTargetIndex = nil
             MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
         case .changed:
             let pt = gr.location(in: tabBar)
             if !tabBarPanOutOfBounds && (pt.y < 0 || pt.y > tabBar.bounds.height) {
                 tabBarPanOutOfBounds = true
                 isTabBarPanning = false
+                pendingTabBarTargetIndex = nil
                 for sysGr in tabBar.gestureRecognizers ?? [] where sysGr !== gr {
                     if sysGr.state == .began || sysGr.state == .changed {
                         sysGr.isEnabled = false
@@ -534,6 +550,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         case .began:
             isTabBarPanning = true
             tabBarPanOutOfBounds = false
+            pendingTabBarTargetIndex = nil
             lastTabBarSwitchUptime = 0
             MainTabUIState.shared.dismissKeyboardAndCancelTempOverride()
             tabBarPanStartIdx = selectedIndex
@@ -544,6 +561,7 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
             if pt.y < 0 || pt.y > tabBar.bounds.height {
                 isTabBarPanning = false
                 tabBarPanOutOfBounds = true
+                pendingTabBarTargetIndex = nil
                 ensureSelectedViewAttached()
                 return
             }
@@ -558,16 +576,21 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 targetIdx = selectedIndex
             }
             let now = ProcessInfo.processInfo.systemUptime
-            if targetIdx != selectedIndex && (now - lastTabBarSwitchUptime) >= 0.09 {
-                lastTabBarSwitchUptime = now
-                selectedIndex = targetIdx
-                MainTabUIState.shared.selectedTab = targetIdx
+            if targetIdx != selectedIndex {
+                if isAnimatingTransition {
+                    pendingTabBarTargetIndex = targetIdx
+                } else if (now - lastTabBarSwitchUptime) >= 0.09 {
+                    lastTabBarSwitchUptime = now
+                    pendingTabBarTargetIndex = nil
+                    selectedIndex = targetIdx
+                    MainTabUIState.shared.selectedTab = targetIdx
+                }
             }
         case .ended, .cancelled, .failed:
             let wasOutOfBounds = tabBarPanOutOfBounds
             isTabBarPanning = false
             tabBarPanOutOfBounds = false
-            if !wasOutOfBounds && gr.state == .ended && selectedIndex == tabBarPanStartIdx {
+            if !wasOutOfBounds && gr.state == .ended && selectedIndex == tabBarPanStartIdx && !isAnimatingTransition {
                 let dx = gr.translation(in: tabBar).x
                 if abs(dx) > 24 {
                     let next = dx < 0 ? min(selectedIndex + 1, count - 1) : max(selectedIndex - 1, 0)

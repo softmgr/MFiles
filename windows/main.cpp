@@ -457,6 +457,8 @@ namespace {
             g_nid.hIcon = g_hColorIcon;
         }
         g_nid.uFlags = NIF_ICON | NIF_TIP;
+        g_nid.szInfo[0] = L'\0';
+        g_nid.szInfoTitle[0] = L'\0';
         wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
@@ -471,12 +473,14 @@ namespace {
 
     void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg) {
         if (!g_hMainWnd) return;
-        HideTrayBalloon();
-        g_nid.uFlags = NIF_INFO;
+        // 通知标题栏左侧始终使用原始彩色图标，再延迟 300ms 刷新任务栏托盘图标为实际连接状态
+        g_nid.hIcon = g_hColorIcon;
+        g_nid.uFlags = NIF_ICON | NIF_INFO;
         wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(g_nid.szInfo, msg.c_str(), _TRUNCATE);
         g_nid.dwInfoFlags = NIIF_INFO;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        SetTimer(g_hMainWnd, 9001, 300, nullptr);
     }
 
     bool TryOpenClipboardRetry(HWND hOwner) {
@@ -2558,7 +2562,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!net.Start(AppConfig::Instance().GetListenPort())) {
         ShowForegroundMessageBox(nullptr, L"监听端口绑定失败，请在设置中更换端口。", L"传送门", MB_ICONERROR);
     } else if (!isSilent) {
-        UpdateTrayAppearance();
         ShowTrayBalloon(L"传送门 已启动", L"本机固定配对码：" + Utf8ToWide(net.GetIdentity().pairCode));
     } else {
         UpdateTrayAppearance();
