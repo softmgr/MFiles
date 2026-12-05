@@ -94,10 +94,10 @@ private final class TabContentInputDismissRecognizer: UIGestureRecognizer {
         requiresExclusiveTouchType = false
     }
 
-    private func isTouchInsideTextField(_ view: UIView?) -> Bool {
+    private func isTouchInsideTextFieldOrSwipeCard(_ view: UIView?) -> Bool {
         var cur = view
         while let v = cur {
-            if v is UITextField || v is UITextView {
+            if v is UITextField || v is UITextView || v is SwipeCardContainerView {
                 return true
             }
             cur = v.superview
@@ -111,7 +111,7 @@ private final class TabContentInputDismissRecognizer: UIGestureRecognizer {
             state = .failed
             return
         }
-        if isTouchInsideTextField(touch.view) {
+        if isTouchInsideTextFieldOrSwipeCard(touch.view) {
             state = .failed
             return
         }
@@ -292,10 +292,13 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
                 lastSameTabTapIndex = targetIdx
                 lastSameTabTapUptime = now
             }
-        } else {
-            lastSameTabTapIndex = -1
-            lastSameTabTapUptime = 0
+            return true
         }
+        if isAnimatingTransition {
+            return false
+        }
+        lastSameTabTapIndex = -1
+        lastSameTabTapUptime = 0
         return true
     }
 
@@ -312,13 +315,15 @@ private final class NativeMainTabBarController: UITabBarController, UITabBarCont
         animationControllerForTransitionFrom fromVC: UIViewController,
         to toVC: UIViewController
     ) -> UIViewControllerAnimatedTransitioning? {
-        guard isInteractivePanning,
-              let vcs = viewControllers,
+        guard let vcs = viewControllers,
               let fromIdx = vcs.firstIndex(of: fromVC),
-              let toIdx = vcs.firstIndex(of: toVC) else {
+              let toIdx = vcs.firstIndex(of: toVC),
+              fromIdx != toIdx else {
             return nil
         }
-        let anim = SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: true)
+        let interactive = isInteractivePanning
+        isAnimatingTransition = true
+        let anim = SlideTabTransitionAnimator(isMovingRight: toIdx > fromIdx, isInteractive: interactive)
         anim.onTransitionFinished = { [weak self] completed in
             guard let self = self else { return }
             let expectedIdx = completed ? toIdx : fromIdx
@@ -514,10 +519,11 @@ private struct NativeMainTabContainer: UIViewControllerRepresentable {
 
 private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     var scrollToTopTick: Int
-    var onPullRefresh: (@escaping () -> Void) -> Void
+    var onPullStateChange: (Int) -> Void // 0 = 隐藏, 1 = 继续下拉扫描局域网设备, 2 = 释放立即扫描局域网设备
+    var onPullReleaseTrigger: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPullRefresh: onPullRefresh)
+        Coordinator(onPullStateChange: onPullStateChange, onPullReleaseTrigger: onPullReleaseTrigger)
     }
 
     func makeUIView(context: Context) -> HelperHostView {
@@ -529,7 +535,8 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: HelperHostView, context: Context) {
-        context.coordinator.onPullRefresh = onPullRefresh
+        context.coordinator.onPullStateChange = onPullStateChange
+        context.coordinator.onPullReleaseTrigger = onPullReleaseTrigger
         uiView.attachIfNeeded()
         if context.coordinator.lastScrollTick != scrollToTopTick {
             context.coordinator.lastScrollTick = scrollToTopTick
@@ -538,22 +545,13 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject {
-        var onPullRefresh: (@escaping () -> Void) -> Void
+        var onPullStateChange: (Int) -> Void
+        var onPullReleaseTrigger: () -> Void
         var lastScrollTick: Int = 0
-        weak var refreshControl: UIRefreshControl?
 
-        init(onPullRefresh: @escaping (@escaping () -> Void) -> Void) {
-            self.onPullRefresh = onPullRefresh
-        }
-
-        @objc func handleRefresh(_ sender: UIRefreshControl) {
-            onPullRefresh {
-                DispatchQueue.main.async {
-                    if sender.isRefreshing {
-                        sender.endRefreshing()
-                    }
-                }
-            }
+        init(onPullStateChange: @escaping (Int) -> Void, onPullReleaseTrigger: @escaping () -> Void) {
+            self.onPullStateChange = onPullStateChange
+            self.onPullReleaseTrigger = onPullReleaseTrigger
         }
     }
 
@@ -561,7 +559,8 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
         weak var coordinator: Coordinator?
         private weak var attachedScrollView: UIScrollView?
         private var offsetObs: NSKeyValueObservation?
-        private var armedForPullTrigger = false
+        private var armedForRelease = false
+        private var lastReportedState = 0
 
         deinit {
             offsetObs?.invalidate()
@@ -598,6 +597,14 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             return nil
         }
 
+        private func reportState(_ state: Int) {
+            guard lastReportedState != state else { return }
+            lastReportedState = state
+            DispatchQueue.main.async { [weak self] in
+                self?.coordinator?.onPullStateChange(state)
+            }
+        }
+
         func attachIfNeeded() {
             guard window != nil else { return }
             if attachedScrollView == nil {
@@ -611,32 +618,29 @@ private struct HomeScrollViewHelperBridge: UIViewRepresentable {
             if !sv.bounces {
                 sv.bounces = true
             }
-            if sv.refreshControl == nil, let coord = coordinator {
-                let rc = UIRefreshControl()
-                rc.addTarget(coord, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
-                sv.refreshControl = rc
-                coord.refreshControl = rc
-            }
             if offsetObs == nil {
                 offsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
                     guard let self = self else { return }
                     let topY = -scrollView.adjustedContentInset.top
                     let pullDist = topY - scrollView.contentOffset.y
+
                     if scrollView.isDragging {
                         if pullDist >= 54.0 {
-                            self.armedForPullTrigger = true
-                        } else if pullDist <= 8.0 {
-                            self.armedForPullTrigger = false
+                            self.armedForRelease = true
+                            self.reportState(2)
+                        } else if pullDist > 12.0 {
+                            self.armedForRelease = false
+                            self.reportState(1)
+                        } else {
+                            self.armedForRelease = false
+                            self.reportState(0)
                         }
-                    } else if self.armedForPullTrigger {
-                        self.armedForPullTrigger = false
-                        DispatchQueue.main.async {
-                            self.coordinator?.onPullRefresh {
-                                DispatchQueue.main.async {
-                                    if self.coordinator?.refreshControl?.isRefreshing == true {
-                                        self.coordinator?.refreshControl?.endRefreshing()
-                                    }
-                                }
+                    } else {
+                        self.reportState(0)
+                        if self.armedForRelease {
+                            self.armedForRelease = false
+                            DispatchQueue.main.async {
+                                self.coordinator?.onPullReleaseTrigger()
                             }
                         }
                     }
@@ -1067,14 +1071,17 @@ private struct HomeTabView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HomeScrollViewHelperBridge(
                         scrollToTopTick: uiState.scrollToTopTargetTab == 0 ? uiState.scrollToTopTick : 0,
-                        onPullRefresh: { endRefreshing in
-                            if mgr.isManualScanning || !mgr.hasActiveLanInterface() {
-                                endRefreshing()
-                                return
+                        onPullStateChange: { state in
+                            if !mgr.isManualScanning && mgr.hasActiveLanInterface() {
+                                pullPromptState = state
+                            } else {
+                                pullPromptState = 0
                             }
-                            mgr.triggerManualLanScan {
-                                endRefreshing()
-                            }
+                        },
+                        onPullReleaseTrigger: {
+                            pullPromptState = 0
+                            guard !mgr.isManualScanning, mgr.hasActiveLanInterface() else { return }
+                            mgr.triggerManualLanScan()
                         }
                     )
                     .frame(height: 0)
@@ -1088,6 +1095,12 @@ private struct HomeTabView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 4)
+                    } else if pullPromptState > 0 {
+                        Text(pullPromptState == 2 ? "释放立即扫描局域网设备" : "继续下拉扫描局域网设备")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 4)
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -2338,6 +2351,8 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
     private var currentOffset: CGFloat = 0
     private var panStartOffset: CGFloat = 0
     private var panStartSide: SwipeOpenSide = .closed
+    private var activeSide: SwipeOpenSide = .closed
+    private var lastClosedRecord: (side: SwipeOpenSide, time: TimeInterval) = (.closed, 0)
     private var scrollOffsetObs: NSKeyValueObservation?
     private var lastObservedScrollOffset: CGPoint = .zero
     private var lastDeleteTriggerTime: TimeInterval = 0
@@ -2517,6 +2532,11 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
             target = reorderTotalWidth
         }
 
+        if side == .closed && activeSide != .closed {
+            lastClosedRecord = (activeSide, ProcessInfo.processInfo.systemUptime)
+        }
+        activeSide = side
+
         let distance = abs(target - currentOffset)
         let springVelocity: CGFloat = distance > 1 ? min(abs(velocityX) / distance, 12.0) : 0
 
@@ -2610,6 +2630,10 @@ private final class SwipeCardContainerView: UIView, UIGestureRecognizerDelegate 
                 panStartSide = .leftDelete
             } else if currentOffset > 1 {
                 panStartSide = .rightReorder
+            } else if activeSide != .closed {
+                panStartSide = activeSide
+            } else if (ProcessInfo.processInfo.systemUptime - lastClosedRecord.time) < 0.22 {
+                panStartSide = lastClosedRecord.side
             } else {
                 panStartSide = .closed
             }

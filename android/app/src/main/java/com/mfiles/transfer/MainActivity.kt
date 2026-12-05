@@ -1187,7 +1187,14 @@ class MainActivity : ComponentActivity() {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
+        private var hasDown = false
         private var isPulling = false
+
+        private fun resetPullHeaderIfIdle() {
+            if (service?.isManualScanning != true && ::homeRefreshHeader.isInitialized) {
+                homeRefreshHeader.visibility = View.GONE
+            }
+        }
 
         private fun handlePullMove(rawY: Float) {
             if (!::homeRefreshHeader.isInitialized || !::tvHomeRefreshStatus.isInitialized) return
@@ -1198,6 +1205,8 @@ class MainActivity : ComponentActivity() {
             if (dy > dp(12)) {
                 homeRefreshHeader.visibility = View.VISIBLE
                 tvHomeRefreshStatus.text = if (dy >= threshold) "释放立即扫描局域网设备" else "继续下拉扫描局域网设备"
+            } else {
+                resetPullHeaderIfIdle()
             }
         }
 
@@ -1220,20 +1229,25 @@ class MainActivity : ComponentActivity() {
                         refreshAll()
                     }
                 }
-            } else if (svc?.isManualScanning != true && ::homeRefreshHeader.isInitialized) {
-                homeRefreshHeader.visibility = View.GONE
+            } else {
+                resetPullHeaderIfIdle()
             }
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            val superIntercept = super.onInterceptTouchEvent(ev)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX
                     downY = ev.rawY
+                    hasDown = true
                     isPulling = false
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!hasDown) {
+                        downX = ev.rawX
+                        downY = ev.rawY
+                        hasDown = true
+                    }
                     if (scrollY <= 0 && !isSwipingPeerRow) {
                         val dx = ev.rawX - downX
                         val dy = ev.rawY - downY
@@ -1242,13 +1256,17 @@ class MainActivity : ComponentActivity() {
                             parent?.requestDisallowInterceptTouchEvent(true)
                             return true
                         }
+                    } else if (scrollY > 0) {
+                        downX = ev.rawX
+                        downY = ev.rawY
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    hasDown = false
                     isPulling = false
                 }
             }
-            return superIntercept
+            return super.onInterceptTouchEvent(ev)
         }
 
         @SuppressLint("ClickableViewAccessibility")
@@ -1257,32 +1275,52 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX
                     downY = ev.rawY
+                    hasDown = true
                     isPulling = false
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!hasDown) {
+                        downX = ev.rawX
+                        downY = ev.rawY
+                        hasDown = true
+                    }
+                    val dx = ev.rawX - downX
+                    val dy = ev.rawY - downY
                     if (!isPulling) {
-                        if (scrollY <= 0 && !isSwipingPeerRow) {
-                            val dy = ev.rawY - downY
-                            if (dy > touchSlop) {
-                                isPulling = true
-                                handlePullMove(ev.rawY)
-                                return true
-                            }
-                        } else {
+                        if (scrollY <= 0 && !isSwipingPeerRow && dy > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
+                            isPulling = true
+                            handlePullMove(ev.rawY)
+                            return true
+                        }
+                        if (scrollY > 0) {
+                            downX = ev.rawX
                             downY = ev.rawY
                         }
                     } else {
+                        // 用户在下拉过程中改为向上滑动（想向下滚动页面查看日志），立即释放下拉状态并交还 ScrollView 滚动
+                        if (dy <= 0f) {
+                            isPulling = false
+                            resetPullHeaderIfIdle()
+                            val synthDown = MotionEvent.obtain(ev).apply {
+                                action = MotionEvent.ACTION_DOWN
+                            }
+                            super.onTouchEvent(synthDown)
+                            synthDown.recycle()
+                            return super.onTouchEvent(ev)
+                        }
                         handlePullMove(ev.rawY)
                         return true
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    hasDown = false
                     if (isPulling) {
                         finishPull(ev.rawY, commit = true)
                         return true
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    hasDown = false
                     if (isPulling) {
                         finishPull(ev.rawY, commit = false)
                         return true
@@ -1578,12 +1616,28 @@ class MainActivity : ComponentActivity() {
         renderFileManagerList()
     }
 
+    private var lastDismissedFmFileKey: String? = null
+    private var lastDismissedFmTrashId: String? = null
+    private var lastDismissedFmAtMs: Long = 0L
+
     private fun hideFmActionBar() {
+        if (::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE) {
+            fmActionSingleFile?.let {
+                lastDismissedFmFileKey = it.file.absolutePath
+                lastDismissedFmTrashId = null
+                lastDismissedFmAtMs = SystemClock.uptimeMillis()
+            }
+            fmActionSingleTrash?.let {
+                lastDismissedFmTrashId = it.trashId
+                lastDismissedFmFileKey = null
+                lastDismissedFmAtMs = SystemClock.uptimeMillis()
+            }
+        }
         fmActionSingleFile = null
         fmActionSingleTrash = null
         if (::fmBottomBar.isInitialized) {
-            fmBottomBar.visibility = View.GONE
             fmBottomBar.removeAllViews()
+            fmBottomBar.visibility = View.GONE
         }
     }
 
@@ -2528,9 +2582,14 @@ class MainActivity : ComponentActivity() {
                             gravity = Gravity.CENTER
                             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
                             setOnClickListener {
+                                val now = SystemClock.uptimeMillis()
                                 val isSameItemVisible = (fmActionSingleFile?.file?.absolutePath == item.file.absolutePath) &&
                                     ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
-                                if (isSameItemVisible) {
+                                val justDismissedSame = (lastDismissedFmFileKey == item.file.absolutePath) &&
+                                    (now - lastDismissedFmAtMs < 450L)
+                                lastDismissedFmFileKey = null
+                                lastDismissedFmTrashId = null
+                                if (isSameItemVisible || justDismissedSame) {
                                     hideFmActionBar()
                                 } else {
                                     openSingleFileActionBar(item, rowView)
@@ -2599,9 +2658,14 @@ class MainActivity : ComponentActivity() {
                                 renderFileManagerList()
                                 openMultiTrashActionBar(filteredTrash)
                             } else {
+                                val now = SystemClock.uptimeMillis()
                                 val isSameVisible = (fmActionSingleTrash?.trashId == item.trashId) &&
                                     ::fmBottomBar.isInitialized && fmBottomBar.visibility == View.VISIBLE
-                                if (isSameVisible) {
+                                val justDismissedSame = (lastDismissedFmTrashId == item.trashId) &&
+                                    (now - lastDismissedFmAtMs < 450L)
+                                lastDismissedFmFileKey = null
+                                lastDismissedFmTrashId = null
+                                if (isSameVisible || justDismissedSame) {
                                     hideFmActionBar()
                                 } else {
                                     openSingleTrashActionBar(item, rowView)
@@ -4328,7 +4392,11 @@ class MainActivity : ComponentActivity() {
                     setPadding(0, 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
                     setOnClickListener {
-                        svc.movePeerUp(p.deviceId)
+                        if (savedPeers.firstOrNull()?.deviceId == p.deviceId) {
+                            swipeWrapper.closeSwipe(true)
+                        } else {
+                            svc.movePeerUp(p.deviceId)
+                        }
                     }
                 }
                 val btnMoveDown = Button(this).apply {
@@ -4347,7 +4415,11 @@ class MainActivity : ComponentActivity() {
                     setPadding(0, 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(moveSingleWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
                     setOnClickListener {
-                        svc.movePeerDown(p.deviceId)
+                        if (savedPeers.lastOrNull()?.deviceId == p.deviceId) {
+                            swipeWrapper.closeSwipe(true)
+                        } else {
+                            svc.movePeerDown(p.deviceId)
+                        }
                     }
                 }
                 reorderGroup.addView(btnMoveUp)

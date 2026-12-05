@@ -1097,6 +1097,9 @@ struct FileManagerTabView: View {
     @State private var selectedPaths: Set<String> = []
     @State private var singleActionFile: ManagedFileItem?
     @State private var singleActionTrash: TrashFileItem?
+    @State private var lastDismissedSingleFileId: String?
+    @State private var lastDismissedSingleTrashId: String?
+    @State private var lastDismissedTimestamp: TimeInterval = 0
     @State private var singleActionRowGlobalRect: CGRect = .zero
     @State private var containerGlobalRect: CGRect = .zero
     @State private var activeToolbarGlobalRect: CGRect = .zero
@@ -1257,6 +1260,8 @@ struct FileManagerTabView: View {
         selectedPaths.removeAll()
         singleActionFile = nil
         singleActionTrash = nil
+        lastDismissedSingleFileId = nil
+        lastDismissedSingleTrashId = nil
         activeToolbarGlobalRect = .zero
     }
 
@@ -1405,6 +1410,15 @@ struct FileManagerTabView: View {
                 isActive: hasSingleActionBar,
                 toolbarGlobalRect: activeToolbarGlobalRect,
                 onDismiss: {
+                    if let f = singleActionFile {
+                        lastDismissedSingleFileId = f.id
+                        lastDismissedSingleTrashId = nil
+                        lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
+                    } else if let t = singleActionTrash {
+                        lastDismissedSingleTrashId = t.trashId
+                        lastDismissedSingleFileId = nil
+                        lastDismissedTimestamp = ProcessInfo.processInfo.systemUptime
+                    }
                     singleActionFile = nil
                     singleActionTrash = nil
                     activeToolbarGlobalRect = .zero
@@ -1564,7 +1578,11 @@ struct FileManagerTabView: View {
                         selectedPaths.insert(item.id)
                     },
                     onTapMoreFileRow: { item, rowGlobalRect in
-                        if singleActionFile?.id == item.id {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let justDismissedSame = (lastDismissedSingleFileId == item.id) && (now - lastDismissedTimestamp < 0.45)
+                        lastDismissedSingleFileId = nil
+                        lastDismissedSingleTrashId = nil
+                        if singleActionFile?.id == item.id || justDismissedSame {
                             singleActionFile = nil
                             activeToolbarGlobalRect = .zero
                         } else {
@@ -1579,12 +1597,18 @@ struct FileManagerTabView: View {
                             } else {
                                 selectedPaths.insert(item.trashId)
                             }
-                        } else if singleActionTrash?.trashId == item.trashId {
-                            singleActionTrash = nil
-                            activeToolbarGlobalRect = .zero
                         } else {
-                            singleActionRowGlobalRect = rowGlobalRect
-                            singleActionTrash = item
+                            let now = ProcessInfo.processInfo.systemUptime
+                            let justDismissedSame = (lastDismissedSingleTrashId == item.trashId) && (now - lastDismissedTimestamp < 0.45)
+                            lastDismissedSingleFileId = nil
+                            lastDismissedSingleTrashId = nil
+                            if singleActionTrash?.trashId == item.trashId || justDismissedSame {
+                                singleActionTrash = nil
+                                activeToolbarGlobalRect = .zero
+                            } else {
+                                singleActionRowGlobalRect = rowGlobalRect
+                                singleActionTrash = item
+                            }
                         }
                     },
                     onLongPressTrashRow: { item in
